@@ -81,6 +81,9 @@ class InvoiceOrderRow(BaseModel):
     needs_red_reversal: bool
     # 订单是否已作废——已作废单仅在「仍需冲红」(已开正票+退款未冲红)时才进工作台，需提示。
     order_voided: bool = False
+    commercial_status: Optional[str] = None
+    effective_invoicable_amount: Optional[Decimal] = None
+    required_red_reversal_amount: Optional[Decimal] = None
 
 
 class InvoiceOrdersOut(BaseModel):

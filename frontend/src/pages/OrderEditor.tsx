@@ -1,10 +1,11 @@
 import { SOURCE_PLATFORM_OPTIONS, SOURCE_STORE_OPTIONS, normalizeSource } from '../api/salesSources';
+import { getApiErrorMessage } from '../api/errorMessage';
+import { invalidateOrderDomain } from '../api/invalidation';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
-  Badge,
   Button,
   Card,
   Col,
@@ -61,11 +62,9 @@ import type {
   Publication,
   SubscriptionTerm,
 } from '../api/orders';
-import {
-  formatCurrency,
-  statusBadgeColor,
-  statusLabel,
-} from './orderUtils';
+import { StatusPill } from '../components/UiPrimitives';
+import { formatMoney, orderStatusMeta, paymentMethodMeta } from '../utils/displayDictionary';
+import { deliveryMethodLabel, formatCoverage, subscriptionTermLabel } from './orderUtils';
 import { extractFormValidation } from './OrderEditor.validation';
 import './OrderManagement.css';
 import OrderCoverageFields from './OrderCoverageFields';
@@ -83,15 +82,7 @@ const PLATFORM_DEFAULT_STORE: Record<string, string> = SOURCE_STORE_OPTIONS.redu
   {},
 );
 
-const PAYMENT_METHOD_OPTIONS: Array<{ label: string; value: OrderPaymentMethod }> = [
-  { label: '微信', value: 'wechat' },
-  { label: '支付宝', value: 'alipay' },
-  { label: '银行卡', value: 'bank_card' },
-  { label: '对公转账', value: 'corporate_transfer' },
-  { label: '现金', value: 'cash' },
-  { label: '冲抵', value: 'offset' },
-  { label: '其他', value: 'other' },
-];
+const PAYMENT_METHOD_OPTIONS = Object.entries(paymentMethodMeta).map(([value, { label }]) => ({ value, label }));
 
 const PUBLICATION_OPTIONS: Array<{ label: string; value: Publication }> = [
   { label: '中国经营报', value: 'cbj' },
@@ -136,7 +127,7 @@ function inferSubscriptionTerm(
 }
 
 // Fields that remain editable when an order has reached active status.
-// Mirrors backend ACTIVE_EDITABLE_FIELDS in order_service.py.
+// Keep in sync with the backend active edit guard; payments must go through the ledger.
 const ACTIVE_EDITABLE_FIELDS = new Set<keyof OrderFormValues>([
   'notes',
   'payer_contact',
@@ -150,7 +141,6 @@ const ACTIVE_EDITABLE_FIELDS = new Set<keyof OrderFormValues>([
   'source_platform',
   'source_store',
   'total_amount',
-  'paid_amount',
 ]);
 
 export interface TargetFormValues {
@@ -472,24 +462,6 @@ function showValidationErrors(errors: string[]): void {
   });
 }
 
-function extractApiError(err: unknown): string {
-  if (err && typeof err === 'object') {
-    const anyErr = err as {
-      response?: { data?: { detail?: unknown } };
-      message?: string;
-    };
-    const detail = anyErr.response?.data?.detail;
-    if (typeof detail === 'string') return detail;
-    if (Array.isArray(detail)) {
-      return detail
-        .map((d) => (typeof d === 'string' ? d : JSON.stringify(d)))
-        .join('；');
-    }
-    if (anyErr.message) return anyErr.message;
-  }
-  return '未知错误';
-}
-
 export default function OrderEditor() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -589,13 +561,8 @@ export default function OrderEditor() {
     mutationFn: (id: number) => confirmOrder(id),
   });
 
-  const invalidateAndRefetch = (id?: number) => {
-    queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
-    if (id) {
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.detail(id) });
-      queryClient.invalidateQueries({ queryKey: ['postalDeliveries', 'order', id] });
-      queryClient.invalidateQueries({ queryKey: ['postalTickets', 'order', id] });
-    }
+  const invalidateAndRefetch = (id: number) => {
+    void invalidateOrderDomain(queryClient, { orderId: id, includeFinance: true, includePostal: true, includeLogistics: true });
   };
 
   const handleFormValidationFailure = (error: unknown) => {
@@ -656,8 +623,7 @@ export default function OrderEditor() {
       const res = await createMutation.mutateAsync(payload);
       return res.data.id;
     } catch (err) {
-      const detail = extractApiError(err);
-      message.error(`保存失败：${detail}`);
+      message.error(getApiErrorMessage(err, '保存订单失败'));
       return null;
     }
   };
@@ -704,8 +670,7 @@ export default function OrderEditor() {
       try {
         await confirmMutation.mutateAsync(id);
       } catch (err) {
-        const detail = extractApiError(err);
-        message.error(`确认生效失败：${detail}`);
+        message.error(getApiErrorMessage(err, '确认生效失败'));
         invalidateAndRefetch(id);
         return;
       }
@@ -731,7 +696,7 @@ export default function OrderEditor() {
         type="error"
         showIcon
         title="加载订单失败"
-        description={String(detailQuery.error)}
+        description={getApiErrorMessage(detailQuery.error, '未能取得订单详情，请重试')}
         action={
           <Button onClick={() => detailQuery.refetch()} type="primary" size="small">
             重试
@@ -743,12 +708,11 @@ export default function OrderEditor() {
 
   const summaryTotal = Number(watchedTotalAmount) || computedTotalAmount;
   const summaryCoverage = summaryItem?.coverage_start && summaryItem.coverage_end
-    ? `${summaryItem.coverage_start.format('YYYY-MM-DD')} 至 ${summaryItem.coverage_end.format('YYYY-MM-DD')}`
+    ? formatCoverage(summaryItem.coverage_start.format('YYYY-MM-DD'), summaryItem.coverage_end.format('YYYY-MM-DD'))
     : '待选择';
-  const summaryTerm = summaryItem?.subscription_term
-    ? { half_year: '半年', one_year: '一年', custom: '自定义' }[summaryItem.subscription_term] : '待选择';
-  const summaryDelivery = summaryItem?.delivery_method
-    ? { post_office: '邮局投递', zto_mf: 'ZTO-MF 快递' }[summaryItem.delivery_method] : '待选择';
+  const summaryTerm = summaryItem?.subscription_term ? subscriptionTermLabel(summaryItem.subscription_term) : '待选择';
+  const summaryDelivery = summaryItem?.delivery_method ? deliveryMethodLabel(summaryItem.delivery_method) : '待选择';
+  const summaryPaidAmount = isActive ? detailQuery.data?.paid_amount : watchedPaidAmount;
 
   return (
     <div className="order-page order-editor-page">
@@ -761,13 +725,13 @@ export default function OrderEditor() {
             <div className="order-title-line">
               <h1>{headerTitle}</h1>
               {isEditMode && status && (
-                <Badge status={statusBadgeColor(status)} text={statusLabel(status)} />
+                <StatusPill tone={orderStatusMeta[status].tone}>{orderStatusMeta[status].label}</StatusPill>
               )}
             </div>
             <p>常规订单单页完成，带 * 的字段为必填；金额与覆盖期自动计算。</p>
           </div>
         </div>
-        <span className="order-page-status">{isEditMode ? statusLabel(status ?? 'draft') : '单页录入'}</span>
+        <span className="order-page-status">{isEditMode ? orderStatusMeta[status ?? 'draft'].label : '单页录入'}</span>
       </header>
 
       {isVoid && (
@@ -818,7 +782,7 @@ export default function OrderEditor() {
             <Card
               className="order-form-section"
               title={<span><LinkOutlined />来源与收款</span>}
-              extra={<span className="order-section-meta">4 项必填</span>}
+              extra={<span className="order-section-meta">{isActive ? 3 : 4} 项必填</span>}
             >
               <Row gutter={[14, 0]}>
                 <Col xs={24} md={8}>
@@ -854,16 +818,26 @@ export default function OrderEditor() {
                   </Form.Item>
                 </Col>
                 <Col xs={24} md={8}>
-                  <Form.Item
-                    name="paid_amount"
-                    label="已付金额"
-                    rules={[
-                      { required: true, message: '请填写已付金额' },
-                      { type: 'number', min: 0, message: '已付金额不能小于 0' },
-                    ]}
-                  >
-                    <InputNumber style={{ width: '100%' }} min={0} precision={2} prefix="¥" disabled={isFieldDisabled('paid_amount', status)} />
-                  </Form.Item>
+                  {isActive ? (
+                    <Form.Item
+                      label="已付金额"
+                      htmlFor="order-paid-amount"
+                      extra="生效订单请通过详情页「记收款 / 记退款」流水调整"
+                    >
+                      <Input id="order-paid-amount" readOnly value={formatMoney(detailQuery.data?.paid_amount)} />
+                    </Form.Item>
+                  ) : (
+                    <Form.Item
+                      name="paid_amount"
+                      label="已付金额"
+                      rules={[
+                        { required: true, message: '请填写已付金额' },
+                        { type: 'number', min: 0, message: '已付金额不能小于 0' },
+                      ]}
+                    >
+                      <InputNumber style={{ width: '100%' }} min={0} precision={2} prefix="¥" disabled={isVoid} />
+                    </Form.Item>
+                  )}
                 </Col>
                 <Col xs={24} md={8}>
                   <Form.Item name="payment_collector" label="收款经办人">
@@ -983,16 +957,16 @@ export default function OrderEditor() {
             <Card className="order-summary-card">
               <div className="order-summary-hero">
                 <span>订单应收</span>
-                <strong>{formatCurrency(summaryTotal)}</strong>
+                <strong>{formatMoney(summaryTotal)}</strong>
               </div>
               <dl>
                 <div><dt>付款主体</dt><dd>{watchedPayer || '待填写'}</dd></div>
                 <div><dt>订阅期限</dt><dd>{summaryTerm}</dd></div>
                 {summaryItem?.coverage_start_mode === 'issue' && <div><dt>起投刊期</dt><dd>{summaryItem.coverage_start_issue ? `第 ${summaryItem.coverage_start_issue} 期` : '待选择'}</dd></div>}
                 <div><dt>覆盖期</dt><dd>{summaryCoverage}</dd></div>
-                <div><dt>投递方式</dt><dd>{summaryDelivery}</dd></div>
+                <div><dt>原订阅投递方式</dt><dd>{summaryDelivery}</dd></div>
                 <div><dt>履约目标</dt><dd>{summaryTargetCount} 人 / {summaryQuantity} 份</dd></div>
-                <div><dt>已付金额</dt><dd>{watchedPaidAmount == null ? '待填写' : formatCurrency(watchedPaidAmount)}</dd></div>
+                <div><dt>已付金额</dt><dd>{summaryPaidAmount == null ? '待填写' : formatMoney(summaryPaidAmount)}</dd></div>
               </dl>
               <div className="order-summary-check">✓ 份数与金额随订单明细自动更新</div>
             </Card>
@@ -1214,7 +1188,7 @@ function ItemBlock({ field, index, onRemove, disabled, preservePrice = false }: 
               </Space>
             }
           >
-            <Input value={formatCurrency(subtotal)} disabled />
+            <Input value={formatMoney(subtotal)} disabled />
           </Form.Item>
         </Col>
       </Row>

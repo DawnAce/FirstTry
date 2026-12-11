@@ -13,7 +13,6 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
-  Progress,
   Select,
   Space,
   Table,
@@ -60,12 +59,14 @@ import {
   registerSettlementInvoice,
   registerSettlementPayment,
   settlementQueryKeys,
+  updateInvoice,
   updateSettlement,
   updateSettlementAttachment,
   uploadInvoiceAttachment,
   uploadSettlementAttachment,
 } from '../api/finance';
 import { getApiErrorMessage } from '../api/errorMessage';
+import { invalidateInvoiceDomain } from '../api/invalidation';
 import type {
   Invoice,
   InvoiceOrderRow,
@@ -91,6 +92,7 @@ import { useAuth } from '../contexts/AuthContext';
 import OrderSources from './OrderSources';
 import PostalReceiptsPanel from './PostalReceipts';
 import { PageHeader, StatusPill } from '../components/UiPrimitives';
+import { computeInvoiceReversalMetrics, formatMoney, invoiceStatusMeta, invoiceTypeMeta, orderStatusMeta } from '../utils/displayDictionary';
 import './FinanceManagement.css';
 
 const { Text } = Typography;
@@ -100,12 +102,9 @@ const { RangePicker } = DatePicker;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const INVOICE_ATTACHMENT_ACCEPT = '.pdf,.jpg,.jpeg,.png';
 
-const INVOICE_TYPE_LABELS: Record<InvoiceType, string> = { normal: '正票', red_reversal: '红冲' };
-const INVOICE_STATE_LABELS: Record<InvoiceState, string> = {
-  pending: '待开票',
-  issued: '已开票',
-  needs_red_reversal: '需冲红',
-};
+const INVOICE_TYPE_OPTIONS = Object.entries(invoiceTypeMeta).map(([value, { label }]) => ({ value, label }));
+const INVOICE_STATUS_OPTIONS = (['pending', 'needs_red_reversal', 'issued'] as const)
+  .map(value => ({ value, label: invoiceStatusMeta[value].label }));
 const SETTLEMENT_STATUS_OPTIONS: Array<{ label: string; value: SettlementStatus }> = [
   { label: '待结算', value: 'pending' },
   { label: '已结款', value: 'paid' },
@@ -136,10 +135,6 @@ const SETTLEMENT_TYPE_LABELS: Record<SettlementType, string> = {
   consignment: '代销',
   buyout: '包销',
 };
-const SETTLEMENT_INVOICE_STATUS_LABELS: Record<SettlementInvoiceStatus, string> = {
-  unissued: '未开票',
-  issued: '已开票',
-};
 const SETTLEMENT_PAYMENT_STATUS_LABELS: Record<SettlementPaymentStatus, string> = {
   unpaid: '未收付',
   partial: '部分收付',
@@ -161,7 +156,20 @@ const ATTACHMENT_CATEGORY_LABELS: Record<SettlementAttachmentCategory, string> =
 function apiError(err: unknown, fallback: string) {
   return getApiErrorMessage(err, fallback);
 }
-const money = (v: string | null) => (v == null ? '—' : `¥${v}`);
+const money = (v: string | null) => formatMoney(v, '—');
+
+function FinanceListError({ title, error, retry, retrying }: {
+  title: string;
+  error: unknown;
+  retry: () => void;
+  retrying: boolean;
+}) {
+  return <Alert
+    type="error" showIcon title={title}
+    description={getApiErrorMessage(error, '请重试加载；若仍失败，请联系系统管理员')}
+    action={<Button size="small" icon={<ReloadOutlined />} onClick={retry} loading={retrying}>重试</Button>}
+  />;
+}
 
 function validateInvoiceAttachment(file: File, label = '电子发票'): boolean {
   const suffix = file.name.includes('.') ? `.${file.name.split('.').pop()?.toLowerCase()}` : '';
@@ -189,6 +197,33 @@ interface InvoiceFormValues {
   notes?: string;
 }
 
+function InvoiceTypePill({ type, invoiceNo }: { type: InvoiceType; invoiceNo?: string | null }) {
+  const { label, tone } = invoiceTypeMeta[type];
+  return <StatusPill tone={tone}>{label}{invoiceNo ? ` ${invoiceNo}` : ''}</StatusPill>;
+}
+
+function InvoiceAmountSummary({ metrics }: { metrics: ReturnType<typeof computeInvoiceReversalMetrics> }) {
+  return <div className="finance-record-summary">
+    <div>
+      <Text type="secondary">有效可开上限</Text>
+      <strong>{formatMoney(metrics.effectiveInvoicable)}</strong>
+      <Text type="secondary" className="finance-cell-secondary">剩余待开 {formatMoney(metrics.remainingNormal)}</Text>
+    </div>
+    <div>
+      <Text type="secondary">已开正票</Text>
+      <strong>{formatMoney(metrics.normalInvoiced)}</strong>
+      <Text type="secondary" className="finance-cell-secondary">已冲红 {formatMoney(metrics.redReversed)}</Text>
+      <Text type="secondary" className="finance-cell-secondary">净已开 {formatMoney(metrics.netInvoiced)}</Text>
+    </div>
+    <div>
+      <Text type="secondary">需冲红差额</Text>
+      <strong className={metrics.requiredRedReversal > 0 ? 'ui-tone-text-danger' : undefined}>
+        {formatMoney(metrics.requiredRedReversal)}
+      </strong>
+    </div>
+  </div>;
+}
+
 function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -197,6 +232,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
   const [status, setStatus] = useState<string | undefined>(undefined);
   const [search, setSearch] = useState('');
   const [target, setTarget] = useState<InvoiceOrderRow | null>(null);
+  const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const [viewingOverride, setViewing] = useState<InvoiceOrderRow | null>(null);
   const [pendingInvoiceFile, setPendingInvoiceFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<{
@@ -220,6 +256,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     ? null
     : ordersQuery.data?.rows.find((row) => row.order_id === requestedOrderId && row.invoices.length > 0) ?? null;
   const viewing = viewingOverride ?? deepLinkedViewing;
+  const targetMetrics = target ? computeInvoiceReversalMetrics(target) : null;
 
   const openInvoiceRecords = (row: InvoiceOrderRow) => {
     const next = new URLSearchParams(searchParams);
@@ -235,7 +272,12 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     setViewing(null);
   };
 
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: invoiceQueryKeys.all });
+  const closeInvoiceForm = () => {
+    setTarget(null);
+    setEditingInvoice(null);
+    setPendingInvoiceFile(null);
+  };
+  const invalidate = () => invalidateInvoiceDomain(queryClient);
 
   const createMutation = useMutation({
     mutationFn: async ({ body, file }: {
@@ -251,21 +293,30 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
         return { attachmentError };
       }
     },
-    onSuccess: ({ attachmentError }) => {
+    onSuccess: ({ attachmentError }, { file }) => {
       if (attachmentError) {
         message.warning(`发票已登记，但电子发票上传失败：${apiError(attachmentError, '请稍后在发票记录中补传')}`);
       } else {
-        message.success(pendingInvoiceFile ? '发票和电子发票已保存' : '发票已登记');
+        message.success(file ? '发票和电子发票已保存' : '发票已登记');
       }
-      invalidate();
-      setTarget(null);
-      setPendingInvoiceFile(null);
+      closeInvoiceForm();
+      return invalidate();
     },
     onError: (err) => message.error(apiError(err, '登记失败')),
   });
+  const updateMutation = useMutation({
+    mutationFn: ({ id, body }: { id: number; body: Parameters<typeof updateInvoice>[1] }) => updateInvoice(id, body),
+    onSuccess: () => {
+      message.success('发票记录已更新');
+      closeInvoiceForm();
+      closeInvoiceRecords();
+      return invalidate();
+    },
+    onError: (err) => message.error(apiError(err, '修改发票失败')),
+  });
   const deleteMutation = useMutation({
     mutationFn: (id: number) => deleteInvoice(id),
-    onSuccess: () => { message.success('已删除发票登记'); invalidate(); closeInvoiceRecords(); },
+    onSuccess: () => { message.success('已删除发票登记'); closeInvoiceRecords(); return invalidate(); },
     onError: (err) => message.error(apiError(err, '删除失败')),
   });
   const replaceViewedInvoice = (updated: Invoice) => {
@@ -282,8 +333,8 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
       uploadInvoiceAttachment(invoice.id, file),
     onSuccess: (response) => {
       replaceViewedInvoice(response.data);
-      invalidate();
       message.success('电子发票已保存');
+      return invalidate();
     },
     onError: (err) => message.error(apiError(err, '电子发票上传失败')),
   });
@@ -291,8 +342,8 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     mutationFn: (invoice: Invoice) => deleteInvoiceAttachment(invoice.id),
     onSuccess: (response) => {
       replaceViewedInvoice(response.data);
-      invalidate();
       message.success('电子发票附件已删除');
+      return invalidate();
     },
     onError: (err) => message.error(apiError(err, '删除电子发票失败')),
   });
@@ -311,33 +362,49 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
   });
 
   const openRegister = (row: InvoiceOrderRow, type: InvoiceType) => {
+    const { requiredRedReversal, remainingNormal } = computeInvoiceReversalMetrics(row);
     setTarget(row);
+    setEditingInvoice(null);
     setPendingInvoiceFile(null);
     form.resetFields();
     form.setFieldsValue({
       invoice_type: type,
-      amount: Number(type === 'red_reversal' ? row.refunded_amount : row.remaining_invoice_amount),
+      amount: type === 'red_reversal' ? requiredRedReversal : remainingNormal,
       buyer_title: row.invoice_title ?? undefined,
       tax_no: row.invoice_tax_no ?? undefined,
       issued_date: dayjs(),
     });
   };
 
-  const submit = (v: InvoiceFormValues) => {
-    if (!target) return;
-    createMutation.mutate({
-      file: pendingInvoiceFile,
-      body: {
-        order_id: target.order_id,
-        invoice_type: v.invoice_type,
-        invoice_no: v.invoice_no || null,
-        amount: v.amount ?? null,
-        issued_date: v.issued_date ? v.issued_date.format('YYYY-MM-DD') : null,
-        buyer_title: v.buyer_title || null,
-        tax_no: v.tax_no || null,
-        notes: v.notes || null,
-      },
+  const openInvoiceEdit = (row: InvoiceOrderRow, invoice: Invoice) => {
+    setTarget(row);
+    setEditingInvoice(invoice);
+    setPendingInvoiceFile(null);
+    form.resetFields();
+    form.setFieldsValue({
+      invoice_type: invoice.invoice_type,
+      invoice_no: invoice.invoice_no ?? undefined,
+      amount: invoice.amount == null ? null : Number(invoice.amount),
+      issued_date: invoice.issued_date ? dayjs(invoice.issued_date) : null,
+      buyer_title: invoice.buyer_title ?? undefined,
+      tax_no: invoice.tax_no ?? undefined,
+      notes: invoice.notes ?? undefined,
     });
+  };
+
+  const submit = (v: InvoiceFormValues) => {
+    if (!target || createMutation.isPending || updateMutation.isPending) return;
+    const body = {
+      invoice_type: v.invoice_type,
+      invoice_no: v.invoice_no || null,
+      amount: v.amount ?? null,
+      issued_date: v.issued_date ? v.issued_date.format('YYYY-MM-DD') : null,
+      buyer_title: v.buyer_title || null,
+      tax_no: v.tax_no || null,
+      notes: v.notes || null,
+    };
+    if (editingInvoice) updateMutation.mutate({ id: editingInvoice.id, body });
+    else createMutation.mutate({ file: pendingInvoiceFile, body: { ...body, order_id: target.order_id } });
   };
 
   const uploadRecordAttachment = (invoice: Invoice, file: File) => {
@@ -354,7 +421,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
         <Space orientation="vertical" size={0}>
           <Space size={4}>
             <Text strong className="finance-order-code">{r.order_code || `#${r.order_id}`}</Text>
-            {r.order_voided && <Tag>已作废</Tag>}
+            {r.order_voided && <StatusPill tone={orderStatusMeta.void.tone}>{orderStatusMeta.void.label}</StatusPill>}
           </Space>
           <Text type="secondary" className="finance-cell-secondary">{r.payer_name}</Text>
         </Space>
@@ -362,35 +429,28 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     },
     { title: '下单日', dataIndex: 'order_date', key: 'order_date', width: 110 },
     {
-      title: '应开金额', key: 'amount', width: 120,
+      title: '应收 / 退款', key: 'amount', width: 140,
       render: (_: unknown, r) => (
         <Space orientation="vertical" size={0}>
-          <Text strong>¥{r.total_amount}</Text>
+          <Text strong>{formatMoney(r.total_amount)}</Text>
           <Text type={Number(r.refunded_amount) > 0 ? 'danger' : 'secondary'} className="finance-cell-secondary">
-            已退款 ¥{r.refunded_amount}
+            已退款 {formatMoney(r.refunded_amount)}
           </Text>
         </Space>
       ),
     },
     {
-      title: '开票进度', key: 'invoice_progress', width: 185,
-      render: (_: unknown, r) => (
-        <div className="finance-invoice-progress">
-          <div className="finance-invoice-progress-copy">
-            <Text>已开 ¥{r.normal_invoiced_amount}</Text>
-            <Text type="secondary">{Math.min(100, Math.round(Number(r.normal_invoiced_amount) / Math.max(Number(r.total_amount), 0.01) * 100))}%</Text>
-          </div>
-          <Progress
-            percent={Math.min(100, Number(r.normal_invoiced_amount) / Math.max(Number(r.total_amount), 0.01) * 100)}
-            showInfo={false}
-            size="small"
-            status={Number(r.normal_invoiced_amount) > Number(r.total_amount) ? 'exception' : 'normal'}
-          />
-          <Text type={Number(r.remaining_invoice_amount) > 0 ? 'warning' : 'secondary'} className="finance-cell-secondary">
-            待开 ¥{r.remaining_invoice_amount}
+      title: '开票进度', key: 'invoice_progress', width: 200,
+      render: (_: unknown, row) => {
+        const { effectiveInvoicable, normalInvoiced, requiredRedReversal } = computeInvoiceReversalMetrics(row);
+        return <Space orientation="vertical" size={0}>
+          <Text>有效可开上限 {formatMoney(effectiveInvoicable)}</Text>
+          <Text type="secondary" className="finance-cell-secondary">已开正票 {formatMoney(normalInvoiced)}</Text>
+          <Text type={requiredRedReversal > 0 ? 'danger' : 'secondary'} className="finance-cell-secondary">
+            需冲红差额 {formatMoney(requiredRedReversal)}
           </Text>
-        </div>
-      ),
+        </Space>;
+      },
     },
     {
       title: '开票信息', key: 'invoice_info',
@@ -400,11 +460,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
           <Text type="secondary" className="finance-cell-secondary">{r.invoice_recipient_email || '未填写接收邮箱'}</Text>
           {r.invoices.length > 0 && (
             <Space size={4} wrap>
-              {r.invoices.map((inv) => (
-                <Tag key={inv.id} color={inv.invoice_type === 'red_reversal' ? 'red' : 'blue'}>
-                  {INVOICE_TYPE_LABELS[inv.invoice_type]}{inv.invoice_no ? ` ${inv.invoice_no}` : ''}
-                </Tag>
-              ))}
+              {r.invoices.map((inv) => <InvoiceTypePill key={inv.id} type={inv.invoice_type} invoiceNo={inv.invoice_no} />)}
             </Space>
           )}
         </Space>
@@ -412,53 +468,50 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     },
     {
       title: '状态', dataIndex: 'invoice_state', key: 'invoice_state', width: 105,
-      render: (v: InvoiceState) => (
-        <StatusPill tone={v === 'issued' ? 'success' : v === 'needs_red_reversal' ? 'danger' : 'warning'}>
-          {INVOICE_STATE_LABELS[v]}
-        </StatusPill>
-      ),
+      render: (v: InvoiceState) => <StatusPill tone={invoiceStatusMeta[v].tone}>{invoiceStatusMeta[v].label}</StatusPill>,
     },
     {
       title: '操作', key: 'actions', width: isAdmin ? 205 : 105, fixed: 'right' as const,
-      render: (_: unknown, r: InvoiceOrderRow) => (
-        <Space size={4}>
-          {isAdmin && Number(r.remaining_invoice_amount) > 0 && (
-                <Button type="link" size="small" onClick={() => openRegister(r, 'normal')}>
-                  {Number(r.normal_invoiced_amount) > 0 ? '继续开票' : '登记发票'}
-                </Button>
+      render: (_: unknown, row) => {
+        const { remainingNormal, normalInvoiced, requiredRedReversal } = computeInvoiceReversalMetrics(row);
+        return <Space size={4}>
+          {isAdmin && remainingNormal > 0 && (
+            <Button type="link" size="small" onClick={() => openRegister(row, 'normal')}>
+              {normalInvoiced > 0 ? '继续开票' : '登记发票'}
+            </Button>
           )}
-          {isAdmin && r.needs_red_reversal && (
-            <Button type="link" size="small" danger onClick={() => openRegister(r, 'red_reversal')}>登记红冲</Button>
+          {isAdmin && row.needs_red_reversal && requiredRedReversal > 0 && (
+            <Button type="link" size="small" danger onClick={() => openRegister(row, 'red_reversal')}>登记红冲</Button>
           )}
-          {r.invoices.length > 0 && (
-            <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => openInvoiceRecords(r)}>查看记录</Button>
+          {row.invoices.length > 0 && (
+            <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => openInvoiceRecords(row)}>查看记录</Button>
           )}
-          {!isAdmin && r.invoices.length === 0 && <Text type="secondary">—</Text>}
-        </Space>
-      ),
+          {!isAdmin && row.invoices.length === 0 && <Text type="secondary">—</Text>}
+        </Space>;
+      },
     },
   ];
 
   return (
     <div className="finance-invoice-panel">
-      <section className="finance-overview" aria-label="发票概览">
+      {!ordersQuery.isError && <section className="finance-overview" aria-label="发票概览">
         <div className="finance-overview-item finance-overview-item-info">
           <span className="finance-overview-icon"><FileTextOutlined /></span>
-          <div><Text type="secondary">待开票</Text><strong>{ordersQuery.data?.pending_count ?? 0}</strong></div>
+          <div><Text type="secondary">{invoiceStatusMeta.pending.label}</Text><strong>{ordersQuery.data?.pending_count ?? '—'}</strong></div>
         </div>
         <div className="finance-overview-item finance-overview-item-warning">
           <span className="finance-overview-icon"><RollbackOutlined /></span>
-          <div><Text type="secondary">需冲红</Text><strong>{ordersQuery.data?.needs_red_reversal_count ?? 0}</strong></div>
+          <div><Text type="secondary">{invoiceStatusMeta.needs_red_reversal.label}</Text><strong>{ordersQuery.data?.needs_red_reversal_count ?? '—'}</strong></div>
         </div>
         <div className="finance-overview-item finance-overview-item-success">
           <span className="finance-overview-icon"><CheckCircleOutlined /></span>
-          <div><Text type="secondary">已开票订单</Text><strong>{ordersQuery.data?.issued_count ?? 0}</strong></div>
+          <div><Text type="secondary">{invoiceStatusMeta.issued.label}订单</Text><strong>{ordersQuery.data?.issued_count ?? '—'}</strong></div>
         </div>
-      </section>
+      </section>}
 
       <div className="finance-context-banner">
         <InfoCircleOutlined />
-        <Text><Text strong>开票规则：</Text>支持分次开票，累计金额达到订单应开金额后自动完成；退款订单单独提示冲红。</Text>
+        <Text><Text strong>开票规则：</Text>支持先票后款及分次开票；退款会扣减有效可开上限，净已开超出上限的部分需冲红。</Text>
       </div>
 
       <div className="finance-toolbar">
@@ -467,19 +520,18 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
             allowClear placeholder="全部状态" className="finance-filter-status"
             value={status}
             onChange={(v) => setStatus(v)}
-            options={[
-              { label: '待开票', value: 'pending' },
-              { label: '需冲红', value: 'needs_red_reversal' },
-              { label: '已开票', value: 'issued' },
-            ]}
+            options={INVOICE_STATUS_OPTIONS}
           />
           <Input.Search placeholder="搜索订单号 / 付款方" allowClear className="finance-filter-search" onSearch={setSearch} />
-          <Text type="secondary">共 {ordersQuery.data?.total ?? 0} 条订单</Text>
+          {!ordersQuery.isError && ordersQuery.data && <Text type="secondary">共 {ordersQuery.data.total} 条订单</Text>}
         </div>
         <Button icon={<ReloadOutlined />} onClick={() => ordersQuery.refetch()} loading={ordersQuery.isFetching}>刷新</Button>
       </div>
 
-      <Table<InvoiceOrderRow>
+      {ordersQuery.isError ? <FinanceListError
+        title="发票工作台未能加载" error={ordersQuery.error}
+        retry={() => void ordersQuery.refetch()} retrying={ordersQuery.isFetching}
+      /> : <Table<InvoiceOrderRow>
         className="finance-data-table"
         rowKey="order_id"
         size="small"
@@ -489,43 +541,60 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
         pagination={false}
         scroll={{ x: 1120 }}
         locale={{ emptyText: '暂无需处理的发票（需开票订单 / 已登记发票的订单会出现在此）' }}
-      />
+      />}
 
       <Modal
         className="finance-form-modal"
-        title={target ? `登记发票 · ${target.order_code || `#${target.order_id}`}（${target.payer_name}）` : ''}
+        title={target ? `${editingInvoice ? '修改发票登记' : '登记发票'} · ${target.order_code || `#${target.order_id}`}（${target.payer_name}）` : ''}
         open={target !== null}
-        onCancel={() => { setTarget(null); setPendingInvoiceFile(null); }}
+        onCancel={() => { if (!createMutation.isPending && !updateMutation.isPending) closeInvoiceForm(); }}
         onOk={() => form.submit()}
         okText="保存"
-        confirmLoading={createMutation.isPending}
+        confirmLoading={createMutation.isPending || updateMutation.isPending}
         destroyOnHidden
       >
+        {targetMetrics && <InvoiceAmountSummary metrics={targetMetrics} />}
         <Form<InvoiceFormValues> form={form} layout="vertical" onFinish={submit}>
-          <Space style={{ display: 'flex' }} align="start">
+          <Space style={{ display: 'flex' }} align="start" wrap>
             <Form.Item name="invoice_type" label="发票类型" style={{ width: 140 }}>
-              <Select options={[{ label: '正票', value: 'normal' }, { label: '红冲', value: 'red_reversal' }]} />
+              <Select
+                options={INVOICE_TYPE_OPTIONS}
+                disabled={!!editingInvoice}
+                onChange={(type: InvoiceType) => {
+                  if (targetMetrics) form.setFieldValue('amount', type === 'red_reversal'
+                    ? targetMetrics.requiredRedReversal : targetMetrics.remainingNormal);
+                }}
+              />
             </Form.Item>
             <Form.Item name="invoice_no" label="发票号" style={{ width: 220 }}>
               <Input placeholder="可空" />
             </Form.Item>
           </Space>
-          <Space style={{ display: 'flex' }} align="start">
+          <Space style={{ display: 'flex' }} align="start" wrap>
             <Form.Item
               name="amount"
-              label="开票金额"
+              label={selectedInvoiceType === 'red_reversal' ? '冲红金额' : '开票金额'}
               style={{ width: 160 }}
-              rules={[{ required: true, message: '请输入开票金额' }]}
-              extra={selectedInvoiceType === 'normal' && target
-                ? `本次最多可开 ¥${target.remaining_invoice_amount}`
-                : undefined}
+              dependencies={['invoice_type']}
+              rules={editingInvoice?.invoice_type === 'red_reversal' ? undefined : [
+                { required: true, message: '请输入金额' },
+                { type: 'number', min: 0.01, message: '金额必须大于 0' },
+                ({ getFieldValue }) => ({
+                  validator: (_, value: number | null | undefined) => !editingInvoice && getFieldValue('invoice_type') === 'normal'
+                    && targetMetrics && value != null && value > targetMetrics.remainingNormal
+                    ? Promise.reject(new Error(`超过待开金额 ${formatMoney(targetMetrics.remainingNormal)}`))
+                    : Promise.resolve(),
+                }),
+              ]}
+              extra={!editingInvoice && targetMetrics ? (selectedInvoiceType === 'red_reversal'
+                ? `当前需冲红 ${formatMoney(targetMetrics.requiredRedReversal)}`
+                : `本次最多可开 ${formatMoney(targetMetrics.remainingNormal)}`) : undefined}
             >
               <InputNumber
                 prefix="¥"
-                min={0.01}
-                max={selectedInvoiceType === 'normal' && target
-                  ? Number(target.remaining_invoice_amount)
-                  : undefined}
+                min={editingInvoice?.invoice_type === 'red_reversal' ? undefined : 0.01}
+                max={!editingInvoice && selectedInvoiceType === 'normal' && targetMetrics && targetMetrics.remainingNormal > 0
+                  ? targetMetrics.remainingNormal : undefined}
                 precision={2}
                 style={{ width: '100%' }}
               />
@@ -547,7 +616,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
               readOnly
             />
           </Form.Item>
-          <Form.Item
+          {!editingInvoice && <Form.Item
             label="电子发票（选填）"
             extra="支持 PDF、JPG、PNG，最大 20MB；不上传也可以正常保存，之后可在发票记录中补传。"
           >
@@ -568,7 +637,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
             >
               <Button icon={<UploadOutlined />}>选择电子发票</Button>
             </Upload>
-          </Form.Item>
+          </Form.Item>}
           <Form.Item name="notes" label="备注">
             <Input.TextArea rows={2} />
           </Form.Item>
@@ -577,23 +646,19 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
 
       <Modal
         title={viewing ? `发票记录 · ${viewing.order_code || `#${viewing.order_id}`}（${viewing.payer_name}）` : '发票记录'}
-        open={viewing !== null}
+        open={viewing !== null && !editingInvoice}
         onCancel={closeInvoiceRecords}
         footer={<Button onClick={closeInvoiceRecords}>关闭</Button>}
         width={1000}
         destroyOnHidden
       >
-        <div className="finance-record-summary">
-          <div><Text type="secondary">订单应开</Text><strong>¥{viewing?.total_amount ?? '0.00'}</strong></div>
-          <div><Text type="secondary">累计已开</Text><strong>¥{viewing?.normal_invoiced_amount ?? '0.00'}</strong></div>
-          <div><Text type="secondary">剩余待开</Text><strong>¥{viewing?.remaining_invoice_amount ?? '0.00'}</strong></div>
-        </div>
+        {viewing && <InvoiceAmountSummary metrics={computeInvoiceReversalMetrics(viewing)} />}
         <div className="finance-record-list">
           {viewing?.invoices.map((inv) => (
             <div className="finance-record-item" key={inv.id}>
-              <Tag color={inv.invoice_type === 'red_reversal' ? 'red' : 'blue'}>{INVOICE_TYPE_LABELS[inv.invoice_type]}</Tag>
+              <InvoiceTypePill type={inv.invoice_type} />
               <div className="finance-record-main">
-                <Text strong>{inv.amount == null ? '金额未填写' : `¥${inv.amount}`}</Text>
+                <Text strong>{formatMoney(inv.amount, '金额未填写')}</Text>
                 <Text type="secondary">
                   {inv.invoice_no ? `发票号 ${inv.invoice_no}` : '未填写发票号'} · {inv.issued_date || '未填写开票日期'}
                 </Text>
@@ -675,7 +740,8 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
                   )}
                 </div>
               </div>
-              {isAdmin && (
+              {isAdmin && <Space size={0} wrap>
+                <Button type="link" size="small" onClick={() => viewing && openInvoiceEdit(viewing, inv)}>修改登记</Button>
                 <Popconfirm
                   title="删除该发票登记？"
                   description="删除后会重新计算订单开票进度。"
@@ -684,9 +750,9 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
                   okButtonProps={{ danger: true }}
                   onConfirm={() => deleteMutation.mutate(inv.id)}
                 >
-                  <Button className="finance-record-delete" danger type="text" icon={<DeleteOutlined />} loading={deleteMutation.isPending}>删除记录</Button>
+                  <Button danger type="link" size="small" icon={<DeleteOutlined />} loading={deleteMutation.isPending}>删除记录</Button>
                 </Popconfirm>
-              )}
+              </Space>}
             </div>
           ))}
         </div>
@@ -802,6 +868,11 @@ interface SettlementPaymentFormValues {
   paid_date: Dayjs;
   on_time?: boolean;
   notes?: string;
+}
+
+function SettlementInvoicePill({ status }: { status: SettlementInvoiceStatus }) {
+  const issued = invoiceStatusMeta.issued;
+  return status === 'issued' ? <StatusPill tone={issued.tone}>{issued.label}</StatusPill> : <StatusPill>未开票</StatusPill>;
 }
 
 function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
@@ -1190,8 +1261,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
     },
     {
       title: '开票状态', key: 'invoice_status', width: 100,
-      render: (_: unknown, r) =>
-        <Tag color={r.invoice_status === 'issued' ? 'green' : 'default'}>{SETTLEMENT_INVOICE_STATUS_LABELS[r.invoice_status]}</Tag>,
+      render: (_: unknown, r) => <SettlementInvoicePill status={r.invoice_status} />,
     },
     { title: '收付状态', dataIndex: 'payment_status', key: 'payment_status', width: 100, render: (v: SettlementPaymentStatus) => <Tag color={v === 'paid' ? 'blue' : v === 'partial' ? 'gold' : 'default'}>{SETTLEMENT_PAYMENT_STATUS_LABELS[v]}</Tag> },
     {
@@ -1269,7 +1339,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
             }))}
           />
           <Input.Search placeholder="搜索系统/外部单号 / 发票号" allowClear className="finance-filter-search" onSearch={(v) => setFilters((f) => ({ ...f, q: v || undefined }))} />
-          <Text type="secondary">共 {listQuery.data?.length ?? 0} 条记录</Text>
+          {!listQuery.isError && listQuery.data && <Text type="secondary">共 {listQuery.data.length} 条记录</Text>}
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => listQuery.refetch()} loading={listQuery.isFetching}>刷新</Button>
@@ -1277,7 +1347,10 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
         </Space>
       </div>
 
-      <Table<Settlement>
+      {listQuery.isError ? <FinanceListError
+        title="渠道结算未能加载" error={listQuery.error}
+        retry={() => void listQuery.refetch()} retrying={listQuery.isFetching}
+      /> : <Table<Settlement>
         className="finance-data-table"
         rowKey="id"
         size="small"
@@ -1287,7 +1360,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
         pagination={false}
         scroll={{ x: 2500 }}
         locale={{ emptyText: '暂无结算记录（点「新增结算」登记渠道结算与退报周期）' }}
-      />
+      />}
 
       <Modal
         title={(
@@ -1501,7 +1574,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
           <section>
             <Divider titlePlacement="start" plain>开票</Divider>
             <Space wrap>
-              <Tag color={detail.invoice_status === 'issued' ? 'green' : 'default'}>{SETTLEMENT_INVOICE_STATUS_LABELS[detail.invoice_status]}</Tag>
+              <SettlementInvoicePill status={detail.invoice_status} />
               {detail.invoice_no && <Text>发票号：{detail.invoice_no}</Text>}
               {detail.invoice_date && <Text>开票日期：{detail.invoice_date}</Text>}
               {isAdmin && <Button type="primary" onClick={openInvoiceRegister}>{detail.direction === 'receivable' ? '登记我方开票' : '登记收到发票'}</Button>}

@@ -37,6 +37,7 @@ import {
 } from '@ant-design/icons';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import dayjs from 'dayjs';
+import { invalidateLogisticsSyncDomain } from '../api/invalidation';
 import { getIssue } from '../api/issues';
 import { getReport } from '../api/reports';
 import { getShippingDetails } from '../api/shippingDetails';
@@ -758,11 +759,7 @@ export default function WaybillImportWorkbench() {
       const response = await confirmWaybillImport(batch.id);
       setBatch(response.data);
       queryClient.setQueryData(['waybillImportDraft', issueId], response.data.unmatched_rows > 0 ? response.data : null);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingFulfillment', issueId] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       message.success(`已核销 ${response.data.matched_quantity.toLocaleString()} 份。${confirmedNotice}`);
     } catch (error) {
       message.error(logisticsApiErrorMessage(error, '确认导入失败'));

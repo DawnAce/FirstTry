@@ -60,6 +60,9 @@ export interface InvoiceOrderRow {
   invoice_state: InvoiceState;
   needs_red_reversal: boolean;
   order_voided: boolean;
+  commercial_status?: string | null;
+  effective_invoicable_amount?: string | null;
+  required_red_reversal_amount?: string | null;
 }
 
 export interface InvoiceOrdersOut {

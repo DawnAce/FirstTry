@@ -46,7 +46,7 @@ export interface Demand extends Omit<DemandInput, 'pricing_mode'> {
   id: number;
   partner_name: string;
   display_name: string;
-  status: 'draft' | 'confirmed' | 'superseded';
+  status: 'draft' | 'confirmed' | 'superseded' | 'void';
   supersedes_id: number | null;
   confirmed_at: string | null;
   pricing: Record<string, PricingBasis> | null;
@@ -89,6 +89,8 @@ export const getDemand = (id: number) => api.get<Demand>(`/channel-demands/${id}
 export const saveDemand = (body: DemandInput, id?: number) => id ? api.put<Demand>(`/channel-demands/${id}`, body) : api.post<Demand>('/channel-demands', body);
 export const confirmDemand = (id: number, version: number) => api.post<Demand>(`/channel-demands/${id}/confirm`, { version, reviewed: true });
 export const reviseDemand = (id: number, version: number) => api.post<Demand>(`/channel-demands/${id}/revise`, { version });
+export const withdrawDemand = (id: number, version: number, reason?: string | null) =>
+  api.post<Demand>(`/channel-demands/${id}/withdraw`, { version, reason: reason ?? null });
 export const getDemandTrace = (id: number) => api.get<DemandTrace[]>(`/channel-demands/${id}/trace`);
 export const getDemandPrint = (id: number) => api.get<DemandPrintPreview>(`/channel-demands/print/${id}`);
 export const applyDemandPrint = (id: number, token: string) => api.post<DemandPrintPreview>(`/channel-demands/print/${id}/apply`, { token });

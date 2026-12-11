@@ -1,7 +1,75 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createReportSaveQueue } from './ReportEditor';
 import { sortVisibleSocialUseEntries } from './reportOrder';
 import { calculateSocialDistributionTotal } from './reportTotals';
 import { formatIssueReportTitle } from './reportTitle';
+
+describe('切期保存隔离', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('切期或卸载时清除两类计时器，只保存新一期排入的快照', async () => {
+    vi.useFakeTimers();
+    const activeIssueIdRef = { current: 1 as number | null };
+    const queue = createReportSaveQueue(activeIssueIdRef);
+    const save = vi.fn(async () => {});
+    queue.schedule('report', { issueId: 1, data: [101] }, save);
+    queue.schedule('temp', { issueId: 1, data: [102] }, save);
+    expect(vi.getTimerCount()).toBe(2);
+
+    activeIssueIdRef.current = null;
+    queue.reset();
+    expect(vi.getTimerCount()).toBe(0);
+
+    activeIssueIdRef.current = 2;
+    queue.schedule('report', { issueId: 2, data: [201] }, save);
+    queue.schedule('temp', { issueId: 2, data: [202] }, save);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(save.mock.calls).toEqual([[{ issueId: 2, data: [201] }], [{ issueId: 2, data: [202] }]]);
+  });
+
+  it('即使计时器未清理，也拒绝旧期快照及旧的手动保存或预览回调', async () => {
+    vi.useFakeTimers();
+    const activeIssueIdRef = { current: 1 as number | null };
+    const queue = createReportSaveQueue(activeIssueIdRef);
+    const save = vi.fn(async () => {});
+    const oldSnapshot = { issueId: 1, data: [101] };
+    queue.schedule('report', oldSnapshot, save);
+    queue.schedule('temp', oldSnapshot, save);
+    activeIssueIdRef.current = 2;
+
+    expect(await queue.run(oldSnapshot, save)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('已发出的 A 期请求仍绑定 A，迟到的结果不会提交到切走或重新打开的 A', async () => {
+    const activeIssueIdRef = { current: 1 as number | null };
+    const queue = createReportSaveQueue(activeIssueIdRef);
+    let finishA!: () => void;
+    const response = new Promise<void>(resolve => { finishA = resolve; });
+    const saved = vi.fn();
+    const saveA = vi.fn(() => response);
+    const queuedSaveA = vi.fn(async () => {});
+    const savingA = queue.run({ issueId: 1, data: [101] }, saveA, saved);
+    const queuedA = queue.run({ issueId: 1, data: [102] }, queuedSaveA, saved);
+    await Promise.resolve();
+    expect(saveA).toHaveBeenCalledWith({ issueId: 1, data: [101] });
+
+    queue.reset();
+    activeIssueIdRef.current = 2;
+    const saveB = vi.fn(async () => {});
+    expect(await queue.run({ issueId: 2, data: [201] }, saveB, saved)).toBe(true);
+    expect(saveB).toHaveBeenCalledWith({ issueId: 2, data: [201] });
+
+    queue.reset();
+    activeIssueIdRef.current = 1;
+    finishA();
+    expect(await savingA).toBe(false);
+    expect(await queuedA).toBe(false);
+    expect(queuedSaveA).not.toHaveBeenCalled();
+    expect(saved).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('formatIssueReportTitle', () => {
   it('includes the annual sequence label when the issue has one', () => {

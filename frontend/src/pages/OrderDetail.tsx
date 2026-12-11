@@ -4,7 +4,6 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
-  Badge,
   Button,
   Card,
   DatePicker,
@@ -75,7 +74,10 @@ import type {
   RefundOut,
   RefundPayload,
 } from '../api/orders';
+import { getApiErrorMessage } from '../api/errorMessage';
+import { appQueryKeys, invalidateLogisticsSyncDomain, invalidateOrderDomain, invalidatePostalChangeDomain } from '../api/invalidation';
 import { getIssues } from '../api/issues';
+import { sourceQueryKeys } from '../api/orderSources';
 import {
   applyAddressChange,
   createAddressChange,
@@ -92,23 +94,23 @@ import type {
   Ticket,
 } from '../api/postal';
 import { useAuth } from '../contexts/AuthContext';
-import { SuccessCheckIcon } from '../components/UiPrimitives';
+import { StatusPill, SuccessCheckIcon } from '../components/UiPrimitives';
+import {
+  formatMoney, invoiceStatusMeta, orderCommercialStatusMeta, orderStatusMeta, paymentMethodMeta,
+  resolveEffectiveRecipient, salesSourceMeta,
+} from '../utils/displayDictionary';
+import type { EffectiveRecipient } from '../utils/displayDictionary';
 import {
   billingTypeLabel,
   canCancelOrder,
   canEditOrder,
   canRefundOrder,
   canVoidOrder,
-  commercialStatusColor,
-  commercialStatusLabel,
   entryMethodLabel,
   eventTypeLabel,
   fulfillmentTypeLabel,
   formatCoverage,
-  formatCurrency,
   publicationLabel,
-  statusBadgeColor,
-  statusLabel,
   subscriptionTermLabel,
   targetStatusLabel,
 } from './orderUtils';
@@ -123,9 +125,13 @@ const onlyPostal = (items: OrderItemOut[]) => items.length > 0 && items.every(it
   && !item.allocations.some(allocation => allocation.targets.some(target => isSourceDeliveryTarget(target) && target.status === 'active' && target.shipping_channel === 'zto_outsource')));
 
 export default function OrderDetail() {
+  const { id } = useParams<{ id: string }>();
+  // Order-bound modal and shipping-preview state reset together when changing route IDs.
+  return <OrderDetailPage key={id} orderId={Number(id)} />;
+}
+
+function OrderDetailPage({ orderId }: { orderId: number }) {
   const { isAdmin, canMutate } = useAuth();
-  const params = useParams<{ id: string }>();
-  const orderId = params.id ? Number(params.id) : NaN;
   const navigate = useNavigate();
   const location = useLocation();
   const justActivated = Boolean((location.state as { justActivated?: boolean } | null)?.justActivated);
@@ -165,13 +171,13 @@ export default function OrderDetail() {
   });
 
   const postalDeliveriesQuery = useQuery({
-    queryKey: ['postalDeliveries', 'order', orderId],
+    queryKey: [...appQueryKeys.postalDeliveries, 'order', orderId],
     queryFn: () => listDeliveries({ order_id: orderId, page_size: 200 }).then((r) => r.data),
     enabled: Number.isFinite(orderId),
   });
 
   const postalTicketsQuery = useQuery({
-    queryKey: ['postalTickets', 'order', orderId],
+    queryKey: [...appQueryKeys.postalTickets, 'order', orderId],
     queryFn: () => listTickets({ order_id: orderId, page_size: 200 }).then((r) => r.data),
     enabled: Number.isFinite(orderId),
   });
@@ -182,57 +188,51 @@ export default function OrderDetail() {
     enabled: Number.isFinite(orderId),
   });
 
+  const invalidateOrderChanges = () => {
+    void invalidateOrderDomain(queryClient, { orderId, includeFinance: true, includePostal: true, includeLogistics: true });
+    void queryClient.invalidateQueries({ queryKey: sourceQueryKeys.all });
+  };
+
   const voidMutation = useMutation({
-    mutationFn: ({ id, reason }: { id: number; reason: string }) => voidOrder(id, reason),
+    mutationFn: (reason: string) => voidOrder(orderId, reason),
     onSuccess: () => {
       message.success('订单已作废');
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
+      invalidateOrderChanges();
       setVoidModalOpen(false);
       setVoidReason('');
     },
-    onError: () => {
-      message.error('作废失败');
-    },
+    onError: (error) => message.error(getApiErrorMessage(error, '作废失败')),
   });
-
-  const serverDetail = (err: unknown): string | undefined =>
-    (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
 
   const refundMutation = useMutation({
     mutationFn: (payload: RefundPayload) => refundOrder(orderId, payload),
     onSuccess: () => {
       message.success('已记录退款');
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
+      invalidateOrderChanges();
       setRefundModalOpen(false);
     },
-    onError: (err: unknown) => {
-      message.error(serverDetail(err) ?? '退款失败');
-    },
+    onError: (error) => message.error(getApiErrorMessage(error, '退款失败')),
   });
 
   const cancelMutation = useMutation({
     mutationFn: (reason: string) => cancelOrder(orderId, reason),
     onSuccess: () => {
       message.success('订单已取消');
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
+      invalidateOrderChanges();
       setCancelModalOpen(false);
       setCancelReason('');
     },
-    onError: (err: unknown) => {
-      message.error(serverDetail(err) ?? '取消失败');
-    },
+    onError: (error) => message.error(getApiErrorMessage(error, '取消失败')),
   });
 
   const paymentMutation = useMutation({
     mutationFn: (payload: PaymentPayload) => recordPayment(orderId, payload),
     onSuccess: () => {
       message.success('已记录收款');
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
+      invalidateOrderChanges();
       setPaymentModalOpen(false);
     },
-    onError: (err: unknown) => {
-      message.error(serverDetail(err) ?? '收款失败');
-    },
+    onError: (error) => message.error(getApiErrorMessage(error, '收款失败')),
   });
 
   if (!Number.isFinite(orderId)) {
@@ -264,7 +264,7 @@ export default function OrderDetail() {
         type="error"
         showIcon
         title="加载订单失败"
-        description={String(orderQuery.error ?? '订单不存在')}
+        description={getApiErrorMessage(orderQuery.error, '未能取得订单详情，请重试')}
         action={
           <Space>
             <Button onClick={() => orderQuery.refetch()} size="small">
@@ -280,6 +280,12 @@ export default function OrderDetail() {
   }
 
   const order = orderQuery.data;
+  const canRecordPayment = canMutate && order.status === 'active' && order.commercial_status !== 'cancelled';
+  const orderStatus = orderStatusMeta[order.status];
+  const commercialStatus = order.commercial_status ? orderCommercialStatusMeta[order.commercial_status] : null;
+  const invoiceStatus = invoiceStatusMeta[order.invoice_state];
+  const salesSource = salesSourceMeta(order.source_platform);
+  const paymentMethodDisplay = order.payment_method ? paymentMethodMeta[order.payment_method] : null;
   const headerCoverage = computeOrderCoverage(order.items);
   const progressSummary = computeOrderProgress(order.items);
   const termSummary = computeOrderTermSummary(order.items);
@@ -288,6 +294,14 @@ export default function OrderDetail() {
   const progressPercent = progressSummary.expected > 0
     ? Math.min(100, Math.round((progressSummary.fulfilled / progressSummary.expected) * 100))
     : 0;
+  const postalDeliveries = postalDeliveriesQuery.data?.rows ?? [];
+  const fulfillmentByItem = resolveFulfillmentRows(order.id, order.items, postalDeliveries);
+  const postalDeliveryError = postalDeliveriesQuery.isError ? (
+    <Alert type="error" showIcon title="加载邮局投递失败"
+      description={getApiErrorMessage(postalDeliveriesQuery.error, '未能核对当前邮局投递信息')}
+      action={<Button size="small" loading={postalDeliveriesQuery.isFetching} onClick={() => void postalDeliveriesQuery.refetch()}>重试</Button>}
+    />
+  ) : null;
   const postalTickets = postalTicketsQuery.data?.rows ?? [];
   const addressTickets = postalTickets.filter((ticket) => ticket.type === 'address');
   const complaintTickets = postalTickets.filter((ticket) => ticket.type === 'complaint');
@@ -305,7 +319,7 @@ export default function OrderDetail() {
       message.warning('请填写作废理由（至少 2 个字符）');
       return;
     }
-    voidMutation.mutate({ id: order.id, reason });
+    voidMutation.mutate(reason);
   };
 
   const openRefundModal = () => {
@@ -343,6 +357,7 @@ export default function OrderDetail() {
     setPaymentModalOpen(true);
   };
   const handlePaymentSubmit = () => {
+    if (!canRecordPayment) return;
     if (!paymentAmount || paymentAmount <= 0) {
       message.warning('请输入收款金额（大于 0）');
       return;
@@ -375,16 +390,12 @@ export default function OrderDetail() {
           <div>
             <div className="order-title-line">
               <h1>{order.order_code ?? `订单 #${order.id}`}</h1>
-              <Badge status={statusBadgeColor(order.status)} text={statusLabel(order.status)} />
-              {order.commercial_status && (
-                <Tag color={commercialStatusColor(order.commercial_status)}>
-                  {commercialStatusLabel(order.commercial_status)}
-                </Tag>
-              )}
+              <StatusPill tone={orderStatus.tone}>{orderStatus.label}</StatusPill>
+              {commercialStatus && <StatusPill tone={commercialStatus.tone}>{commercialStatus.label}</StatusPill>}
               <Tag icon={<InboxOutlined />}>{entryMethodLabel(order.entry_method)}</Tag>
             </div>
             <p>
-              {order.source_platform ?? '未知平台'} · {order.source_store ?? '未知店铺'} · {order.external_order_no ?? '无来源单号'}
+              {salesSource.label} · {order.source_store ?? '未知店铺'} · {order.external_order_no ?? '无来源单号'}
             </p>
           </div>
         </div>
@@ -397,7 +408,7 @@ export default function OrderDetail() {
               编辑
             </Button>
           )}
-          {canMutate && order.status === 'active' && (
+          {canRecordPayment && (
             <Button icon={<DollarOutlined />} onClick={openPaymentModal}>
               记一笔收款
             </Button>
@@ -435,7 +446,7 @@ export default function OrderDetail() {
             <div><strong>{order.payer_name}</strong><small>{order.payer_contact || '未记录联系方式'}</small></div>
           </div>
         </div>
-        <div className="order-detail-overview-cell is-amount"><span>订单总额</span><strong>{formatCurrency(order.total_amount)}</strong></div>
+        <div className="order-detail-overview-cell is-amount"><span>订单应收</span><strong>{formatMoney(order.total_amount)}</strong></div>
         <div className="order-detail-overview-cell"><span>订阅周期</span><strong>{termSummary}</strong></div>
         <div className="order-detail-overview-cell"><span>覆盖期</span><strong>{headerCoverage}</strong></div>
       </section>
@@ -459,7 +470,7 @@ export default function OrderDetail() {
           {progressSummary.postalOnly ? (
             <span>
               <small>邮局投递</small>
-              <strong>{postalDeliveriesQuery.isLoading ? '-' : postalDeliveriesQuery.data?.total ? `已关联 · ${postalDeliveriesQuery.data.total} 条` : '未关联'}</strong>
+              <strong>{postalDeliveriesQuery.isError ? '加载失败' : postalDeliveriesQuery.isLoading ? '核对中' : postalDeliveriesQuery.data?.total ? `已关联 · ${postalDeliveriesQuery.data.total} 条` : '未关联'}</strong>
             </span>
           ) : (
             <span><small>已同步</small><strong>{progressSummary.synced} 期</strong></span>
@@ -482,10 +493,11 @@ export default function OrderDetail() {
                 children: (
                   <ItemsTab
                     items={order.items}
-                    deliveries={postalDeliveriesQuery.data?.rows ?? []}
+                    fulfillmentByItem={fulfillmentByItem}
                     addressTickets={addressTickets}
                     complaintTickets={complaintTickets}
                     makeupTasks={makeupTasks}
+                    deliveryState={postalDeliveryError ?? (postalDeliveriesQuery.isLoading ? <Spin size="small" /> : null)}
                     addressLoading={postalTicketsQuery.isLoading}
                   />
                 ),
@@ -501,9 +513,10 @@ export default function OrderDetail() {
                 children: (
                   <FulfillmentDossierTab
                     items={order.items}
-                    deliveries={postalDeliveriesQuery.data?.rows ?? []}
+                    fulfillmentByItem={fulfillmentByItem}
                     addressTickets={addressTickets}
                     complaintTickets={complaintTickets}
+                    deliveryError={postalDeliveryError}
                     loading={postalDeliveriesQuery.isLoading || postalTicketsQuery.isLoading}
                     canMutate={canMutate}
                     onStartAddressChange={setAddressFormDelivery}
@@ -521,7 +534,7 @@ export default function OrderDetail() {
                     totalAmount={order.total_amount}
                     paidAmount={order.paid_amount}
                     outstandingAmount={order.outstanding_amount}
-                    canRecordPayment={canMutate && order.status === 'active'}
+                    canRecordPayment={canRecordPayment}
                     onRecordPayment={openPaymentModal}
                   />
                 ),
@@ -543,7 +556,8 @@ export default function OrderDetail() {
                   <EventsTab
                     events={eventsQuery.data ?? []}
                     loading={eventsQuery.isLoading}
-                    error={eventsQuery.isError ? String(eventsQuery.error) : null}
+                    error={eventsQuery.isError ? getApiErrorMessage(eventsQuery.error, '未能取得订单事件，请重试') : null}
+                    onRetry={() => void eventsQuery.refetch()}
                   />
                 ),
               },
@@ -555,36 +569,29 @@ export default function OrderDetail() {
           <Card
             className="order-detail-side-card"
             title={<span><DollarOutlined />收款与发票</span>}
-            extra={canMutate && order.status === 'active' ? <Button type="link" onClick={openPaymentModal}>记一笔收款</Button> : null}
+            extra={canRecordPayment ? <Button type="link" onClick={openPaymentModal}>记一笔收款</Button> : null}
           >
             <div className="order-detail-money-panel">
-              <div><span>订单应收</span><strong>{formatCurrency(order.total_amount)}</strong></div>
-              <div><span>累计已付</span><strong className="is-paid">{formatCurrency(order.paid_amount)}</strong></div>
-              <div><span>待收金额</span><strong className={Number(order.outstanding_amount) > 0 ? 'is-due' : 'is-paid'}>{Number(order.outstanding_amount) > 0 ? formatCurrency(order.outstanding_amount) : '已付清'}</strong></div>
+              <div><span>订单应收</span><strong>{formatMoney(order.total_amount)}</strong></div>
+              <div><span>累计已付</span><strong className="is-paid">{formatMoney(order.paid_amount)}</strong></div>
+              <div><span>待收金额</span><strong className={Number(order.outstanding_amount) > 0 ? 'is-due' : 'is-paid'}>{Number(order.outstanding_amount) > 0 ? formatMoney(order.outstanding_amount) : '已付清'}</strong></div>
             </div>
             <div className={`order-detail-invoice-state is-${order.invoice_state}`}>
               <span>发票状态</span>
               <div>
-                <strong>
-                  {order.invoice_state === 'not_required' && '无需发票'}
-                  {order.invoice_state === 'issued' && '已开具'}
-                  {order.invoice_state === 'needs_red_reversal' && '需冲红'}
-                  {order.invoice_state === 'pending' && (
-                    Number(order.normal_invoiced_amount) > 0 ? '部分开票' : '需要发票 · 待开具'
-                  )}
-                </strong>
+                <StatusPill tone={invoiceStatus.tone}>{invoiceStatus.label}</StatusPill>
                 {order.invoice_state === 'issued' && (
-                  <small>累计已开 {formatCurrency(order.normal_invoiced_amount)}</small>
+                  <small>累计已开 {formatMoney(order.normal_invoiced_amount)}</small>
                 )}
                 {order.invoice_state === 'pending' && (
                   <small>
                     {Number(order.normal_invoiced_amount) > 0
-                      ? `已开 ${formatCurrency(order.normal_invoiced_amount)} · 待开 ${formatCurrency(order.remaining_invoice_amount)}`
-                      : `待开 ${formatCurrency(order.remaining_invoice_amount)}`}
+                      ? `已开 ${formatMoney(order.normal_invoiced_amount)} · 待开 ${formatMoney(order.remaining_invoice_amount)}`
+                      : `待开 ${formatMoney(order.remaining_invoice_amount)}`}
                   </small>
                 )}
                 {order.invoice_state === 'needs_red_reversal' && (
-                  <small>已开 {formatCurrency(order.normal_invoiced_amount)} · 已退款 {formatCurrency(order.refunded_amount)}</small>
+                  <small>已开 {formatMoney(order.normal_invoiced_amount)} · 已退款 {formatMoney(order.refunded_amount)}</small>
                 )}
                 {Number(order.normal_invoiced_amount) > 0 && (
                   <Button
@@ -608,9 +615,9 @@ export default function OrderDetail() {
           >
             <dl className="order-detail-info-list">
               <div><dt>下单日期</dt><dd>{order.order_date}</dd></div>
-              <div><dt>来源平台</dt><dd>{order.source_platform ?? '-'}</dd></div>
+              <div><dt>来源平台</dt><dd><StatusPill tone={salesSource.tone} dot={false}>{salesSource.label}</StatusPill></dd></div>
               <div><dt>来源店铺</dt><dd>{order.source_store ?? '-'}</dd></div>
-              <div><dt>支付方式</dt><dd>{order.payment_method ?? '-'}</dd></div>
+              <div><dt>支付方式</dt><dd>{paymentMethodDisplay ? <StatusPill tone={paymentMethodDisplay.tone} dot={false}>{paymentMethodDisplay.label}</StatusPill> : '未记录方式'}</dd></div>
               <div><dt>收款经办</dt><dd>{order.payment_collector ?? '-'}</dd></div>
               {order.campaign && <div><dt>营销活动</dt><dd>{order.campaign}</dd></div>}
               {order.invoice_required && <div><dt>发票抬头</dt><dd>{order.invoice_title ?? '-'}</dd></div>}
@@ -628,8 +635,7 @@ export default function OrderDetail() {
         onCreated={(change) => {
           setAddressFormDelivery(null);
           setAddressDetailId(change.id);
-          queryClient.invalidateQueries({ queryKey: ['postalTickets', 'order', order.id] });
-          queryClient.invalidateQueries({ queryKey: orderQueryKeys.events(order.id) });
+          void invalidatePostalChangeDomain(queryClient, { orderId: order.id });
         }}
       />
 
@@ -637,12 +643,7 @@ export default function OrderDetail() {
         addressId={addressDetailId}
         isAdmin={isAdmin}
         onClose={() => setAddressDetailId(null)}
-        onApplied={() => {
-          queryClient.invalidateQueries({ queryKey: orderQueryKeys.detail(order.id) });
-          queryClient.invalidateQueries({ queryKey: ['postalDeliveries', 'order', order.id] });
-          queryClient.invalidateQueries({ queryKey: ['postalTickets', 'order', order.id] });
-          queryClient.invalidateQueries({ queryKey: orderQueryKeys.events(order.id) });
-        }}
+        onApplied={() => void invalidatePostalChangeDomain(queryClient, { orderId: order.id })}
       />
 
       <Modal
@@ -674,11 +675,11 @@ export default function OrderDetail() {
         okButtonProps={{ loading: refundMutation.isPending }}
         cancelText="取消"
       >
-        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           <div>
             <Text>
-              退款金额（实付 {formatCurrency(order.paid_amount)}、已退{' '}
-              {formatCurrency(order.refunded_amount)}）
+              退款金额（实付 {formatMoney(order.paid_amount)}、已退{' '}
+              {formatMoney(order.refunded_amount)}）
             </Text>
             <InputNumber
               value={refundAmount}
@@ -701,7 +702,7 @@ export default function OrderDetail() {
                 value: it.id,
                 label: `#${it.id} ${publicationLabel(it.publication)} · ${fulfillmentTypeLabel(
                   it.fulfillment_type,
-                )}（${formatCurrency(it.subtotal)}）`,
+                )}（${formatMoney(it.subtotal)}）`,
               }))}
             />
           </div>
@@ -742,7 +743,7 @@ export default function OrderDetail() {
       >
         <p style={{ marginBottom: 8 }}>
           取消将把订单标为「已取消」、把未退的实付（
-          {formatCurrency(Number(order.paid_amount) - Number(order.refunded_amount))}
+          {formatMoney(Number(order.paid_amount) - Number(order.refunded_amount))}
           ）记为一笔全额退款，并停掉所有未发货的快递明细。
         </p>
         <Input.TextArea
@@ -757,19 +758,19 @@ export default function OrderDetail() {
 
       <Modal
         title={`记一笔收款 ${order.order_code ?? `#${order.id}`}`}
-        open={paymentModalOpen}
+        open={canRecordPayment && paymentModalOpen}
         onCancel={() => setPaymentModalOpen(false)}
         onOk={handlePaymentSubmit}
         okText="确认收款"
         okButtonProps={{ loading: paymentMutation.isPending }}
         cancelText="取消"
       >
-        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           <div>
             <Text>
-              收款金额（应收 {formatCurrency(order.total_amount)}、已收{' '}
-              {formatCurrency(order.paid_amount)}、欠款{' '}
-              {formatCurrency(order.outstanding_amount)}）
+              收款金额（应收 {formatMoney(order.total_amount)}、已收{' '}
+              {formatMoney(order.paid_amount)}、欠款{' '}
+              {formatMoney(order.outstanding_amount)}）
             </Text>
             <InputNumber
               value={paymentAmount}
@@ -788,14 +789,7 @@ export default function OrderDetail() {
               onChange={(v) => setPaymentMethod(v)}
               style={{ width: '100%', marginTop: 4 }}
               placeholder="如 对公转账 / 微信 / 支付宝"
-              options={[
-                { value: '对公转账', label: '对公转账' },
-                { value: '微信', label: '微信' },
-                { value: '支付宝', label: '支付宝' },
-                { value: '银行卡', label: '银行卡' },
-                { value: '现金', label: '现金' },
-                { value: '其他', label: '其他' },
-              ]}
+              options={Object.values(paymentMethodMeta).map(({ label }) => ({ value: label, label }))}
             />
           </div>
           <div>
@@ -919,9 +913,44 @@ function computeOrderTermSummary(items: OrderItemOut[]): string {
 // Tab 1: Items
 // =============================================================================
 
+interface FulfillmentRow {
+  target: FulfillmentTargetOut;
+  recipient: EffectiveRecipient | null;
+  delivery?: PostalDelivery;
+  deliveryLabel: string;
+}
+
+// Both tabs use the same current allocation, target order and resolved recipient snapshot.
+// Historic/replaced targets remain visible in 履约方案, not as current delivery records.
+function resolveFulfillmentRows(orderId: number, items: OrderItemOut[], deliveries: PostalDelivery[]) {
+  const deliveriesById = new Map(deliveries.map((delivery) => [delivery.id, delivery]));
+  return new Map(items.map((item): [number, FulfillmentRow[]] => {
+    if (item.status === 'cancelled') return [item.id, []];
+    const allocation = item.allocations.filter((row) => row.effective_until_issue == null)
+      .sort((a, b) => b.version_no - a.version_no)[0];
+    if (!allocation) return [item.id, []];
+    const rows = allocation.targets.filter((target) => target.status === 'active' && target.replaced_by_target_id == null)
+      .map((target) => {
+        const recipient = resolveEffectiveRecipient({ id: orderId, items: [
+          { ...item, allocations: [{ ...allocation, targets: [target] }] },
+        ] }, deliveries);
+        const delivery = recipient?.postal_delivery_id == null ? undefined : deliveriesById.get(recipient.postal_delivery_id);
+        return { target, recipient, delivery, deliveryLabel: targetDeliveryLabel(item, target) };
+      });
+    return [item.id, rows];
+  }));
+}
+
+function RecipientStatus({ row }: { row: FulfillmentRow }) {
+  if (row.delivery) return <StatusPill tone="success">已生效</StatusPill>;
+  if (!row.recipient) return <StatusPill tone="warning">待分配</StatusPill>;
+  return row.deliveryLabel === '邮局投递' ? <StatusPill>待关联投递</StatusPill> : <StatusPill tone="info">履约目标</StatusPill>;
+}
+
 interface ItemsTabProps {
   items: OrderItemOut[];
-  deliveries: PostalDelivery[];
+  fulfillmentByItem: Map<number, FulfillmentRow[]>;
+  deliveryState: ReactNode;
   addressTickets: Ticket[];
   complaintTickets: Ticket[];
   makeupTasks: ComplaintMakeupTask[];
@@ -930,7 +959,8 @@ interface ItemsTabProps {
 
 function ItemsTab({
   items,
-  deliveries,
+  fulfillmentByItem,
+  deliveryState,
   addressTickets,
   complaintTickets,
   makeupTasks,
@@ -940,13 +970,15 @@ function ItemsTab({
     return <Empty description="该订单没有明细" />;
   }
   return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+      {deliveryState}
       {items.map((item, idx) => (
         <ItemCard
           key={item.id}
           item={item}
           index={idx}
-          deliveries={deliveries}
+          fulfillmentRows={fulfillmentByItem.get(item.id) ?? []}
+          deliveryUnavailable={Boolean(deliveryState)}
           addressTickets={addressTickets}
           complaintTickets={complaintTickets}
           makeupTasks={makeupTasks}
@@ -960,7 +992,8 @@ function ItemsTab({
 function ItemCard({
   item,
   index,
-  deliveries,
+  fulfillmentRows,
+  deliveryUnavailable,
   addressTickets,
   complaintTickets,
   makeupTasks,
@@ -968,22 +1001,13 @@ function ItemCard({
 }: {
   item: OrderItemOut;
   index: number;
-  deliveries: PostalDelivery[];
+  fulfillmentRows: FulfillmentRow[];
+  deliveryUnavailable: boolean;
   addressTickets: Ticket[];
   complaintTickets: Ticket[];
   makeupTasks: ComplaintMakeupTask[];
   addressLoading: boolean;
 }) {
-  const activeAllocation = useMemo<FulfillmentAllocationOut | undefined>(
-    () =>
-      item.allocations
-        .filter((a) => a.effective_until_issue == null)
-        .sort((a, b) => b.version_no - a.version_no)[0]
-      ?? [...item.allocations].sort((a, b) => b.version_no - a.version_no)[0],
-    [item.allocations],
-  );
-  const targets = allocationDisplayTargets(item, activeAllocation);
-
   const subtotal = useMemo(
     () => Number(item.subtotal) || Number(item.unit_price) * item.total_quantity,
     [item.subtotal, item.unit_price, item.total_quantity],
@@ -1007,7 +1031,7 @@ function ItemCard({
           <Text type="secondary" style={{ fontSize: 12 }}>
             履约方案版本历史：
           </Text>
-          {item.allocations
+          {[...item.allocations]
             .sort((a, b) => a.version_no - b.version_no)
             .map((alloc) => (
               <Tag key={alloc.id} color={alloc.effective_until_issue ? 'default' : 'blue'}>
@@ -1025,49 +1049,44 @@ function ItemCard({
         <div><span>{item.coverage_start_mode === 'issue' ? '起投刊期' : '起投方式'}</span><strong>{item.coverage_start_mode === 'issue'
           ? `第 ${item.coverage_start_issue} 期` : item.coverage_start_mode === 'date' ? '按实际日期' : item.term_start_month ?? '按已有覆盖日期'}</strong></div>
         <div><span>每期总份数</span><strong>{item.total_quantity} 份</strong></div>
-        <div><span>单份套餐价</span><strong>{formatCurrency(item.unit_price)}</strong></div>
-        <div><span>应收小计</span><strong>{formatCurrency(subtotal)}</strong></div>
+        <div><span>单份套餐价</span><strong>{formatMoney(item.unit_price)}</strong></div>
+        <div><span>应收小计</span><strong>{formatMoney(subtotal)}</strong></div>
       </div>
 
       <div className="order-detail-target-title">
-        <span><UserOutlined />履约目标</span><Tag>{targets.length} 位</Tag>
+        <span><UserOutlined />当前履约目标</span><Tag>{fulfillmentRows.length} 位</Tag>
       </div>
-      <TargetsList
-        targets={targets}
-        itemId={item.id}
-        deliveries={deliveries}
-        addressTickets={addressTickets}
-        complaintTickets={complaintTickets}
-        makeupTasks={makeupTasks}
-        loading={addressLoading}
-      />
+      {deliveryUnavailable ? <Text type="secondary">正在等待核对当前邮局投递信息</Text> : (
+        <TargetsList
+          rows={fulfillmentRows}
+          addressTickets={addressTickets}
+          complaintTickets={complaintTickets}
+          makeupTasks={makeupTasks}
+          loading={addressLoading}
+        />
+      )}
     </Card>
   );
 }
 
 function TargetsList({
-  targets,
-  itemId,
-  deliveries,
+  rows,
   addressTickets,
   complaintTickets,
   makeupTasks,
   loading,
 }: {
-  targets: FulfillmentTargetOut[];
-  itemId: number;
-  deliveries: PostalDelivery[];
+  rows: FulfillmentRow[];
   addressTickets: Ticket[];
   complaintTickets: Ticket[];
   makeupTasks: ComplaintMakeupTask[];
   loading: boolean;
 }) {
-  if (targets.length === 0) return <Empty description="无履约目标" />;
+  if (rows.length === 0) return <Empty description="无当前履约目标" />;
   return (
     <div className="order-detail-target-list">
-      {targets.map((target) => {
-        const delivery = deliveries.find((row) => row.fulfillment_target_id === target.id)
-          ?? deliveries.find((row) => row.order_item_id === itemId && row.recipient_name === target.recipient_name);
+      {rows.map((row) => {
+        const { target, recipient, delivery, deliveryLabel } = row;
         const tickets = delivery
           ? addressTickets.filter((ticket) => ticket.postal_delivery_id === delivery.id)
           : [];
@@ -1080,27 +1099,24 @@ function TargetsList({
           ? makeupTasks.filter((task) => task.postal_delivery_id === delivery.id)
           : [];
         const activeTargetMakeups = targetMakeups.filter((task) => task.status === 'ready' || task.status === 'shipped');
-        const effectiveName = delivery?.recipient_name || target.recipient_name;
-        const effectivePhone = delivery?.recipient_phone || target.recipient_phone;
-        const effectiveAddress = delivery?.recipient_address || target.recipient_address;
         return (
           <article className="order-detail-target" key={target.id}>
             <div className="order-detail-target-main">
               <div className="order-detail-target-person">
                 <span>收报人</span>
-                <strong>{effectiveName}</strong>
-                <small>{effectivePhone ?? '未记录电话'}</small>
+                <strong>{recipient?.recipient_name ?? '未分配有效收件人'}</strong>
+                <small>{recipient?.recipient_phone || '未记录电话'}</small>
               </div>
               <div className={`order-detail-target-current ${delivery ? 'is-linked' : 'is-unlinked'}`}>
                 <div className="order-detail-target-current-head">
                   <span>{delivery ? '当前有效投递信息' : '订单收件信息'}</span>
-                  <Tag color={delivery ? 'green' : 'default'}>{delivery ? '已生效' : '待关联投递'}</Tag>
+                  <RecipientStatus row={row} />
                 </div>
-                <strong>{effectiveAddress}</strong>
+                <strong>{recipient?.recipient_address || '未记录投递地址'}</strong>
                 <small>
                   {delivery
                     ? `邮局投递 ${delivery.year}-${delivery.delivery_no} · ${delivery.copies} 份`
-                    : '尚未生成或关联邮局投递记录，暂按订单履约目标展示'}
+                    : deliveryLabel === '邮局投递' ? '无当前有效邮局投递记录，按订单履约目标展示' : deliveryLabel}
                 </small>
               </div>
               <div className="order-detail-target-records">
@@ -1126,18 +1142,20 @@ function TargetsList({
 
 function FulfillmentDossierTab({
   items,
-  deliveries,
+  fulfillmentByItem,
   addressTickets,
   complaintTickets,
+  deliveryError,
   loading,
   canMutate,
   onStartAddressChange,
   onOpenAddressChange,
 }: {
   items: OrderItemOut[];
-  deliveries: PostalDelivery[];
+  fulfillmentByItem: Map<number, FulfillmentRow[]>;
   addressTickets: Ticket[];
   complaintTickets: Ticket[];
+  deliveryError: ReactNode;
   loading: boolean;
   canMutate: boolean;
   onStartAddressChange: (delivery: PostalDelivery) => void;
@@ -1145,7 +1163,7 @@ function FulfillmentDossierTab({
 }) {
   const addressDetailQueries = useQueries({
     queries: addressTickets.map((ticket) => ({
-      queryKey: ['postalAddrDetail', ticket.id],
+      queryKey: [...appQueryKeys.postalAddressDetail, ticket.id],
       queryFn: () => getAddressChange(ticket.id).then((response) => response.data),
     })),
   });
@@ -1154,14 +1172,9 @@ function FulfillmentDossierTab({
     .filter((detail): detail is PostalAddressChange => detail != null);
   const addressDetailById = new Map(addressDetails.map((detail) => [detail.id, detail]));
 
-  const targetRows = items.flatMap((item, itemIndex) => {
-    const allocation = item.allocations
-      .filter((candidate) => candidate.effective_until_issue == null)
-      .sort((a, b) => b.version_no - a.version_no)[0]
-      ?? [...item.allocations].sort((a, b) => b.version_no - a.version_no)[0];
-    return allocationDisplayTargets(item, allocation).map((target) => {
-      const delivery = targetDeliveryLabel(item, target) === '邮局投递' ? deliveries.find((row) => row.fulfillment_target_id === target.id)
-        ?? deliveries.find((row) => row.order_item_id === item.id && row.recipient_name === target.recipient_name) : undefined;
+  const targetRows = items.flatMap((item, itemIndex) =>
+    (fulfillmentByItem.get(item.id) ?? []).map((row) => {
+      const { delivery } = row;
       const targetAddressTickets = delivery
         ? addressTickets.filter((ticket) => ticket.postal_delivery_id === delivery.id)
         : [];
@@ -1175,13 +1188,12 @@ function FulfillmentDossierTab({
       return {
         item,
         itemIndex,
-        target,
-        delivery,
+        row,
         pendingTicket,
         latestUpdatedAt: latestApplied?.applied_at ?? latestApplied?.change_date,
       };
-    });
-  });
+    }),
+  );
 
   return (
     <section className="order-detail-tab-section order-detail-dossier">
@@ -1192,53 +1204,56 @@ function FulfillmentDossierTab({
         status={<i className="order-detail-soft-status is-neutral">服务记录 {addressTickets.length + complaintTickets.length} 条</i>}
       />
 
-      {loading ? (
+      {deliveryError ?? (loading ? (
         <div className="order-detail-tab-loading"><Spin /></div>
       ) : targetRows.length === 0 ? (
         <TabEmptyState icon={<UserOutlined />} title="暂无履约目标" description="订单生成履约目标后，会在这里建立独立档案。" />
       ) : (
         <div className="order-detail-dossier-current-list">
-          {targetRows.map(({ item, itemIndex, target, delivery, pendingTicket, latestUpdatedAt }) => (
-            <article className="order-detail-dossier-current" key={target.id}>
-              <div className="order-detail-dossier-current-head">
-                <div>
-                  <strong>当前有效投递信息</strong>
-                  <span>明细 {itemIndex + 1} · {publicationLabel(item.publication)}</span>
+          {targetRows.map(({ item, itemIndex, row, pendingTicket, latestUpdatedAt }) => {
+            const { delivery, target, recipient, deliveryLabel } = row;
+            return (
+              <article className="order-detail-dossier-current" key={target.id}>
+                <div className="order-detail-dossier-current-head">
+                  <div>
+                    <strong>当前有效投递信息</strong>
+                    <span>明细 {itemIndex + 1} · {publicationLabel(item.publication)}</span>
+                  </div>
+                  <RecipientStatus row={row} />
                 </div>
-                <Tag color={delivery ? 'green' : 'default'}>{delivery ? '已生效' : '待关联投递'}</Tag>
-              </div>
-              <div className="order-detail-dossier-current-grid">
-                <div>
-                  <span>收报人</span>
-                  <strong>{delivery?.recipient_name || target.recipient_name}</strong>
-                  <small>{delivery?.recipient_phone || target.recipient_phone || '未记录电话'}</small>
+                <div className="order-detail-dossier-current-grid">
+                  <div>
+                    <span>收报人</span>
+                    <strong>{recipient?.recipient_name ?? '未分配有效收件人'}</strong>
+                    <small>{recipient?.recipient_phone || '未记录电话'}</small>
+                  </div>
+                  <div>
+                    <span>投递地址</span>
+                    <strong>{recipient?.recipient_address || '未记录投递地址'}</strong>
+                    {latestUpdatedAt && <small>最近更新：{dayjs(latestUpdatedAt).format('YYYY-MM-DD')}</small>}
+                  </div>
+                  <div>
+                    <span>{delivery ? '邮局投递' : '投递方式'}</span>
+                    <strong>{delivery ? `${delivery.year}-${delivery.delivery_no}` : deliveryLabel}</strong>
+                    <small>每期 {delivery?.copies ?? target.quantity} 份</small>
+                  </div>
                 </div>
-                <div>
-                  <span>投递地址</span>
-                  <strong>{delivery?.recipient_address || target.recipient_address || '未记录投递地址'}</strong>
-                  {latestUpdatedAt && <small>最近更新：{dayjs(latestUpdatedAt).format('YYYY-MM-DD')}</small>}
+                <div className="order-detail-dossier-current-action">
+                  {pendingTicket ? (
+                    <Tag color="orange">地址变更处理中</Tag>
+                  ) : delivery && canMutate ? (
+                    <Button type="primary" icon={<EnvironmentOutlined />} onClick={() => onStartAddressChange(delivery)}>
+                      修改收件信息
+                    </Button>
+                  ) : !delivery && deliveryLabel === '邮局投递' ? (
+                    <Button disabled>需先关联邮局投递</Button>
+                  ) : null}
                 </div>
-                <div>
-                  <span>{delivery ? '邮局投递' : '投递方式'}</span>
-                  <strong>{delivery ? `${delivery.year}-${delivery.delivery_no}` : targetDeliveryLabel(item, target)}</strong>
-                  <small>每期 {delivery?.copies ?? target.quantity} 份</small>
-                </div>
-              </div>
-              <div className="order-detail-dossier-current-action">
-                {pendingTicket ? (
-                  <Tag color="orange">地址变更处理中</Tag>
-                ) : delivery && canMutate ? (
-                  <Button type="primary" icon={<EnvironmentOutlined />} onClick={() => onStartAddressChange(delivery)}>
-                    修改收件信息
-                  </Button>
-                ) : !delivery ? (
-                  <Button disabled>需先关联邮局投递</Button>
-                ) : null}
-              </div>
-            </article>
-          ))}
+              </article>
+            );
+          })}
         </div>
-      )}
+      ))}
 
       <div className="order-detail-dossier-workspace">
         <section className="order-detail-dossier-panel">
@@ -1340,9 +1355,9 @@ function PaymentLedgerTab({
       />
 
       <div className="order-detail-ledger-summary">
-        <div><span>订单应收</span><strong>{formatCurrency(totalAmount)}</strong></div>
-        <div><span>累计已收</span><strong className="is-positive">{formatCurrency(paidAmount)}</strong></div>
-        <div><span>待收金额</span><strong className={Number(outstandingAmount) > 0 ? 'is-negative' : 'is-positive'}>{formatCurrency(outstandingAmount)}</strong></div>
+        <div><span>订单应收</span><strong>{formatMoney(totalAmount)}</strong></div>
+        <div><span>累计已收</span><strong className="is-positive">{formatMoney(paidAmount)}</strong></div>
+        <div><span>待收金额</span><strong className={Number(outstandingAmount) > 0 ? 'is-negative' : 'is-positive'}>{formatMoney(outstandingAmount)}</strong></div>
         <div><span>账款状态</span><strong><i className={`order-detail-soft-status ${Number(outstandingAmount) > 0 ? 'is-warning' : 'is-success'}`}>{Number(outstandingAmount) > 0 ? '待收款' : '已付清'}</i></strong></div>
       </div>
 
@@ -1353,7 +1368,7 @@ function PaymentLedgerTab({
               <span className="order-detail-entry-icon is-success"><CheckOutlined /></span>
               <div>
                 <small>收款流水 #{payment.id}</small>
-                <strong>{payment.method || '未记录方式'} · {formatCurrency(payment.amount)}</strong>
+                <strong>{formatMoney(payment.amount)} · <LedgerPaymentMethod method={payment.method} /></strong>
                 <p>{payment.collected_at} · {payment.operator_id != null ? `操作人 #${payment.operator_id}` : '未记录操作人'}{payment.notes ? ` · ${payment.notes}` : ''}</p>
               </div>
               <i className="order-detail-soft-status is-success">已到账</i>
@@ -1375,7 +1390,7 @@ function PaymentLedgerTab({
                 <span className="order-detail-entry-icon is-refund"><RollbackOutlined /></span>
                 <div>
                   <small>退款流水 #{refund.id}</small>
-                  <strong>{formatCurrency(refund.amount)} · {refundScopeLabel(refund)}</strong>
+                  <strong>{formatMoney(refund.amount)} · {refundScopeLabel(refund)}</strong>
                   <p>{refund.refunded_at}{refund.reason ? ` · ${refund.reason}` : ''}</p>
                 </div>
                 <i className="order-detail-soft-status is-danger">已退款</i>
@@ -1388,6 +1403,16 @@ function PaymentLedgerTab({
       )}
     </section>
   );
+}
+
+function ledgerPaymentMeta(method: string | null) {
+  return Object.entries(paymentMethodMeta).find(([key, { label }]) => key === method || label === method)?.[1];
+}
+
+function LedgerPaymentMethod({ method }: { method: PaymentOut['method'] }) {
+  const meta = ledgerPaymentMeta(method);
+  // 旧流水允许自由文本，保留其原始方式说明。
+  return <StatusPill tone={meta?.tone} dot={false}>{meta?.label ?? (method || '未记录方式')}</StatusPill>;
 }
 
 function refundScopeLabel(refund: RefundOut): string {
@@ -1404,10 +1429,6 @@ interface AddressChangeFormValues {
   new_address: string;
   effective_date: Dayjs;
   reason: string;
-}
-
-function postalErrorText(error: unknown, fallback: string) {
-  return (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? fallback;
 }
 
 function OrderAddressChangeFormModal({
@@ -1460,7 +1481,7 @@ function OrderAddressChangeFormModal({
       message.success('收件信息变更工单已创建');
       onCreated(change);
     },
-    onError: (error) => message.error(postalErrorText(error, '创建收件信息变更失败')),
+    onError: (error) => message.error(getApiErrorMessage(error, '创建收件信息变更失败')),
   });
 
   return (
@@ -1546,9 +1567,8 @@ function OrderAddressChangeDetailModal({
   onClose: () => void;
   onApplied: () => void;
 }) {
-  const queryClient = useQueryClient();
   const detailQuery = useQuery({
-    queryKey: ['postalAddrDetail', addressId],
+    queryKey: [...appQueryKeys.postalAddressDetail, addressId],
     queryFn: () => getAddressChange(addressId as number).then((response) => response.data),
     enabled: addressId != null,
   });
@@ -1556,13 +1576,12 @@ function OrderAddressChangeDetailModal({
     mutationFn: () => applyAddressChange(addressId as number).then((response) => response.data),
     onSuccess: () => {
       message.success('收件信息变更已应用并同步至订单');
-      queryClient.invalidateQueries({ queryKey: ['postalAddrDetail', addressId] });
       onApplied();
     },
-    onError: (error) => message.error(postalErrorText(error, '应用收件信息变更失败')),
+    onError: (error) => message.error(getApiErrorMessage(error, '应用收件信息变更失败')),
   });
   const change = detailQuery.data;
-  const pending = change && !change.applied_to_order;
+  const pending = !detailQuery.isError && change && !change.applied_to_order;
   return (
     <Modal
       title={(
@@ -1597,8 +1616,12 @@ function OrderAddressChangeDetailModal({
         </div>
       )}
     >
+      {detailQuery.isError && <Alert type="error" showIcon title="加载收件信息变更失败"
+        description={getApiErrorMessage(detailQuery.error, '未能取得收件信息变更详情')}
+        action={<Button size="small" onClick={() => void detailQuery.refetch()}>重试</Button>}
+      />}
       {detailQuery.isLoading && <div className="order-address-loading"><Spin /></div>}
-      {change && (
+      {!detailQuery.isError && change && (
         <div className="complaint-form address-change-form">
           <section className="complaint-form-section complaint-form-reader">
             <h3><span aria-hidden>🔗</span>关联与生效</h3>
@@ -1748,9 +1771,15 @@ function formatOrderTimestamp(value: string): string {
 function PostalDeliveriesTab({ orderId, tickets, makeups }: { orderId: number; tickets: Ticket[]; makeups: ComplaintMakeupTask[] }) {
   const navigate = useNavigate();
   const q = useQuery({
-    queryKey: ['postalDeliveries', 'order', orderId],
+    queryKey: [...appQueryKeys.postalDeliveries, 'order', orderId],
     queryFn: () => listDeliveries({ order_id: orderId, page_size: 200 }).then((r) => r.data),
   });
+  if (q.isError) {
+    return <Alert type="error" showIcon title="加载邮局投递失败"
+      description={getApiErrorMessage(q.error, '未能取得关联的邮局投递记录')}
+      action={<Button size="small" loading={q.isFetching} onClick={() => void q.refetch()}>重试</Button>}
+    />;
+  }
   if (!q.isLoading && !q.data?.rows.length) {
     return (
       <section className="order-detail-tab-section">
@@ -1789,7 +1818,7 @@ function PostalDeliveriesTab({ orderId, tickets, makeups }: { orderId: number; t
               </div>
               <div className="order-detail-postal-address">
                 <EnvironmentOutlined />
-                <div><small>当前有效投递地址</small><strong>{row.recipient_address}</strong><span>{row.recipient_phone || '未记录电话'}{row.amount != null ? ` · 分段金额 ¥${row.amount}` : ''}</span></div>
+                <div><small>当前有效投递地址</small><strong>{row.recipient_address}</strong><span>{row.recipient_phone || '未记录电话'}{row.amount != null ? ` · 分段金额 ${formatMoney(row.amount)}` : ''}</span></div>
                 <Button type="link" onClick={() => navigate(`/post-delivery/deliveries?delivery_id=${row.id}`)}>查看投递详情</Button>
               </div>
               {(tickets.some((ticket) => ticket.postal_delivery_id === row.id) || makeups.some((task) => task.postal_delivery_id === row.id)) && (
@@ -1843,12 +1872,6 @@ function ShippingSyncTab({ orderId, items, makeups, canMutate }: { orderId: numb
   const selectedIssueNumberRef = useRef<number | null>(null);
   const [preview, setPreview] = useState<OrderShippingSyncPreview | null>(null);
 
-  useEffect(() => {
-    selectedIssueNumberRef.current = null;
-    setSelectedIssueNumber(null);
-    setPreview(null);
-  }, [orderId]);
-
   const issuesQuery = useQuery({
     queryKey: ['issues', 0, 100],
     queryFn: async () => {
@@ -1887,9 +1910,7 @@ function ShippingSyncTab({ orderId, items, makeups, canMutate }: { orderId: numb
       setPreview(data);
       message.success('同步预览已生成');
     },
-    onError: () => {
-      message.error('生成同步预览失败');
-    },
+    onError: (error) => message.error(getApiErrorMessage(error, '生成同步预览失败')),
   });
 
   const applyMutation = useMutation({
@@ -1909,11 +1930,7 @@ function ShippingSyncTab({ orderId, items, makeups, canMutate }: { orderId: numb
         setPreview(data);
         message.success('快递明细同步完成');
       }
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.detail(orderId) });
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.events(orderId) });
-      queryClient.invalidateQueries({ queryKey: ['shippingDetails'] });
-      queryClient.invalidateQueries({ queryKey: ['shippingCompanies'] });
-      queryClient.invalidateQueries({ queryKey: ['report'] });
+      void invalidateLogisticsSyncDomain(queryClient, { orderId });
     },
     onError: (error, requestedIssueNumber) => {
       const conflictPreview = getShippingSyncConflictPreview(error);
@@ -1932,7 +1949,7 @@ function ShippingSyncTab({ orderId, items, makeups, canMutate }: { orderId: numb
         message.warning('同步存在冲突，请处理后重试');
         return;
       }
-      message.error('同步快递明细失败');
+      message.error(getApiErrorMessage(error, '同步快递明细失败'));
     },
   });
 
@@ -1946,14 +1963,10 @@ function ShippingSyncTab({ orderId, items, makeups, canMutate }: { orderId: numb
       if (data.conflict_issues.length) parts.push(`冲突期 ${data.conflict_issues.join('、')}（人工改过，已跳过）`);
       if (data.issues_no_calendar.length) parts.push(`未建刊期 ${data.issues_no_calendar.join('、')}（先在刊期表建期）`);
       message.success(parts.join('；'));
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.detail(orderId) });
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.events(orderId) });
-      queryClient.invalidateQueries({ queryKey: ['shippingDetails'] });
+      void invalidateLogisticsSyncDomain(queryClient, { orderId });
       setPreview(null);
     },
-    onError: () => {
-      message.error('同步全部期失败');
-    },
+    onError: (error) => message.error(getApiErrorMessage(error, '同步全部期失败')),
   });
 
   const summary = preview?.summary;
@@ -2014,6 +2027,10 @@ function ShippingSyncTab({ orderId, items, makeups, canMutate }: { orderId: numb
       <TabSectionHeader kicker="EXPRESS LINK" title="关联快递" description="选择刊期预览并同步订单履约目标到中通发货明细。" />
       {makeups.length > 0 && <><Alert type="warning" showIcon title="下方投诉补发独立于订单正常快递履约，不参与应发与已发进度统计。" /><OrderMakeupCards makeups={makeups} /></>}
       <div className="order-detail-sync-stack">
+      {canMutate && issuesQuery.isError && <Alert type="error" showIcon title="加载同步刊期失败"
+        description={getApiErrorMessage(issuesQuery.error, '未能取得可同步刊期')}
+        action={<Button size="small" loading={issuesQuery.isFetching} onClick={() => void issuesQuery.refetch()}>重试</Button>}
+      />}
       {canMutate && <Card size="small" className="order-detail-sync-controls">
         <Space wrap>
           <Select<number>
@@ -2178,9 +2195,10 @@ interface EventsTabProps {
   events: OrderEventOut[];
   loading: boolean;
   error: string | null;
+  onRetry: () => void;
 }
 
-function EventsTab({ events, loading, error }: EventsTabProps) {
+function EventsTab({ events, loading, error, onRetry }: EventsTabProps) {
   const sorted = [...events].sort(
     (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
   );
@@ -2192,7 +2210,7 @@ function EventsTab({ events, loading, error }: EventsTabProps) {
         description="按时间追溯订单、收款、履约与信息变更。"
         status={events.length > 0 ? <i className="order-detail-soft-status is-blue">{events.length} 条记录</i> : null}
       />
-      {error && <Alert type="error" showIcon title="加载事件失败" description={error} />}
+      {error && <Alert type="error" showIcon title="加载事件失败" description={error} action={<Button size="small" onClick={onRetry}>重试</Button>} />}
       {loading && <div className="order-detail-tab-loading"><Spin /></div>}
       {!loading && !error && events.length === 0 && <TabEmptyState icon={<HistoryOutlined />} title="暂无事件记录" description="订单发生操作后会在这里形成可追溯记录。" />}
       {!loading && !error && sorted.length > 0 && (
@@ -2311,8 +2329,8 @@ function summarizeEventPayload(payload: Record<string, unknown> | null): string 
   if (typeof payload.created_count === 'number') details.push(`新增快递明细：${payload.created_count} 条`);
   if (typeof payload.updated_count === 'number') details.push(`更新快递明细：${payload.updated_count} 条`);
   if (typeof payload.conflict_count === 'number') details.push(`冲突：${payload.conflict_count} 条`);
-  if (typeof payload.amount === 'string' || typeof payload.amount === 'number') details.push(`金额：${formatCurrency(payload.amount)}`);
-  if (typeof payload.method === 'string' && payload.method) details.push(`方式：${payload.method}`);
+  if (typeof payload.amount === 'string' || typeof payload.amount === 'number') details.push(`金额：${formatMoney(payload.amount)}`);
+  if (typeof payload.method === 'string' && payload.method) details.push(`方式：${ledgerPaymentMeta(payload.method)?.label ?? payload.method}`);
   if (typeof payload.reason === 'string' && payload.reason) details.push(`原因：${payload.reason}`);
   if (payload.diff && typeof payload.diff === 'object') {
     const keys = Object.keys(payload.diff as Record<string, unknown>);

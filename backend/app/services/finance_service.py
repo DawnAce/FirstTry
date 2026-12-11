@@ -45,6 +45,8 @@ class OrderInvoiceSummary:
     normal_invoiced_amount: Decimal
     remaining_invoice_amount: Decimal
     needs_red_reversal: bool
+    effective_invoicable_amount: Decimal = _ZERO
+    required_red_reversal_amount: Decimal = _ZERO
 
 
 def summarize_order_invoices(
@@ -73,13 +75,15 @@ def summarize_order_invoices(
 
     refunded = _money(order.refunded_amount)
     needs_red = False
+    remaining_red_reversal = _ZERO
     if normal_invs and refunded > 0:
         required_reversal = refunded if normal_amount_unknown else max(normal_invoiced - invoiceable, _ZERO)
         red_invs = [i for i in invoices if i.invoice_type == InvoiceType.red_reversal]
         # 兼容未登记金额的历史红票，沿用已覆盖处理。
         if required_reversal > 0 and all(i.amount is not None for i in red_invs):
             reversed_total = sum((abs(_money(i.amount)) for i in red_invs), _ZERO)
-            needs_red = reversed_total < required_reversal
+            remaining_red_reversal = max(required_reversal - reversed_total, _ZERO)
+            needs_red = remaining_red_reversal > 0
 
     if needs_red:
         state = "needs_red_reversal"
@@ -95,6 +99,8 @@ def summarize_order_invoices(
         normal_invoiced_amount=normal_invoiced,
         remaining_invoice_amount=remaining_invoice,
         needs_red_reversal=needs_red,
+        effective_invoicable_amount=invoiceable,
+        required_red_reversal_amount=remaining_red_reversal,
     )
 
 
@@ -165,6 +171,13 @@ def list_invoice_orders(
                 invoice_state=state,
                 needs_red_reversal=summary.needs_red_reversal,
                 order_voided=is_void,
+                commercial_status=(
+                    o.commercial_status.value
+                    if hasattr(o.commercial_status, "value")
+                    else str(o.commercial_status) if o.commercial_status is not None else None
+                ),
+                effective_invoicable_amount=summary.effective_invoicable_amount,
+                required_red_reversal_amount=summary.required_red_reversal_amount,
             )
         )
 

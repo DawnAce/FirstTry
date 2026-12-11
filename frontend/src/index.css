@@ -1,43 +1,43 @@
 
-/* ===== Apple-like Minimalist Theme ===== */
+/* ===== Workbench Theme: light defaults from theme.tsx ===== */
 /* ponytail: page-local chart/inline colors stay explicit until each page is migrated with renderer-safe tokens. */
 
 :root {
-  --color-bg: #f5f5f7;
-  --color-card: #ffffff;
-  --color-bg-subtle: #fafafa;
-  --color-bg-muted: #f0f0f2;
-  --color-accent: #0071e3;
-  --color-accent-hover: #0077ed;
-  --color-accent-soft: rgba(0, 113, 227, 0.08);
-  --color-focus-ring: rgba(0, 113, 227, 0.16);
-  --color-text-primary: #1d1d1f;
-  --color-text-secondary: #6e6e73;
-  --color-text-tertiary: #5a5a62;
-  --color-border: rgba(0, 0, 0, 0.08);
-  --color-divider: rgba(0, 0, 0, 0.05);
-  --color-hover: rgba(0, 0, 0, 0.04);
-  --color-success: #52c41a;
-  --color-success-text: #237804;
-  --color-success-soft: #f6ffed;
-  --color-warning: #fa8c16;
-  --color-warning-text: #ad4e00;
-  --color-warning-soft: #fff7e6;
-  --color-danger: #cf1322;
-  --color-danger-soft: #fff1f0;
-  --color-purple: #722ed1;
-  --color-purple-soft: #f9f0ff;
-  --color-on-accent: #ffffff;
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.06);
-  --shadow-card-hover: 0 6px 18px rgba(0, 0, 0, 0.09);
-  --radius-card: 12px;
-  --radius-input: 8px;
-  --radius-tag: 999px;
-  --radius-button: 8px;
+  --color-bg: #F8FAFC;
+  --color-card: #FFFFFF;
+  --color-bg-subtle: #F8FAFC;
+  --color-bg-muted: #F1F5F9;
+  --color-accent: #4F46E5;
+  --color-accent-hover: #4338CA;
+  --color-accent-soft: #EEF2FF;
+  --color-focus-ring: rgba(79, 70, 229, 0.18);
+  --color-text-primary: #0F172A;
+  --color-text-secondary: #475569;
+  --color-text-tertiary: #64748B;
+  --color-border: #E2E8F0;
+  --color-divider: #F1F5F9;
+  --color-hover: rgba(15, 23, 42, 0.04);
+  --color-success: #059669;
+  --color-success-text: #047857;
+  --color-success-soft: #ECFDF5;
+  --color-warning: #D97706;
+  --color-warning-text: #B45309;
+  --color-warning-soft: #FFFBEB;
+  --color-danger: #DC2626;
+  --color-danger-soft: #FEF2F2;
+  --color-purple: #7C3AED;
+  --color-purple-soft: #F5F3FF;
+  --color-on-accent: #FFFFFF;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card-hover: 0 6px 16px rgba(15, 23, 42, 0.08);
+  --radius-card: 8px;
+  --radius-input: 6px;
+  --radius-tag: 6px;
+  --radius-button: 6px;
   --space-page-x: 28px;
   --space-page-y: 24px;
   --space-section: 20px;
-  --table-cell-block: 14px;
+  --table-cell-block: 10px;
   --font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
   --transition: 0.2s ease;
 }
@@ -112,7 +112,7 @@ body {
 
 /* ===== Cards ===== */
 .ant-card {
-  border: none !important;
+  border: 1px solid var(--color-border) !important;
   border-radius: var(--radius-card) !important;
   box-shadow: var(--shadow-card) !important;
   transition: box-shadow var(--transition) !important;

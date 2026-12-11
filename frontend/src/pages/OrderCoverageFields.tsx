@@ -7,7 +7,10 @@ import type { Dayjs } from 'dayjs';
 import type { CoverageStartMode, DeliveryMethod, Publication, SubscriptionTerm } from '../api/orders';
 import { previewOrderCoverage, previewOrderPricing } from '../api/orders';
 import { getSchedule, getScheduleYears } from '../api/schedule';
+import { getApiErrorMessage } from '../api/errorMessage';
+import { formatMoney } from '../utils/displayDictionary';
 import { coverageEnd } from './orderCoverage';
+import { deliveryMethodLabel } from './orderUtils';
 
 /** 期限、起投方式与实际日期独立；预览只读，已有订单不自动重定价。 */
 export default function OrderCoverageFields({ index, disabled, preservePrice }: {
@@ -94,8 +97,8 @@ export default function OrderCoverageFields({ index, disabled, preservePrice }: 
         </Form.Item>
       </Col>
       <Col xs={24} md={12}>
-        <Form.Item name={[index, 'delivery_method']} label="投递方式" rules={[{ required: true, message: '请选择投递方式' }]}>
-          <Select disabled={disabled} options={[{ label: '邮局投递', value: 'post_office' }, { label: 'ZTO-MF 快递', value: 'zto_mf' }]} />
+        <Form.Item name={[index, 'delivery_method']} label="原订阅投递方式" extra="实际履约以履约分配或转投为准" rules={[{ required: true, message: '请选择原订阅投递方式' }]}>
+          <Select disabled={disabled} options={[{ label: deliveryMethodLabel('post_office'), value: 'post_office' }, { label: deliveryMethodLabel('zto_mf'), value: 'zto_mf' }]} />
         </Form.Item>
       </Col>
     </Row>
@@ -126,7 +129,7 @@ export default function OrderCoverageFields({ index, disabled, preservePrice }: 
               notFoundContent={scheduleQuery.isLoading ? <span>正在加载刊期…</span> : '该年没有可选的正式刊期'}
               onChange={value => { const row = schedule.find(s => s.issue_number === value); if (row) changeStart(dayjs(row.publish_date)); }} />
           </Form.Item>
-          {(scheduleQuery.isError || yearsQuery.isError) && <Alert type="error" title="刊期加载失败" action={<Button size="small" onClick={() => { void scheduleQuery.refetch(); void yearsQuery.refetch(); }}>重试</Button>} />}
+          {(scheduleQuery.isError || yearsQuery.isError) && <Alert type="error" title="刊期加载失败" description={getApiErrorMessage(scheduleQuery.error ?? yearsQuery.error, '未能取得正式刊期')} action={<Button size="small" onClick={() => { void scheduleQuery.refetch(); void yearsQuery.refetch(); }}>重试</Button>} />}
           {staleIssue && <Alert type="warning" title="起投日期与当前刊期不一致，请重新选择" />}
         </>}
         <Form.Item name={[index, 'coverage_start']} label="起投日期" hidden={mode !== 'date'} rules={[{ required: true, message: '请选择起投日期' }]}>
@@ -151,7 +154,7 @@ export default function OrderCoverageFields({ index, disabled, preservePrice }: 
       <strong><CalendarOutlined /> 履约覆盖预览</strong>
       <div className="order-coverage-dates"><span>{startText}</span><ArrowRightOutlined /><span>{endText}</span></div>
       {cbj && preview.isLoading && <Typography.Text type="secondary">正在核对正式刊期…</Typography.Text>}
-      {cbj && preview.isError && <Alert type="error" title="覆盖期数核对失败" action={<Button size="small" onClick={() => void preview.refetch()}>重试</Button>} />}
+      {cbj && preview.isError && <Alert type="error" title="覆盖期数核对失败" description={getApiErrorMessage(preview.error, '未能核对覆盖期数')} action={<Button size="small" onClick={() => void preview.refetch()}>重试</Button>} />}
       {cbj && preview.data && <>
         <div className="order-coverage-issues">{preview.data.first_issue && preview.data.last_issue
           ? `第 ${preview.data.first_issue.issue_number} 期（${preview.data.first_issue.publish_date}）至第 ${preview.data.last_issue.issue_number} 期（${preview.data.last_issue.publish_date}），${preview.data.expected_issue_count} 期`
@@ -160,8 +163,8 @@ export default function OrderCoverageFields({ index, disabled, preservePrice }: 
       </>}
       <Typography.Text type="secondary">仅纳入起止日期内的正式刊期，休刊不计入。</Typography.Text>
     </div>}
-    {preservePrice && <div className="order-coverage-price-note">调整订期保留原成交价：¥{Number(unitPrice || 0).toFixed(2)} / 户</div>}
-    {!preservePrice && price.data && <Typography.Paragraph type="secondary">{price.data.price_label} · 标准价 ¥{Number(price.data.unit_price).toFixed(2)} / 户</Typography.Paragraph>}
-    {!preservePrice && price.isError && <Alert type="warning" title="标准套餐价预览失败，请核对并填写单价" />}
+    {preservePrice && <div className="order-coverage-price-note">调整订期保留原成交价：{formatMoney(unitPrice)} / 户</div>}
+    {!preservePrice && price.data && <Typography.Paragraph type="secondary">{price.data.price_label} · 标准价 {formatMoney(price.data.unit_price)} / 户</Typography.Paragraph>}
+    {!preservePrice && price.isError && <Alert type="warning" title="标准套餐价预览失败，请核对并填写单价" description={getApiErrorMessage(price.error, '未能取得标准套餐价')} action={<Button size="small" onClick={() => void price.refetch()}>重试</Button>} />}
   </div>;
 }

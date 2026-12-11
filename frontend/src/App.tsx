@@ -98,6 +98,11 @@ function RequireMutationAccess({ children, fallback }: { children: ReactNode; fa
   return <>{children}</>;
 }
 
+function ReportEditorRoute() {
+  const { issueId } = useParams<{ issueId: string }>();
+  return <ReportEditor key={issueId ?? 'unknown'} />;
+}
+
 function LegacyShippingRedirect() {
   const { issueId } = useParams<{ issueId: string }>();
   const target = issueId ? `/logistics/issues/${issueId}` : '/logistics/issues';
@@ -125,7 +130,7 @@ function App() {
             <Route path="/business/:centerKey" element={<BusinessCenterPortal />} />
             <Route path="/business/fulfilment/postal" element={<Navigate to="/post-delivery/deliveries" replace />} />
             <Route path="/print" element={<Dashboard />} />
-            <Route path="/report/:issueId" element={<ReportEditor />} />
+            <Route path="/report/:issueId" element={<ReportEditorRoute />} />
             <Route path="/recipients" element={<WorkbenchOrRedirect />} />
             <Route path="/logistics/issues" element={<Navigate to="/logistics/plans" replace />} />
             <Route path="/logistics/plans" element={<LogisticsIssues mode="plan" />} />

@@ -48,6 +48,7 @@ import dayjs, { type Dayjs } from 'dayjs';
 import { getIssues } from '../api/issues';
 import { useAuth } from '../contexts/AuthContext';
 import { listPartners, partnerQueryKeys } from '../api/contracts';
+import { invalidatePostalChangeDomain } from '../api/invalidation';
 import {
   addComplaintHandling,
   cancelComplaintMakeup,
@@ -1976,8 +1977,7 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
     mutationFn: () => applyAddressChange(addressId as number),
     onSuccess: () => {
       message.success('已应用信息变更');
-      qc.invalidateQueries({ queryKey: ['postalTickets'] });
-      qc.invalidateQueries({ queryKey: ['postalAddrDetail', addressId] });
+      return invalidatePostalChangeDomain(qc);
     },
     onError: (e) => message.error(errText(e)),
   });
