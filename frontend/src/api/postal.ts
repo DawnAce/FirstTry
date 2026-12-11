@@ -3,6 +3,9 @@ import api from './client';
 
 // --- 投递明细（全部投递记录） ---------------------------------------------
 
+export type PostalSlotStatus = 'normal' | 'pending_replacement' | 'gift_kept' | 'replaced';
+export type PostalSegmentKind = 'formal' | 'replacement_handover';
+
 export interface PostalDelivery {
   id: number;
   year: number;
@@ -30,13 +33,24 @@ export interface PostalDelivery {
   salesperson: string | null;
   remittance_name: string | null;
   source_type: 'historical_import' | 'order_generated' | 'manual' | 'subscription_generated' | null;
+  // 旧的客户端投影可能不含这两个字段；服务端 DeliveryOut 始终提供。
+  slot_status?: PostalSlotStatus;
+  vacated_from_issue?: number | null;
+  vacated_from_date?: string | null;
+  replaced_from_delivery_id?: number | null;
+  segment_kind?: PostalSegmentKind;
   link_status: string | null;
   link_message: string | null;
 }
 
+export interface DeliveryOut extends PostalDelivery {
+  slot_status: PostalSlotStatus;
+  segment_kind: PostalSegmentKind;
+}
+
 export type DeliveryStatusFilter = 'pending' | 'active' | 'expiring' | 'completed';
 
-export interface DeliveryListOut { rows: PostalDelivery[]; total: number; summary: { total_copies: number; unit_count: number; missing_unit_count: number; nearest_expiry_date: string | null } }
+export interface DeliveryListOut { rows: DeliveryOut[]; total: number; summary: { total_copies: number; unit_count: number; missing_unit_count: number; nearest_expiry_date: string | null } }
 
 export interface DeliveryFilters {
   order_id?: number;
@@ -45,17 +59,50 @@ export interface DeliveryFilters {
   distribution_unit_id?: number;
   month?: number;
   status?: DeliveryStatusFilter;
+  slot_status?: PostalSlotStatus;
   search?: string;
   page?: number;
   page_size?: number;
+}
+
+export interface PostalDeliveryReplacePayload {
+  recipient_name: string;
+  recipient_phone?: string | null;
+  recipient_address?: string | null;
+  recipient_postal_code?: string | null;
+  copies?: number | null;
+  new_order_id?: number | null;
+  new_order_item_id?: number | null;
+  new_fulfillment_target_id?: number | null;
+  external_order_no?: string | null;
+  handover_start_date: string;
+  handover_end_date?: string | null;
+  formal_start_date?: string | null;
+  formal_end_date?: string | null;
+  segment_kind?: PostalSegmentKind;
+  confirm_period_mismatch?: boolean;
+  notes?: string | null;
+}
+
+export interface PostalDeliveryReplaceOut {
+  original: DeliveryOut;
+  created: DeliveryOut[];
 }
 
 export function listDeliveries(f: DeliveryFilters): Promise<AxiosResponse<DeliveryListOut>> {
   return api.get('/postal/deliveries', { params: f });
 }
 
-export function getDelivery(id: number): Promise<AxiosResponse<PostalDelivery>> {
+export function getDelivery(id: number): Promise<AxiosResponse<DeliveryOut>> {
   return api.get(`/postal/deliveries/${id}`);
+}
+
+export function markPostalDeliveryGiftKept(id: number): Promise<AxiosResponse<DeliveryOut>> {
+  return api.post(`/postal/deliveries/${id}/mark-gift-kept`);
+}
+
+export function replacePostalDelivery(id: number, body: PostalDeliveryReplacePayload): Promise<AxiosResponse<PostalDeliveryReplaceOut>> {
+  return api.post(`/postal/deliveries/${id}/replace`, body);
 }
 
 // --- 跨年续投 -------------------------------------------------------------
@@ -80,6 +127,7 @@ export interface PostalRenewalRow {
   proposed_start_date: string;
   proposed_end_date: string;
   proposed_amount: string;
+  has_period_mismatch?: boolean;
   overlap_delivery_id: number | null;
   overlap_delivery_no: string | null;
 }
@@ -105,11 +153,61 @@ export function listPostalRenewals(targetMonth: string): Promise<AxiosResponse<P
 export function generatePostalRenewals(
   targetMonth: string,
   fulfillmentTargetIds: number[],
+  confirmPeriodMismatch?: boolean,
 ): Promise<AxiosResponse<{ created_count: number; skipped_count: number; linked_existing_count: number }>> {
   return api.post('/postal/renewals/generate', {
     target_month: targetMonth,
     fulfillment_target_ids: fulfillmentTargetIds,
+    ...(confirmPeriodMismatch !== undefined ? { confirm_period_mismatch: confirmPeriodMismatch } : {}),
   });
+}
+
+export interface PostalPeriodComparison {
+  entitlement_start_date: string | null;
+  entitlement_end_date: string | null;
+  proposed_start_date: string;
+  proposed_end_date: string;
+}
+
+export type PostalRenewalPeriodComparison = PostalPeriodComparison & { fulfillment_target_id: number };
+
+export function getSelectedPostalRenewalMismatches(rows: readonly PostalRenewalRow[], selectedIds: readonly number[]) {
+  const selected = new Set(selectedIds);
+  return rows.filter((row) => row.status === 'pending' && row.has_period_mismatch === true
+    && selected.has(row.fulfillment_target_id));
+}
+
+function getPostalConflictDetail(error: unknown): Record<string, unknown> | null {
+  const response = (error as { response?: { status?: number; data?: { detail?: unknown } } } | null)?.response;
+  const detail = response?.data?.detail;
+  return response?.status === 409 && detail != null && typeof detail === 'object' && !Array.isArray(detail)
+    ? detail as Record<string, unknown>
+    : null;
+}
+
+function isPostalPeriodComparison(value: unknown): value is PostalPeriodComparison {
+  if (value == null || typeof value !== 'object') return false;
+  const row = value as Record<string, unknown>;
+  const isDate = (date: unknown) => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date);
+  return (row.entitlement_start_date === null || isDate(row.entitlement_start_date))
+    && (row.entitlement_end_date === null || isDate(row.entitlement_end_date))
+    && isDate(row.proposed_start_date) && isDate(row.proposed_end_date)
+    && (row.entitlement_start_date !== row.proposed_start_date || row.entitlement_end_date !== row.proposed_end_date);
+}
+
+export function getPostalReplacementPeriodMismatch(error: unknown): PostalPeriodComparison | null {
+  const detail = getPostalConflictDetail(error);
+  return isPostalPeriodComparison(detail) ? detail : null;
+}
+
+export function getPostalRenewalPeriodMismatches(error: unknown, selectedIds: readonly number[]): PostalRenewalPeriodComparison[] {
+  const rows: unknown = getPostalConflictDetail(error)?.rows;
+  if (!Array.isArray(rows)) return [];
+  const selected = new Set(selectedIds);
+  // 只有本次请求中可完整核对的差异才能进入人工确认。
+  return rows.every((row): row is PostalRenewalPeriodComparison => isPostalPeriodComparison(row)
+    && 'fulfillment_target_id' in row && typeof row.fulfillment_target_id === 'number'
+    && selected.has(row.fulfillment_target_id)) ? rows : [];
 }
 
 export function linkExactPostalDeliveries(): Promise<AxiosResponse<{ linked: number; unresolved: number; examined: number }>> {
@@ -507,6 +605,7 @@ export function deleteComplaintHandling(id: number, handlingId: number): Promise
 }
 
 export type ComplaintMakeupStatus = 'ready' | 'shipped' | 'completed' | 'cancelled';
+export type MakeupResponsibility = 'zto' | 'non_zto';
 export interface ComplaintMakeupItem {
   id: number;
   issue_number: number;
@@ -518,7 +617,10 @@ export interface ComplaintMakeupItem {
 }
 export interface ComplaintMakeupTask {
   id: number;
-  complaint_id: number;
+  complaint_id: number | null;
+  refund_id?: number | null;
+  responsibility: MakeupResponsibility;
+  freight_exempt: boolean;
   order_id: number | null;
   postal_delivery_id: number | null;
   recipient_name: string;
@@ -536,9 +638,10 @@ export interface ComplaintMakeupTask {
 export interface ComplaintMakeupListOut { rows: ComplaintMakeupTask[]; total: number }
 export interface ComplaintMakeupCreatePayload {
   items: Array<{ issue_number: number; quantity: number }>;
-  recipient_name?: string;
+  recipient_name?: string | null;
   recipient_phone?: string | null;
-  recipient_address?: string;
+  recipient_address?: string | null;
+  responsibility?: MakeupResponsibility;
   notes?: string | null;
 }
 export function listComplaintMakeups(f: { complaint_id?: number; order_id?: number }): Promise<AxiosResponse<ComplaintMakeupListOut>> {

@@ -13,6 +13,7 @@ from app.auth import get_current_user, require_admin
 from app.database import get_db
 from app.models import (
     ChannelSettlement,
+    ChannelReturnReceipt,
     ChannelDemand,
     ChannelDemandProfile,
     Contract,
@@ -23,6 +24,7 @@ from app.models import (
     User,
 )
 from app.schemas.contract import PartnerCreate, PartnerOut, PartnerUpdate
+from app.services.operation_log_service import record_operation
 
 router = APIRouter(prefix="/api/partners", tags=["partners"])
 
@@ -65,9 +67,9 @@ def update_partner(
     partner_id: int,
     data: PartnerUpdate,
     db: Session = Depends(get_db),
-    _admin: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
-    partner = db.query(Partner).filter(Partner.id == partner_id).first()
+    partner = db.query(Partner).filter(Partner.id == partner_id).populate_existing().with_for_update().first()
     if partner is None:
         raise HTTPException(status_code=404, detail=f"合作渠道 {partner_id} 不存在")
 
@@ -76,6 +78,9 @@ def update_partner(
     if new_name is not None and new_name != partner.name:
         if db.query(Partner).filter(Partner.name == new_name).first() is not None:
             raise HTTPException(status_code=409, detail=f"合作渠道「{new_name}」已存在")
+    if "has_return_business" in patch and patch["has_return_business"] != partner.has_return_business:
+        record_operation(db, user=admin, table_name="partners", record_id=partner.id,
+                         action="partner_return_business_change", changes={"has_return_business": patch["has_return_business"]})
     for field, value in patch.items():
         setattr(partner, field, value)
     db.commit()
@@ -90,7 +95,7 @@ def delete_partner(
     _admin: User = Depends(require_admin),
 ):
     """删除合作渠道。若仍被合同或渠道结算引用则拒绝（先处理引用 / 或把渠道停用）。"""
-    partner = db.query(Partner).filter(Partner.id == partner_id).first()
+    partner = db.query(Partner).filter(Partner.id == partner_id).populate_existing().with_for_update().first()
     if partner is None:
         raise HTTPException(status_code=404, detail=f"合作渠道 {partner_id} 不存在")
     # partners 是上游锚点：合同(contracts) 与 渠道结算(channel_settlements) 硬引用它；
@@ -118,8 +123,11 @@ def delete_partner(
         .count()
     )
     demand_count = db.query(ChannelDemand).filter(ChannelDemand.partner_id == partner_id).count()
-    if contract_count or settlement_count or target_count or delivery_count or complaint_count or demand_count:
+    receipt_count = db.query(ChannelReturnReceipt.id).filter(ChannelReturnReceipt.partner_id == partner_id).count()
+    if contract_count or settlement_count or target_count or delivery_count or complaint_count or demand_count or receipt_count:
         parts = []
+        if receipt_count:
+            parts.append(f"{receipt_count} 条退报款实收记录")
         if demand_count:
             parts.append(f"{demand_count} 份机构渠道需求")
         if contract_count:

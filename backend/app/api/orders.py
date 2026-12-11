@@ -515,14 +515,15 @@ def refund_order(
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
-    """Record a refund (full or partial). Optional ``order_item_id`` /
-    ``stop_from_issue`` scope the stop-delivery; no scope = money-only."""
+    """Record a full/partial refund, optional delivery stop, and optional stock resend atomically."""
     order = order_service.refund_order(
         db,
         order_id,
         amount=payload.amount,
         reason=payload.reason,
         order_item_id=payload.order_item_id,
+        item_ids=payload.item_ids,
+        makeup=payload.makeup,
         stop_from_issue=payload.stop_from_issue,
         refunded_at=payload.refunded_at,
         operator_id=user.id,

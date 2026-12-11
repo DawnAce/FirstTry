@@ -350,6 +350,8 @@ def apply_address_change(db: Session, change_id: int, operator_id: Optional[int]
     )
     if rec is None:
         raise HTTPException(status_code=400, detail="关联的投递记录不存在")
+    if rec.is_archived or rec.slot_status != "normal":
+        raise HTTPException(status_code=409, detail="已归档、停投或顶替的台账只读，不可应用信息变更")
 
     # 有真实订单时必须先精确确定目标；歧义或失效在写任何地址字段前阻断。
     target = _resolve_current_target(db, rec) if rec.order_id else None

@@ -1,5 +1,6 @@
 import type { AxiosResponse } from 'axios';
 import api from './client';
+import type { MakeupResponsibility } from './shippingDetails';
 
 // =============================================================================
 // Enums (mirror backend Pydantic / SQLAlchemy enums)
@@ -174,14 +175,26 @@ export interface OrderVoidPayload {
   reason: string;
 }
 
+export interface RefundMakeupPayload {
+  issue_numbers: number[];
+  copies: number;
+  recipient_name: string;
+  recipient_phone?: string | null;
+  recipient_address: string;
+  responsibility: MakeupResponsibility;
+  notes?: string | null;
+}
+
 export interface RefundPayload {
   amount: number | string;
   reason?: string | null;
-  // 退某条明细（场景②③）；空 = 订单级。
+  // 退单条或多条明细（互斥）；均不传 = 订单级。
   order_item_id?: number | null;
+  item_ids?: number[] | null;
   // 从该期起停发（场景③订阅中途退订）。
   stop_from_issue?: number | null;
   refunded_at?: string | null;
+  makeup?: RefundMakeupPayload | null;
 }
 
 export interface OrderCancelPayload {

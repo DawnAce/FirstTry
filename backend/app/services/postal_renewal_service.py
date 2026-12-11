@@ -1,7 +1,8 @@
 """邮局跨年续投：补齐订单关联、识别目标月份缺口并生成下一投递段。"""
 
 from calendar import monthrange
-from datetime import date, datetime
+from collections import defaultdict
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Iterable, Optional
 
@@ -9,21 +10,22 @@ from app.services.order_source_identity import canonical_platform
 
 from fastapi import HTTPException
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Query, Session, selectinload
+from sqlalchemy.orm import Session, selectinload
 
 from app.models import (
     FulfillmentAllocation,
     FulfillmentTarget,
     Order,
     OrderItem,
+    PostalAddressChange,
     PostalDelivery,
     PublicationSchedule,
-    Refund,
 )
 from app.models.fulfillment_target import TargetStatus
 from app.services.order_delivery_progress import postal_target_clause
 from app.models.order import OrderStatus
-from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES
+from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES, refund_delivery_stops
+from app.services.postal_delivery_service import next_delivery_number, period_mismatch_detail, postal_recipient_on
 from app.models.order_item import (
     DeliveryMethod,
     FulfillmentType,
@@ -106,6 +108,8 @@ def diagnose_exact_delivery_link(
     """Explain whether one delivery can be linked without making a fuzzy guess."""
     if delivery.order_id:
         return "linked", "已关联来源订单", None, None, None
+    if delivery.is_archived or (delivery.slot_status and delivery.slot_status != "normal"):
+        return "protected", "已停投或顶替的台账只读", None, None, None
 
     external_order_no = (delivery.external_order_no or "").strip()
     if not external_order_no:
@@ -152,6 +156,9 @@ def diagnose_exact_delivery_links(
     for delivery in deliveries:
         if delivery.order_id:
             results[delivery.id] = ("linked", "已关联来源订单")
+            continue
+        if delivery.is_archived or delivery.slot_status != "normal":
+            results[delivery.id] = ("protected", "已停投或顶替的台账只读")
             continue
         external_no = (delivery.external_order_no or "").strip()
         if not external_no:
@@ -316,6 +323,7 @@ def link_exact_deliveries(
     """仅凭唯一外部订单号及唯一收件目标补正式关联，模糊项保持未关联。"""
     q = db.query(PostalDelivery).filter(
         PostalDelivery.is_archived.is_(False),
+        PostalDelivery.slot_status == "normal",
         PostalDelivery.order_id.is_(None),
         PostalDelivery.external_order_no.is_not(None),
         PostalDelivery.external_order_no != "",
@@ -356,16 +364,18 @@ def link_deliveries_for_order(db: Session, order: Order) -> dict:
     )
 
 
-def _prior_year_refund_stops(db: Session, target_month: date) -> Query:
-    """当年可由原订户收完；带停发刊期的退款不得跨年续投。"""
-    return (
-        db.query(Refund.order_id, Refund.order_item_id)
-        .join(PublicationSchedule, PublicationSchedule.issue_number == Refund.stop_from_issue)
-        .filter(
-            PublicationSchedule.is_suspended.is_(False),
-            PublicationSchedule.publish_date < date(target_month.year, 1, 1),
-        )
-    )
+def _prior_year_refund_stops(
+    db: Session, target_month: date, order_ids: set[int], *, lock: bool = False,
+) -> set[tuple[int, int | None]]:
+    """当年可由原订户收完；停发退款不得跨年续投。"""
+    stops = refund_delivery_stops(db, order_ids, lock=lock)
+    issues = {number for entries in stops.values() for _, number in entries if number is not None}
+    dates = dict(db.query(PublicationSchedule.issue_number, PublicationSchedule.publish_date).filter(
+        PublicationSchedule.issue_number.in_(issues), PublicationSchedule.is_suspended.is_(False),
+    ).all()) if issues else {}
+    year_start = date(target_month.year, 1, 1)
+    return {(order_id, item_id) for order_id, entries in stops.items() for item_id, number in entries
+            if number is None or (number in dates and dates[number] < year_start)}
 
 
 def _renewal_candidates(
@@ -373,10 +383,6 @@ def _renewal_candidates(
     month_start: date,
     month_end: date,
 ) -> list[tuple[Order, OrderItem, FulfillmentTarget]]:
-    prior_year_stop = _prior_year_refund_stops(db, month_start).filter(
-        Refund.order_id == Order.id,
-        or_(Refund.order_item_id.is_(None), Refund.order_item_id == OrderItem.id),
-    ).exists()
     latest = (
         db.query(
             FulfillmentAllocation.order_item_id.label("item_id"),
@@ -401,7 +407,6 @@ def _renewal_candidates(
             Order.status == OrderStatus.active,
             # 手工单可能没有商业状态；全退在数据库使用 refunded。
             or_(Order.commercial_status.is_(None), Order.commercial_status.not_in(NON_SHIPPABLE_COMMERCIAL_STATUSES)),
-            ~prior_year_stop,
             OrderItem.status == OrderItemStatus.active,
             OrderItem.fulfillment_type == FulfillmentType.subscription,
             OrderItem.delivery_method == DeliveryMethod.post_office,
@@ -463,6 +468,21 @@ def _matches_candidate(
     )
 
 
+def _is_stopped_candidate(
+    order: Order, item: OrderItem, target: FulfillmentTarget,
+    deliveries: list[PostalDelivery], stops: set[tuple[int, int | None]],
+) -> bool:
+    if (order.id, None) in stops or (order.id, item.id) in stops:
+        return True
+    return any(delivery.slot_status != "normal" and (
+        _matches_candidate(delivery, order, target)
+        or (delivery.order_id == order.id and (
+            delivery.fulfillment_target_id is None and delivery.order_item_id in (None, item.id)
+            or delivery.order_item_id == item.id and _same_reader(delivery, target)
+        ))
+    ) for delivery in deliveries)
+
+
 def list_renewals(db: Session, target_month: str) -> dict:
     month_start, month_end = month_range(target_month)
     candidates = _renewal_candidates(db, month_start, month_end)
@@ -483,9 +503,7 @@ def list_renewals(db: Session, target_month: str) -> dict:
             .all()
         )
 
-    from app.models import PublicationSchedule
-    from datetime import timedelta
-    schedule = db.query(PublicationSchedule).filter(PublicationSchedule.issue_number.isnot(None)).order_by(PublicationSchedule.issue_number).all()
+    schedule = db.query(PublicationSchedule).filter(PublicationSchedule.issue_number.isnot(None), PublicationSchedule.is_suspended.is_(False)).order_by(PublicationSchedule.issue_number).all()
     windows = {}
     for _, item, target in candidates:
         start, end = _proposed_segment(item, month_start)
@@ -502,13 +520,23 @@ def list_renewals(db: Session, target_month: str) -> dict:
         if start <= end and start <= month_end and end >= month_start:
             windows[target.id] = (start, end)
     candidates = [row for row in candidates if row[2].id in windows]
+    changes_by_delivery: dict[int, list[PostalAddressChange]] = defaultdict(list)
+    if relevant:
+        for change in db.query(PostalAddressChange).filter(
+            PostalAddressChange.postal_delivery_id.in_([row.id for row in relevant]),
+            PostalAddressChange.applied_to_order.is_(True),
+        ):
+            changes_by_delivery[change.postal_delivery_id].append(change)
+    stops = _prior_year_refund_stops(db, month_start, order_ids)
+    candidates = [row for row in candidates if not _is_stopped_candidate(*row, relevant, stops)]
     rows = []
     covered = 0
     needs_link = 0
     pending_order_ids = set()
     pending_copies = 0
     for order, item, target in candidates:
-        matches = [delivery for delivery in relevant if _matches_candidate(delivery, order, target)]
+        matches = [delivery for delivery in relevant if delivery.slot_status == "normal"
+                   and _matches_candidate(delivery, order, target)]
         overlap = next((
             delivery for delivery in matches
             if delivery.coverage_start_date
@@ -516,13 +544,17 @@ def list_renewals(db: Session, target_month: str) -> dict:
             and delivery.coverage_start_date <= month_end
             and delivery.coverage_end_date >= month_start
         ), None)
-        if overlap is None and order.external_order_no:
+        if overlap is None:
             # 同一来源订单存在尚未能唯一分配给收件人的覆盖记录时，宁可阻止生成，
             # 交给“补齐关联”处理，也不能冒险制造重复投递。
             overlap = next((
                 delivery for delivery in relevant
-                if delivery.order_id is None
-                and delivery.external_order_no == order.external_order_no
+                if delivery.slot_status == "normal"
+                and delivery.fulfillment_target_id is None
+                and (
+                    order.external_order_no and delivery.order_id is None and delivery.external_order_no == order.external_order_no
+                    or delivery.order_id == order.id and delivery.order_item_id in (None, item.id)
+                )
                 and delivery.coverage_start_date
                 and delivery.coverage_end_date
                 and delivery.coverage_start_date <= month_end
@@ -542,6 +574,9 @@ def list_renewals(db: Session, target_month: str) -> dict:
             if delivery.coverage_end_date and delivery.coverage_end_date < month_start
         ), None)
         segment_start, segment_end = windows[target.id]
+        name, phone, address, postal_code = postal_recipient_on(
+            target, segment_start, [change for rec in matches for change in changes_by_delivery[rec.id]],
+        )
         rows.append({
             "status": status,
             "order_id": order.id,
@@ -549,9 +584,10 @@ def list_renewals(db: Session, target_month: str) -> dict:
             "external_order_no": order.external_order_no,
             "order_item_id": item.id,
             "fulfillment_target_id": target.id,
-            "recipient_name": target.recipient_name,
-            "recipient_phone": target.recipient_phone,
-            "recipient_address": target.recipient_address,
+            "recipient_name": name,
+            "recipient_phone": phone,
+            "recipient_address": address,
+            "recipient_postal_code": postal_code,
             "product": PUBLICATION_LABELS.get(item.publication, item.publication.value),
             "copies": target.quantity or 1,
             "entitlement_start_date": item.coverage_start_date,
@@ -562,6 +598,7 @@ def list_renewals(db: Session, target_month: str) -> dict:
             "proposed_start_date": segment_start,
             "proposed_end_date": segment_end,
             "proposed_amount": _proposed_amount(item, target, segment_start, segment_end),
+            "has_period_mismatch": (segment_start, segment_end) != (item.coverage_start_date, item.coverage_end_date),
             "overlap_delivery_id": overlap.id if overlap else None,
             "overlap_delivery_no": f"{overlap.year}-{overlap.delivery_no}" if overlap else None,
         })
@@ -582,17 +619,12 @@ def list_renewals(db: Session, target_month: str) -> dict:
     }
 
 
-def _next_delivery_number(db: Session, year: int) -> int:
-    numbers = db.query(PostalDelivery.delivery_no).filter(PostalDelivery.year == year).all()
-    numeric = [int(value) for (value,) in numbers if value and value.isdigit()]
-    return max(numeric, default=0) + 1
-
-
 def generate_renewals(
     db: Session,
     *,
     target_month: str,
     fulfillment_target_ids: list[int],
+    confirm_period_mismatch: bool = False,
     operator_id: Optional[int] = None,
 ) -> dict:
     month_start, month_end = month_range(target_month)
@@ -614,12 +646,7 @@ def generate_renewals(
         row.id for row in selected_orders
         if row.status == OrderStatus.active and row.commercial_status not in NON_SHIPPABLE_COMMERCIAL_STATUSES
     }
-    prior_year_stops = set(
-        _prior_year_refund_stops(db, month_start)
-        .filter(Refund.order_id.in_(eligible_order_ids))
-        .with_for_update(read=True)
-        .all()
-    ) if eligible_order_ids else set()
+    prior_year_stops = _prior_year_refund_stops(db, month_start, eligible_order_ids, lock=True)
     # 把可唯一确认的历史名册补成正式关联，再锁定目标防止重复生成。
     link_result = link_exact_deliveries(db, commit=False)
     (
@@ -637,14 +664,23 @@ def generate_renewals(
         for row in list_renewals(db, target_month)["rows"]
     }
 
-    # 同一年度的编号按现有最大值递增；锁住该年度记录，避免两个批次拿到同一编号。
-    (
-        db.query(PostalDelivery.id)
-        .filter(PostalDelivery.year == month_start.year)
-        .with_for_update()
-        .all()
-    )
-    next_number = _next_delivery_number(db, month_start.year)
+    if not confirm_period_mismatch:
+        mismatches = [
+            {"fulfillment_target_id": target_id, **period_mismatch_detail(
+                row["entitlement_start_date"], row["entitlement_end_date"],
+                row["proposed_start_date"], row["proposed_end_date"],
+            )}
+            for target_id in target_ids if (row := renewal_rows.get(target_id))
+            and row["status"] == "pending" and row["has_period_mismatch"]
+            and row["order_id"] in eligible_order_ids
+            and (row["order_id"], None) not in prior_year_stops
+            and (row["order_id"], row["order_item_id"]) not in prior_year_stops
+        ]
+        if mismatches:
+            db.rollback()  # Back-linking is also part of this rejected write.
+            raise HTTPException(409, {"message": mismatches[0]["message"], "rows": mismatches})
+
+    next_number = next_delivery_number(db, month_start.year)
     created = []
     skipped = []
     for target_id in target_ids:
@@ -660,6 +696,16 @@ def generate_renewals(
         if row["status"] != "pending":
             skipped.append({"fulfillment_target_id": target_id, "reason": "存在未补链的同源投递记录，请先补齐关联"})
             continue
+        # Current locking read: a replacement can commit after the initial
+        # snapshot even while this transaction is waiting for its order lock.
+        current_deliveries = db.query(PostalDelivery).filter(
+            PostalDelivery.is_archived.is_(False), PostalDelivery.slot_status != "normal",
+            or_(PostalDelivery.order_id == order.id,
+                PostalDelivery.external_order_no == order.external_order_no if order.external_order_no else False),
+        ).populate_existing().with_for_update().all()
+        if _is_stopped_candidate(order, item, target, current_deliveries, prior_year_stops):
+            skipped.append({"fulfillment_target_id": target_id, "reason": "对应邮局坑位已停投或顶替"})
+            continue
         duplicate = (
             db.query(PostalDelivery.id)
             .filter(
@@ -668,7 +714,7 @@ def generate_renewals(
                 PostalDelivery.coverage_start_date <= month_end,
                 PostalDelivery.coverage_end_date >= month_start,
             )
-            .first()
+            .with_for_update().first()
         )
         if duplicate:
             skipped.append({"fulfillment_target_id": target_id, "reason": "目标月份已有投递记录"})
@@ -676,6 +722,7 @@ def generate_renewals(
 
         previous = db.get(PostalDelivery, row["previous_delivery_id"]) if row["previous_delivery_id"] else None
         source_channel = canonical_platform(order.source_platform) or (previous.source_channel if previous else None)
+        same_address = previous is not None and previous.recipient_address == row["recipient_address"]
         delivery = PostalDelivery(
             year=month_start.year,
             delivery_no=str(next_number),
@@ -684,13 +731,13 @@ def generate_renewals(
             fulfillment_target_id=target.id,
             external_order_no=order.external_order_no,
             source_type=PostalDeliverySourceType.order_generated,
-            recipient_name=previous.recipient_name if previous else target.recipient_name,
-            recipient_phone=previous.recipient_phone if previous else target.recipient_phone,
-            recipient_province=previous.recipient_province if previous else None,
-            recipient_city=previous.recipient_city if previous else None,
-            recipient_district=previous.recipient_district if previous else None,
-            recipient_address=previous.recipient_address if previous else target.recipient_address,
-            recipient_postal_code=previous.recipient_postal_code if previous else target.recipient_postal_code,
+            recipient_name=row["recipient_name"],
+            recipient_phone=row["recipient_phone"],
+            recipient_province=previous.recipient_province if same_address else None,
+            recipient_city=previous.recipient_city if same_address else None,
+            recipient_district=previous.recipient_district if same_address else None,
+            recipient_address=row["recipient_address"],
+            recipient_postal_code=row["recipient_postal_code"],
             product=previous.product if previous and previous.product else PUBLICATION_LABELS.get(item.publication, item.publication.value),
             copies=target.quantity or 1,
             amount=row["proposed_amount"],

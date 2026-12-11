@@ -1,6 +1,6 @@
 import enum
 
-from sqlalchemy import CheckConstraint, Column, DateTime, Enum as SAEnum, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, Enum as SAEnum, ForeignKey, Index, Integer, String, Text, false
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.database import Base
@@ -87,6 +87,8 @@ class ShippingDetail(Base):
         ForeignKey("postal_complaint_makeup_items.id", ondelete="SET NULL"),
         nullable=True,
     )
+    makeup_responsibility = Column(String(32))
+    freight_exempt = Column(Boolean, nullable=False, default=False, server_default=false())
     source_type = Column(
         SAEnum(ShippingDetailSourceType),
         nullable=False,
@@ -137,6 +139,14 @@ class ShippingDetail(Base):
         lazy="selectin",
         order_by="ShippingPackageAllocation.id",
     )
+
+    @property
+    def makeup_responsibility_label(self) -> str:
+        return "中通责任" if self.makeup_responsibility == "zto" else "非中通责任"
+
+    @property
+    def makeup_freight_settlement_label(self) -> str:
+        return "中通责任免运费 / 应扣减运费" if self.freight_exempt else "正常计入中通运费"
 
     @property
     def physical_shipped_quantity(self) -> int:

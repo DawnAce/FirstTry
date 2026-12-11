@@ -42,10 +42,13 @@ from app.schemas.postal import (
     HandlingCreateIn,
     HandlingRecordOut,
     PostalCommitIn,
+    PostalDeliveryReplaceIn,
+    PostalDeliveryReplaceOut,
     PostalExactLinkOut,
     PostalRenewalGenerateIn,
     PostalRenewalGenerateOut,
     PostalRenewalListOut,
+    PostalSlotStatus,
     TicketListOut,
     TicketOut,
     TicketDetailOut,
@@ -433,15 +436,17 @@ def list_deliveries(
     distribution_unit_id: Optional[int] = None,
     month: Optional[int] = None,
     status: Optional[str] = None,
+    slot_status: Optional[PostalSlotStatus] = None,
     search: Optional[str] = None,
     page: int = 1,
     page_size: int = 50,
     db: Session = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
+    """List the postal ledger, optionally filtering by the fixed-slot state."""
     row_data, total, summary = delivery_svc.list_deliveries_with_summary(
         db, order_id=order_id, year=year, channel=channel, distribution_unit_id=distribution_unit_id,
-        month=month, status=status, search=search, page=page, page_size=page_size,
+        month=month, status=status, slot_status=slot_status, search=search, page=page, page_size=page_size,
     )
     rows = [row for row, _unit_name, _order_code in row_data]
     link_diagnostics = renewal_svc.diagnose_exact_delivery_links(db, rows)
@@ -496,6 +501,28 @@ def link_exact_delivery(
     return _delivery_out(db, rec)
 
 
+@router.post("/deliveries/{delivery_id}/mark-gift-kept", response_model=DeliveryOut)
+def mark_gift_kept(
+    delivery_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+):
+    """Let the original reader receive the remaining fixed postal slot as a gift."""
+    return _delivery_out(db, delivery_svc.mark_gift_kept(db, delivery_id, user))
+
+
+@router.post("/deliveries/{delivery_id}/replace", response_model=PostalDeliveryReplaceOut)
+def replace_delivery(
+    delivery_id: int,
+    body: PostalDeliveryReplaceIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+):
+    """Transfer the slot and optionally register a separate formal subscription."""
+    original, created = delivery_svc.replace_delivery(db, delivery_id, body, user)
+    return {"original": _delivery_out(db, original), "created": [_delivery_out(db, row) for row in created]}
+
+
 @router.get("/renewals", response_model=PostalRenewalListOut)
 def list_renewals(
     target_month: str,
@@ -515,6 +542,7 @@ def generate_renewals(
         db,
         target_month=body.target_month,
         fulfillment_target_ids=body.fulfillment_target_ids,
+        confirm_period_mismatch=body.confirm_period_mismatch,
         operator_id=getattr(user, "id", None),
     )
     result["created"] = [_delivery_out(db, delivery) for delivery in result["created"]]

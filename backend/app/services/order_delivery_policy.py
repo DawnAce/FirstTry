@@ -6,7 +6,7 @@ from datetime import date
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.models import FulfillmentTarget, Order, OrderCommercialStatus, OrderItem, PublicationSchedule, Refund, ShippingDetail
+from app.models import FulfillmentTarget, Order, OrderCommercialStatus, OrderEvent, OrderEventType, OrderItem, PublicationSchedule, Refund, ShippingDetail
 from app.models.fulfillment_target import ShippingChannel
 from app.models.order_item import DeliveryMethod
 from app.models.order_source import OrderSource, OrderSourceDeliveryChange
@@ -44,6 +44,17 @@ def refund_delivery_stops(
     result = defaultdict(list)
     for order_id, item_id, from_issue in query.all():
         result[order_id].append((item_id, from_issue))
+    # A multi-item refund remains a single money transaction. Its extra
+    # item-level stop scopes are recorded on the corresponding immutable event.
+    events = db.query(OrderEvent.order_id, OrderEvent.payload_json).filter(
+        OrderEvent.order_id.in_(ids), OrderEvent.event_type == OrderEventType.refunded,
+    )
+    if lock:
+        events = events.with_for_update()
+    for order_id, payload in events:
+        if payload and payload.get("additional_stop_item_ids"):
+            result[order_id].extend((item_id, payload.get("stop_from_issue"))
+                                    for item_id in payload["additional_stop_item_ids"])
     return dict(result)
 
 

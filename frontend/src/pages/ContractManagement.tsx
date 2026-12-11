@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Alert,
   Button,
   Card,
   DatePicker,
@@ -49,12 +50,13 @@ import type {
   ContractPayload,
   ContractStatus,
   Partner,
-  PartnerPayload,
+  PartnerCreatePayload,
   PartnerType,
   SalesModePolicy,
 } from '../api/contracts';
+import { getApiErrorMessage } from '../api/errorMessage';
 import { useAuth } from '../contexts/AuthContext';
-import { PageHeader } from '../components/UiPrimitives';
+import { PageHeader, StatusPill } from '../components/UiPrimitives';
 
 const { Text } = Typography;
 
@@ -113,10 +115,6 @@ function partnerTypeTag(t: PartnerType | null | undefined) {
   if (!t) return null;
   return <Tag color={PARTNER_TYPE_COLORS[t]}>{PARTNER_TYPE_LABELS[t]}</Tag>;
 }
-function apiError(err: unknown, fallback: string) {
-  const e = err as { response?: { data?: { detail?: string } } };
-  return e.response?.data?.detail ?? fallback;
-}
 
 // =========================================================================== //
 // 合作渠道 Tab
@@ -138,6 +136,7 @@ interface PartnerFormValues {
   default_invoice_unit_price?: number | null;
   notes?: string;
   active: boolean;
+  has_return_business: boolean;
 }
 
 function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
@@ -153,17 +152,14 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
   });
 
   const saveMutation = useMutation({
-    mutationFn: async (values: PartnerFormValues) => {
-      const payload: PartnerPayload = { ...values };
-      return editing ? updatePartner(editing.id, payload) : createPartner(payload);
-    },
+    mutationFn: (payload: PartnerCreatePayload) => editing ? updatePartner(editing.id, payload) : createPartner(payload),
     onSuccess: () => {
       message.success(editing ? '渠道已更新' : '渠道已新增');
       queryClient.invalidateQueries({ queryKey: partnerQueryKeys.all });
       setModalOpen(false);
       setEditing(null);
     },
-    onError: (err) => message.error(apiError(err, '保存失败')),
+    onError: (err) => message.error(getApiErrorMessage(err, '保存失败')),
   });
 
   const deleteMutation = useMutation({
@@ -172,13 +168,13 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
       message.success('已删除');
       queryClient.invalidateQueries({ queryKey: partnerQueryKeys.all });
     },
-    onError: (err) => message.error(apiError(err, '删除失败')),
+    onError: (err) => message.error(getApiErrorMessage(err, '删除失败')),
   });
 
   const openCreate = () => {
     setEditing(null);
     form.resetFields();
-    form.setFieldsValue({ partner_type: 'other', sales_mode_policy: 'not_applicable', active: true });
+    form.setFieldsValue({ partner_type: 'other', sales_mode_policy: 'not_applicable', active: true, has_return_business: false });
     setModalOpen(true);
   };
   const openEdit = (p: Partner) => {
@@ -201,6 +197,7 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
       default_invoice_unit_price: p.default_invoice_unit_price == null ? undefined : Number(p.default_invoice_unit_price),
       notes: p.notes ?? undefined,
       active: p.active,
+      has_return_business: p.has_return_business === true,
     });
     setModalOpen(true);
   };
@@ -215,6 +212,10 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
     {
       title: '状态', dataIndex: 'active', key: 'active', width: 80,
       render: (active: boolean) => (active ? <Tag color="green">启用</Tag> : <Tag>停用</Tag>),
+    },
+    {
+      title: '退报款业务', dataIndex: 'has_return_business', key: 'has_return_business', width: 110,
+      render: (enabled?: boolean) => <StatusPill tone={enabled ? 'success' : 'neutral'}>{enabled ? '开启' : '关闭'}</StatusPill>,
     },
     ...(isAdmin
       ? [{
@@ -245,15 +246,23 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
           {isAdmin && <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>新增渠道</Button>}
         </Space>
       </div>
-      <Table<Partner>
-        rowKey="id"
-        size="small"
-        loading={partnersQuery.isLoading}
-        columns={columns}
-        dataSource={partnersQuery.data ?? []}
-        pagination={false}
-        locale={{ emptyText: '暂无合作渠道' }}
-      />
+      {partnersQuery.isError ? (
+        <Alert type="error" showIcon title="加载合作机构失败"
+          description={getApiErrorMessage(partnersQuery.error, '未能取得合作机构，请重试')}
+          action={<Button size="small" onClick={() => void partnersQuery.refetch()} loading={partnersQuery.isFetching}>重试</Button>}
+        />
+      ) : (
+        <Table<Partner>
+          rowKey="id"
+          size="small"
+          loading={partnersQuery.isLoading}
+          columns={columns}
+          dataSource={partnersQuery.data ?? []}
+          pagination={false}
+          locale={{ emptyText: '暂无合作渠道' }}
+          scroll={{ x: 900 }}
+        />
+      )}
 
       <Modal
         title={editing ? `编辑渠道 ${editing.name}` : '新增合作渠道'}
@@ -281,6 +290,11 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
           </Form.Item>
           <Form.Item name="sales_mode_policy" label="结算销售模式" extra="控制新增结算时是否显示并要求选择“代销 / 包销”">
             <Select options={SALES_MODE_POLICY_OPTIONS} />
+          </Form.Item>
+          <Form.Item name="has_return_business" label="是否有退报款业务" valuePropName="checked"
+            extra="开启后可在财务管理登记退报款实收账；退报款只入公司实收账，不开票、不计入可开票额度。"
+          >
+            <Switch aria-label="是否有退报款业务" checkedChildren="开启" unCheckedChildren="关闭" />
           </Form.Item>
           <Space style={{ display: 'flex' }} align="start">
             <Form.Item name="contact_person" label="联系人" style={{ width: 200 }}>
@@ -406,25 +420,25 @@ function ContractsPanel({ isAdmin }: { isAdmin: boolean }) {
       setModalOpen(false);
       setEditing(null);
     },
-    onError: (err) => message.error(apiError(err, '保存失败')),
+    onError: (err) => message.error(getApiErrorMessage(err, '保存失败')),
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: number) => deleteContract(id),
     onSuccess: () => { message.success('已删除'); invalidate(); },
-    onError: (err) => message.error(apiError(err, '删除失败')),
+    onError: (err) => message.error(getApiErrorMessage(err, '删除失败')),
   });
 
   const uploadMutation = useMutation({
     mutationFn: ({ id, file }: { id: number; file: File }) => uploadContractAttachment(id, file),
     onSuccess: () => { message.success('附件已上传'); invalidate(); },
-    onError: (err) => message.error(apiError(err, '上传失败')),
+    onError: (err) => message.error(getApiErrorMessage(err, '上传失败')),
   });
 
   const delAttachMutation = useMutation({
     mutationFn: (id: number) => deleteContractAttachment(id),
     onSuccess: () => { message.success('附件已删除'); invalidate(); },
-    onError: (err) => message.error(apiError(err, '删除附件失败')),
+    onError: (err) => message.error(getApiErrorMessage(err, '删除附件失败')),
   });
 
   const openCreate = () => {

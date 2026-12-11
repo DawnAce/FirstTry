@@ -1,9 +1,48 @@
-from pydantic import BaseModel, Field, model_validator
-from typing import Optional
+from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Literal, Optional
 from datetime import date, datetime
 
 from app.models.shipping_detail import ShippingDetailSourceType, ShippingDetailSyncStatus
 from app.schemas.history_import import ShippingImportAdjustment, ShippingImportRow
+
+
+MakeupResponsibility = Literal["zto", "non_zto"]
+
+
+class MakeupFreightRow(BaseModel):
+    id: int
+    issue_number: int
+    order_id: int | None
+    order_no: str | None
+    order_code: str | None
+    external_order_no: str | None
+    recipient_name: str
+    recipient_phone: str | None
+    recipient_address: str | None
+    copies: int
+    shipped_quantity: int | None
+    tracking_no: str | None
+    status: str
+    responsibility: MakeupResponsibility
+    freight_exempt: bool
+    settlement_label: str
+    shipped_at: datetime | None
+    created_at: datetime | None
+
+
+class MakeupFreightSummary(BaseModel):
+    total_rows: int
+    total_copies: int
+    freight_exempt_rows: int
+    freight_exempt_copies: int
+    billable_rows: int
+    billable_copies: int
+
+
+class MakeupFreightReconciliationOut(BaseModel):
+    rows: list[MakeupFreightRow]
+    total: int
+    summary: MakeupFreightSummary
 
 
 class ShipDetailIn(BaseModel):
@@ -141,6 +180,14 @@ class ShippingPlanImportCommitOut(BaseModel):
 class ShippingDetailOut(BaseModel):
     id: int
     issue_number: int
+    makeup_responsibility: MakeupResponsibility | None = None
+    freight_exempt: bool = False
+
+    @field_validator("freight_exempt", mode="before")
+    @classmethod
+    def default_unflushed_freight_exempt(cls, value: bool | None) -> bool:
+        return False if value is None else value
+
     sheet_name: str
     channel: str
     sub_channel: Optional[str]

@@ -340,18 +340,23 @@ def _write_cell(ws: Worksheet, row: int, col: int, value: str | int | float | No
         cell.data_type = "s"
 
 
-def _write_shipping_rows(ws: Worksheet, details: list[ShippingDetail], subtotal: str | None = None) -> None:
-    for col, (header, _) in enumerate(SHIPPING_DETAIL_EXPORT_COLUMNS, start=1):
+def _write_shipping_rows(
+    ws: Worksheet, details: list[ShippingDetail], subtotal: str | None = None, *, makeup: bool = False,
+) -> None:
+    columns = SHIPPING_DETAIL_EXPORT_COLUMNS
+    if makeup:
+        columns = columns + [("责任归属", "makeup_responsibility_label"), ("运费结算标识", "makeup_freight_settlement_label")]
+    for col, (header, _) in enumerate(columns, start=1):
         ws.cell(row=1, column=col, value=header)
 
     for row_index, detail in enumerate(details, start=2):
-        for col, (_, field_name) in enumerate(SHIPPING_DETAIL_EXPORT_COLUMNS, start=1):
+        for col, (_, field_name) in enumerate(columns, start=1):
             value = getattr(detail, field_name) if field_name else row_index - 1
             if field_name == "shipped_at" and value:
                 value = value.strftime("%Y-%m-%d")
             _write_cell(ws, row_index, col, value)
     if subtotal:
-        quantity_col = next(i for i, (_, key) in enumerate(SHIPPING_DETAIL_EXPORT_COLUMNS, 1) if key == "quantity")
+        quantity_col = next(i for i, (_, key) in enumerate(columns, 1) if key == "quantity")
         ws.cell(row=len(details) + 2, column=quantity_col - 1, value=subtotal)
         ws.cell(row=len(details) + 2, column=quantity_col, value=sum(row.quantity for row in details))
 
@@ -380,7 +385,7 @@ def export_shipping_excel(
     ws.title = "ZTO-MF"
     _write_shipping_rows(ws, details, "正常计划合计" if makeups else None)
     if makeups:
-        _write_shipping_rows(wb.create_sheet("投诉补发"), makeups, "投诉补发小计")
+        _write_shipping_rows(wb.create_sheet("投诉补发"), makeups, "投诉补发小计", makeup=True)
 
     output = io.BytesIO()
     wb.save(output)

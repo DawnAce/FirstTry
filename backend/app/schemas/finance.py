@@ -9,7 +9,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.models.channel_settlement import (
     SettlementAttachmentCategory,
@@ -256,3 +256,37 @@ class SettlementExcelPreviewOut(BaseModel):
     detail_count: int = 0
     return_detail_count: int = 0
     warnings: List[str] = Field(default_factory=list)
+
+
+
+class ChannelReturnReceiptIn(BaseModel):
+    partner_id: int = Field(gt=0)
+    settlement_id: int | None = Field(default=None, gt=0)
+    period: str | None = Field(default=None, max_length=32)
+    return_start_date: date | None = None
+    return_end_date: date | None = None
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    received_date: date
+    reference_no: str | None = Field(default=None, max_length=64)
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def validate_return_dates(self) -> "ChannelReturnReceiptIn":
+        if self.return_start_date and self.return_end_date and self.return_end_date < self.return_start_date:
+            raise ValueError("退报截止日期不能早于起始日期")
+        return self
+
+
+class ChannelReturnReceiptOut(ChannelReturnReceiptIn):
+    id: int
+    created_by: int | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ChannelReturnReceiptListOut(BaseModel):
+    rows: list[ChannelReturnReceiptOut]
+    total: int
+    total_amount: Decimal

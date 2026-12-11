@@ -74,6 +74,7 @@ from app.models.channel_settlement import (
     SettlementStatus,
     SettlementType,
 )
+from app.models.channel_return_receipt import ChannelReturnReceipt
 from app.models.postal_delivery import (
     PostalDelivery,
     PostalDeliverySourceType,
@@ -150,7 +151,7 @@ __all__ = [
     "Partner", "PartnerType", "SalesModePolicy",
     "Contract", "ContractStatus",
     # 财务管理（订单发票 + 渠道结算）
-    "Invoice", "InvoiceType",
+    "Invoice", "InvoiceType", "ChannelReturnReceipt",
     "ChannelSettlement", "SettlementAttachment", "SettlementAttachmentCategory",
     "SettlementDirection", "SettlementInvoiceStatus", "SettlementPartyType",
     "SettlementPaymentStatus", "SettlementStatus", "SettlementType",

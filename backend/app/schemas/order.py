@@ -17,9 +17,9 @@ omitted: V1.1 is manual single-entry only.
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import List, Optional, Literal
+from typing import Annotated, List, Optional, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 from app.models.fulfillment_target import ShippingChannel, TargetStatus
 from app.models.order import (
@@ -224,6 +224,16 @@ class OrderVoidIn(BaseModel):
     reason: str = Field(min_length=1, max_length=255)
 
 
+class RefundMakeupIn(BaseModel):
+    issue_numbers: list[Annotated[int, Field(ge=1)]] = Field(min_length=1)
+    copies: int = Field(ge=1)
+    recipient_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    recipient_phone: Optional[str] = Field(default=None, max_length=50)
+    recipient_address: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    responsibility: Literal["zto", "non_zto"] = "non_zto"
+    notes: Optional[str] = None
+
+
 class RefundIn(BaseModel):
     """Payload for POST /orders/{id}/refund — one refund line (full or partial).
 
@@ -235,8 +245,16 @@ class RefundIn(BaseModel):
 
     amount: Decimal = Field(gt=0)
     reason: Optional[str] = Field(default=None, max_length=500)
-    order_item_id: Optional[int] = None
+    order_item_id: Optional[int] = Field(default=None, gt=0)
+    item_ids: Optional[list[Annotated[int, Field(gt=0)]]] = Field(default=None, min_length=1)
     stop_from_issue: Optional[int] = Field(default=None, ge=1)
+    makeup: Optional[RefundMakeupIn] = None
+
+    @model_validator(mode="after")
+    def validate_stop_scope(self) -> "RefundIn":
+        if self.order_item_id is not None and self.item_ids is not None:
+            raise ValueError("order_item_id 与 item_ids 只能选择其中一种")
+        return self
     # 退款业务日期；省略则服务端取记账当天。
     refunded_at: Optional[date] = None
 

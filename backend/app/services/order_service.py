@@ -74,12 +74,14 @@ from app.schemas.order import (
     OrderItemsUpdate,
     OrderListRow,
     OrderUpdate,
+    RefundMakeupIn,
 )
 from app.services.expected_issues_calculator import compute_expected_issues
 from app.services.order_code_service import generate_order_code
 from app.services.order_delivery_policy import has_actual_shipment
 from app.services.order_event_logger import log_event
 from app.services.order_pricing_service import build_pricing_preview
+from app.services.postal_delivery_service import vacate_order_slots
 from app.services.order_subscription_coverage import validate_start_selection
 
 from app.services.order_source_identity import normalize_source, unique_order, serialized_identity, canonical_platform, platform_filter
@@ -824,12 +826,14 @@ def void_order(
 
     order.status = OrderStatus.void
     orphaned_count, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
+    vacated = vacate_order_slots(db, order)
     log_event(
         db,
         order_id=order.id,
         event_type=OrderEventType.voided,
         payload={
             "reason": reason,
+            **({"vacated_postal_delivery_ids": vacated} if vacated else {}),
             "orphaned_shipping_details": orphaned_count,
             "cancelled_shipping_deferrals": cancelled_deferrals,
         },
@@ -935,9 +939,11 @@ def refund_order(
     amount: Decimal,
     reason: Optional[str] = None,
     order_item_id: Optional[int] = None,
+    item_ids: Optional[list[int]] = None,
     stop_from_issue: Optional[int] = None,
     refunded_at: Optional[date] = None,
     operator_id: Optional[int] = None,
+    makeup: Optional[RefundMakeupIn] = None,
 ) -> Order:
     """Record one refund line (full or partial) against an order.
 
@@ -957,12 +963,13 @@ def refund_order(
     amount = _as_money(amount)
     if amount <= 0:
         raise HTTPException(status_code=422, detail="退款金额必须大于 0")
-    if order_item_id is not None and not any(
-        it.id == order_item_id for it in order.items
-    ):
-        raise HTTPException(
-            status_code=422, detail=f"明细 {order_item_id} 不属于该订单"
-        )
+    if item_ids is not None and order_item_id is not None:
+        raise HTTPException(422, "order_item_id 与 item_ids 只能选择其中一种")
+    selected_ids = list(dict.fromkeys(item_ids or ([order_item_id] if order_item_id is not None else [])))
+    missing = set(selected_ids) - {it.id for it in order.items}
+    if missing:
+        raise HTTPException(422, f"明细 {min(missing)} 不属于该订单")
+    primary_item_id = selected_ids[0] if selected_ids else None
 
     paid = _as_money(order.paid_amount)
     already = _as_money(order.refunded_amount)
@@ -972,17 +979,16 @@ def refund_order(
             detail=f"退款额超过可退余额（实付 {paid}、已退 {already}）",
         )
 
-    db.add(
-        Refund(
-            order_id=order.id,
-            order_item_id=order_item_id,
-            amount=amount,
-            reason=reason,
-            stop_from_issue=stop_from_issue,
-            refunded_at=refunded_at or date.today(),
-            operator_id=operator_id,
-        )
+    refund = Refund(
+        order_id=order.id,
+        order_item_id=primary_item_id,
+        amount=amount,
+        reason=reason,
+        stop_from_issue=stop_from_issue,
+        refunded_at=refunded_at or date.today(),
+        operator_id=operator_id,
     )
+    db.add(refund)
     order.refunded_amount = already + amount
     is_full = order.refunded_amount >= paid
     order.commercial_status = (
@@ -993,12 +999,27 @@ def refund_order(
 
     if is_full:
         orphaned, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
-    elif order_item_id is not None or stop_from_issue is not None:
-        orphaned, cancelled_deferrals = _orphan_order_generated_details(
-            db, order_id, order_item_id=order_item_id, from_issue=stop_from_issue
-        )
+    elif selected_ids or stop_from_issue is not None:
+        stopped = [_orphan_order_generated_details(db, order_id, order_item_id=item_id, from_issue=stop_from_issue)
+                   for item_id in selected_ids or [None]]
+        orphaned = sum(count for count, _ in stopped)
+        cancelled_deferrals = sum(count for _, count in stopped)
     else:
         orphaned = cancelled_deferrals = 0  # 纯退钱、履约不变
+    vacated = (vacate_order_slots(db, order, order_item_ids=None if is_full else selected_ids or None,
+                                 stop_from_issue=stop_from_issue)
+               if is_full or selected_ids or stop_from_issue is not None else [])
+
+    makeup_task_id = None
+    if makeup is not None:
+        from app.services.postal_complaint_makeup_service import create_makeup_for_refund
+
+        try:
+            db.flush()
+            makeup_task_id = create_makeup_for_refund(db, order, refund, makeup, operator_id).id
+        except Exception:
+            db.rollback()
+            raise
 
     log_event(
         db,
@@ -1006,7 +1027,10 @@ def refund_order(
         event_type=OrderEventType.refunded,
         payload={
             "amount": str(amount),
-            "order_item_id": order_item_id,
+            "order_item_id": primary_item_id,
+            "additional_stop_item_ids": selected_ids[1:],
+            "vacated_postal_delivery_ids": vacated,
+            "makeup_task_id": makeup_task_id,
             "stop_from_issue": stop_from_issue,
             "is_full": is_full,
             "refunded_amount_total": str(order.refunded_amount),
@@ -1061,12 +1085,14 @@ def cancel_order(
 
     order.commercial_status = OrderCommercialStatus.cancelled
     orphaned, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
+    vacated = vacate_order_slots(db, order)
     log_event(
         db,
         order_id=order.id,
         event_type=OrderEventType.cancelled,
         payload={
             "reason": reason,
+            "vacated_postal_delivery_ids": vacated,
             "refund_amount": str(refund_amount),
             "orphaned_shipping_details": orphaned,
             "cancelled_shipping_deferrals": cancelled_deferrals,

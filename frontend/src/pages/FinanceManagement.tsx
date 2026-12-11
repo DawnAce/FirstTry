@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Button,
   Alert,
+  Col,
   DatePicker,
   Descriptions,
   Divider,
@@ -13,6 +14,7 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Row,
   Select,
   Space,
   Table,
@@ -41,9 +43,12 @@ import type { TableColumnsType, UploadFile } from 'antd';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import {
+  channelReturnQueryKeys,
+  createChannelReturnReceipt,
   createInvoice,
   createSettlement,
   createSettlementWithAttachments,
+  deleteChannelReturnReceipt,
   deleteInvoice,
   deleteInvoiceAttachment,
   deleteSettlement,
@@ -54,6 +59,7 @@ import {
   getInvoiceAttachment,
   getSettlementHistory,
   invoiceQueryKeys,
+  listChannelReturnReceipts,
   listSettlements,
   previewSettlementExcel,
   registerSettlementInvoice,
@@ -68,6 +74,9 @@ import {
 import { getApiErrorMessage } from '../api/errorMessage';
 import { invalidateInvoiceDomain } from '../api/invalidation';
 import type {
+  ChannelReturnReceipt,
+  ChannelReturnReceiptListParams,
+  ChannelReturnReceiptPayload,
   Invoice,
   InvoiceOrderRow,
   InvoiceState,
@@ -88,10 +97,12 @@ import type {
   SettlementPaymentRegisterPayload,
 } from '../api/finance';
 import { contractQueryKeys, listContracts, listPartners, partnerQueryKeys } from '../api/contracts';
+import { getMakeupFreightReconciliation, makeupFreightQueryKeys } from '../api/shippingDetails';
+import type { MakeupFreightReconciliationParams, MakeupFreightRow, MakeupResponsibility } from '../api/shippingDetails';
 import { useAuth } from '../contexts/AuthContext';
 import OrderSources from './OrderSources';
 import PostalReceiptsPanel from './PostalReceipts';
-import { PageHeader, StatusPill } from '../components/UiPrimitives';
+import { MetricCard, PageHeader, StatusPill } from '../components/UiPrimitives';
 import { computeInvoiceReversalMetrics, formatMoney, invoiceStatusMeta, invoiceTypeMeta, orderStatusMeta } from '../utils/displayDictionary';
 import './FinanceManagement.css';
 
@@ -1636,13 +1647,320 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
 }
 
 // =========================================================================== //
+// 退报款实收账：独立于订单发票与渠道结算，不刷新开票或结算查询。
+// =========================================================================== //
+const FINANCE_DETAIL_PAGE_SIZE = 20;
+const DATE_FORMAT = 'YYYY-MM-DD';
+
+interface ChannelReturnFormValues {
+  partner_id: number;
+  settlement_id?: number;
+  period?: string;
+  return_dates?: [Dayjs | null, Dayjs | null] | null;
+  amount: string;
+  received_date: Dayjs;
+  reference_no?: string;
+  notes?: string;
+}
+
+function ChannelReturnsPanel({ isAdmin }: { isAdmin: boolean }) {
+  const queryClient = useQueryClient();
+  const [form] = Form.useForm<ChannelReturnFormValues>();
+  const [modalOpen, setModalOpen] = useState(false);
+  const [filters, setFilters] = useState<ChannelReturnReceiptListParams>({});
+  const [page, setPage] = useState(1);
+  const params = { ...filters, page, page_size: FINANCE_DETAIL_PAGE_SIZE };
+  const selectedPartnerId = Form.useWatch('partner_id', form);
+
+  const partnersQuery = useQuery({
+    queryKey: partnerQueryKeys.list(),
+    queryFn: async () => (await listPartners()).data,
+  });
+  const partners = partnersQuery.data ?? [];
+  const partnerOptions = partners.map(partner => ({ label: partner.name, value: partner.id }));
+  const returnPartnerOptions = partners.filter(partner => partner.has_return_business === true)
+    .map(partner => ({ label: partner.name, value: partner.id }));
+  const canRegister = !partnersQuery.isError && returnPartnerOptions.length > 0;
+  const selectedPartnerEligible = canRegister && returnPartnerOptions.some(({ value }) => value === selectedPartnerId);
+  const settlementParams = { partner_id: selectedPartnerId };
+  const settlementsQuery = useQuery({
+    queryKey: settlementQueryKeys.list(settlementParams),
+    queryFn: async () => (await listSettlements(settlementParams)).data,
+    enabled: isAdmin && modalOpen && selectedPartnerEligible,
+  });
+  const receiptsQuery = useQuery({
+    queryKey: channelReturnQueryKeys.list(params),
+    queryFn: async () => (await listChannelReturnReceipts(params)).data,
+  });
+  const receipts = receiptsQuery.data;
+
+  const createMutation = useMutation({
+    mutationFn: createChannelReturnReceipt,
+    onSuccess: async () => {
+      message.success('已登记退报款实收');
+      setModalOpen(false);
+      setPage(1);
+      await queryClient.invalidateQueries({ queryKey: channelReturnQueryKeys.all });
+    },
+    onError: error => message.error(getApiErrorMessage(error, '登记退报款失败')),
+  });
+  const deleteMutation = useMutation({
+    mutationFn: deleteChannelReturnReceipt,
+    onSuccess: async (_response, id) => {
+      message.success('已删除误录的退报款');
+      if (page > 1 && receipts?.rows.length === 1 && receipts.rows[0].id === id) setPage(page - 1);
+      await queryClient.invalidateQueries({ queryKey: channelReturnQueryKeys.all });
+    },
+    onError: error => message.error(getApiErrorMessage(error, '删除退报款失败')),
+  });
+
+  const updateFilters = (patch: ChannelReturnReceiptListParams) => {
+    setFilters(current => ({ ...current, ...patch }));
+    setPage(1);
+  };
+  const openCreate = () => {
+    form.resetFields();
+    form.setFieldsValue({
+      partner_id: returnPartnerOptions.some(option => option.value === filters.partner_id) ? filters.partner_id : undefined,
+      received_date: dayjs(),
+    });
+    setModalOpen(true);
+  };
+  const submitReceipt = (values: ChannelReturnFormValues) => {
+    if (createMutation.isPending || !canRegister) return;
+    if (!returnPartnerOptions.some(option => option.value === values.partner_id)) {
+      form.setFields([{ name: 'partner_id', errors: ['请选择已开启退报款业务的机构'] }]);
+      return;
+    }
+    const payload: ChannelReturnReceiptPayload = {
+      partner_id: values.partner_id,
+      settlement_id: values.settlement_id ?? null,
+      period: values.period?.trim() || null,
+      return_start_date: values.return_dates?.[0]?.format(DATE_FORMAT) ?? null,
+      return_end_date: values.return_dates?.[1]?.format(DATE_FORMAT) ?? null,
+      amount: values.amount,
+      received_date: values.received_date.format(DATE_FORMAT),
+      reference_no: values.reference_no?.trim() || null,
+      notes: values.notes?.trim() || null,
+    };
+    createMutation.mutate(payload);
+  };
+
+  const columns: TableColumnsType<ChannelReturnReceipt> = [
+    { title: '收款日期', dataIndex: 'received_date', width: 110 },
+    {
+      title: '机构', dataIndex: 'partner_id', width: 170,
+      render: (id: number) => <Text strong>{partners.find(partner => partner.id === id)?.name ?? `机构 #${id}`}</Text>,
+    },
+    { title: '实收金额', dataIndex: 'amount', width: 130, align: 'right', render: (amount: string) => <Text strong>{formatMoney(amount)}</Text> },
+    { title: '退报期间', key: 'return_period', width: 200, render: (_, row) => (
+      <Space orientation="vertical" size={0}>
+        <Text>{row.period || '—'}</Text>
+        {(row.return_start_date || row.return_end_date) && <Text type="secondary" className="finance-cell-secondary">
+          {row.return_start_date ?? '未填起始日'} 至 {row.return_end_date ?? '未填截止日'}
+        </Text>}
+      </Space>
+    ) },
+    { title: '关联结算', dataIndex: 'settlement_id', width: 100, render: (id: number | null) => id == null ? '—' : `#${id}` },
+    { title: '收款凭证号', dataIndex: 'reference_no', width: 145, ellipsis: true, render: (value: string | null) => value || '—' },
+    { title: '备注', dataIndex: 'notes', width: 180, ellipsis: true, render: (value: string | null) => value || '—' },
+    ...(isAdmin ? [{
+      title: '操作', key: 'actions', width: 90,
+      render: (_: unknown, row: ChannelReturnReceipt) => (
+        <Popconfirm title="删除这笔退报款实收记录？" description="仅删除误录实收记录，不影响结算与开票。"
+          okText="删除" okButtonProps={{ danger: true }} cancelText="取消"
+          onConfirm={() => { if (!deleteMutation.isPending) deleteMutation.mutate(row.id); }}
+        >
+          <Button type="link" size="small" danger disabled={deleteMutation.isPending}>删除</Button>
+        </Popconfirm>
+      ),
+    } as TableColumnsType<ChannelReturnReceipt>[number]] : []),
+  ];
+  const partnerError = partnersQuery.isError && <FinanceListError
+    title="合作机构未能加载" error={partnersQuery.error}
+    retry={() => void partnersQuery.refetch()} retrying={partnersQuery.isFetching}
+  />;
+
+  return (
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+      <Alert type="info" showIcon title="退报款只入公司实收账，不开具发票，不计入可开票额度，不触发开票/冲红待办。" />
+      <Row gutter={[12, 12]}>
+        <Col xs={24} sm={12}><MetricCard label="退报实收笔数" value={receiptsQuery.isError ? '—' : receipts?.total ?? '—'} suffix="笔" loading={receiptsQuery.isLoading} /></Col>
+        <Col xs={24} sm={12}><MetricCard label="累计退报实收金额" value={receiptsQuery.isError ? '—' : formatMoney(receipts?.total_amount, '—')} tone="success" loading={receiptsQuery.isLoading} /></Col>
+      </Row>
+      <div className="finance-toolbar-filters">
+        <Select<number> aria-label="按机构筛选退报款" allowClear showSearch optionFilterProp="label"
+          className="finance-filter-partner" placeholder="全部机构" options={partnerOptions} value={filters.partner_id}
+          disabled={partnersQuery.isError} loading={partnersQuery.isFetching}
+          onChange={partner_id => updateFilters({ partner_id })}
+        />
+        <RangePicker placeholder={['收款起始日期', '收款截止日期']} allowEmpty={[true, true]}
+          onChange={dates => updateFilters({ date_from: dates?.[0]?.format(DATE_FORMAT), date_to: dates?.[1]?.format(DATE_FORMAT) })}
+        />
+        {isAdmin && <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>登记退报款</Button>}
+      </div>
+      {partnerError}
+      {receiptsQuery.isError ? <FinanceListError
+        title="退报款实收账未能加载" error={receiptsQuery.error}
+        retry={() => void receiptsQuery.refetch()} retrying={receiptsQuery.isFetching}
+      /> : <Table<ChannelReturnReceipt>
+        className="finance-data-table" rowKey="id" size="small" columns={columns} dataSource={receipts?.rows ?? []}
+        loading={receiptsQuery.isFetching} scroll={{ x: isAdmin ? 1125 : 1035 }}
+        pagination={{ current: page, total: receipts?.total, pageSize: FINANCE_DETAIL_PAGE_SIZE, onChange: setPage, showSizeChanger: false }}
+        locale={{ emptyText: '没有符合当前筛选条件的退报款实收记录' }}
+      />}
+      {isAdmin && <Modal title="登记退报款" open={modalOpen} destroyOnHidden
+        okText="登记" onOk={() => form.submit()} confirmLoading={createMutation.isPending}
+        okButtonProps={{ disabled: !canRegister }} cancelButtonProps={{ disabled: createMutation.isPending }}
+        onCancel={() => { if (!createMutation.isPending) setModalOpen(false); }}
+      >
+        <Form<ChannelReturnFormValues> name="channel-return" form={form} layout="vertical" onFinish={submitReceipt} disabled={createMutation.isPending}>
+          {partnerError}
+          {!partnersQuery.isFetching && !partnersQuery.isError && !returnPartnerOptions.length && (
+            <Alert type="warning" showIcon title="暂无开启退报款业务的机构" style={{ marginBottom: 12 }} />
+          )}
+          <Form.Item name="partner_id" label="机构" rules={[{ required: true, message: '请选择机构' }]}
+            extra={<>仅列出已开启退报款业务的机构，可在 <Link to="/contracts">「合同与机构」</Link> 的「合作渠道」中配置。</>}
+          >
+            <Select showSearch optionFilterProp="label" options={returnPartnerOptions} placeholder="选择机构"
+              loading={partnersQuery.isFetching} disabled={!canRegister || createMutation.isPending}
+              onChange={() => form.setFieldValue('settlement_id', undefined)}
+            />
+          </Form.Item>
+          {selectedPartnerEligible && settlementsQuery.isError && <FinanceListError
+            title="可关联的结算记录未能加载" error={settlementsQuery.error}
+            retry={() => void settlementsQuery.refetch()} retrying={settlementsQuery.isFetching}
+          />}
+          <Form.Item name="settlement_id" label="关联结算（可选）" extra="仅建立关联，不改变结算金额或状态。">
+            <Select allowClear showSearch optionFilterProp="label" placeholder="选择该机构的结算记录"
+              loading={selectedPartnerEligible && settlementsQuery.isFetching}
+              disabled={!selectedPartnerEligible || settlementsQuery.isError || createMutation.isPending}
+              options={(settlementsQuery.data ?? []).map(row => ({
+                value: row.id,
+                label: [row.system_no, row.period, row.settlement_no].filter(Boolean).join(' · '),
+              }))}
+            />
+          </Form.Item>
+          <Row gutter={12}>
+            <Col xs={24} sm={12}>
+              <Form.Item name="amount" label="实收金额（元）" rules={[
+                { required: true, message: '请输入实收金额' },
+                { validator: async (_, value?: string) => {
+                  if (value != null && (!/^\d{1,10}(\.\d{1,2})?$/.test(value) || Number(value) <= 0)) {
+                    throw new Error('请输入大于零的金额，最多 10 位整数和 2 位小数');
+                  }
+                } },
+              ]}>
+                <InputNumber stringMode min="0.01" max="9999999999.99" precision={2} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12}>
+              <Form.Item name="received_date" label="收款日期" rules={[{ required: true, message: '请选择收款日期' }]}>
+                <DatePicker style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="period" label="退报期间（可选）"><Input maxLength={32} placeholder="例如 2026 年 8 月" /></Form.Item>
+          <Form.Item name="return_dates" label="退报日期范围（可选）">
+            <RangePicker allowEmpty={[true, true]} placeholder={['退报起始日期', '退报截止日期']} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item name="reference_no" label="收款凭证号（可选）"><Input maxLength={64} /></Form.Item>
+          <Form.Item name="notes" label="备注（可选）"><Input.TextArea rows={2} /></Form.Item>
+        </Form>
+      </Modal>}
+    </Space>
+  );
+}
+
+// =========================================================================== //
+// 中通库存补发运费对账
+// =========================================================================== //
+const MAKEUP_RESPONSIBILITY_OPTIONS = [
+  { value: 'all', label: '全部责任归属' },
+  { value: 'zto', label: '中通责任免运费' },
+  { value: 'non_zto', label: '非中通责任正常计费' },
+];
+
+const makeupFreightColumns: TableColumnsType<MakeupFreightRow> = [
+  { title: '期号', dataIndex: 'issue_number', width: 80 },
+  { title: '订单号', key: 'order_no', width: 180,
+    render: (_, row) => row.order_id != null
+      ? <Link to={`/orders/${row.order_id}`}>{row.order_no || `#${row.order_id}`}</Link>
+      : (row.order_no || '—'),
+  },
+  { title: '收件人', dataIndex: 'recipient_name', width: 110 },
+  { title: '份数', key: 'copies', width: 90, align: 'right', render: (_, row) => (
+    <Space orientation="vertical" size={0}>
+      <Text>{row.copies}</Text>
+      {row.shipped_quantity != null && row.shipped_quantity !== row.copies && <Text type="secondary" className="finance-cell-secondary">实发 {row.shipped_quantity}</Text>}
+    </Space>
+  ) },
+  { title: '运单号', dataIndex: 'tracking_no', width: 175, render: (value: string | null) => value || <Text type="secondary">未关联运单</Text> },
+  { title: '对账日期', key: 'reconciliation_date', width: 125, render: (_, row) => {
+    const date = row.shipped_at || row.created_at;
+    return date ? `${dayjs(date).format(DATE_FORMAT)} · ${row.shipped_at ? '实发' : '登记'}` : '—';
+  } },
+  { title: '责任归属', dataIndex: 'responsibility', width: 105, render: (value: MakeupResponsibility) => value === 'zto' ? '中通责任' : '非中通责任' },
+  { title: '运费结算标识', key: 'settlement_label', width: 230, render: (_, row) => (
+    <StatusPill tone={row.freight_exempt ? 'warning' : 'success'}>{row.settlement_label}</StatusPill>
+  ) },
+];
+
+function MakeupFreightPanel() {
+  const [filters, setFilters] = useState<MakeupFreightReconciliationParams>({});
+  const [page, setPage] = useState(1);
+  const params = { ...filters, page, page_size: FINANCE_DETAIL_PAGE_SIZE };
+  const query = useQuery({
+    queryKey: makeupFreightQueryKeys.list(params),
+    queryFn: async () => (await getMakeupFreightReconciliation(params)).data,
+  });
+  const summary = query.isError ? undefined : query.data?.summary;
+  const updateFilters = (patch: MakeupFreightReconciliationParams) => {
+    setFilters(current => ({ ...current, ...patch }));
+    setPage(1);
+  };
+
+  return (
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+      <Row gutter={[12, 12]}>
+        <Col xs={24} sm={12} md={8}><MetricCard label="补发总笔数" value={summary?.total_rows ?? '—'} suffix="笔"
+          note={summary && `合计 ${summary.total_copies} 份`} loading={query.isLoading} /></Col>
+        <Col xs={24} sm={12} md={8}><MetricCard label="中通责任免运费 / 应扣减运费" value={summary?.freight_exempt_rows ?? '—'} suffix="笔"
+          note={summary && `合计 ${summary.freight_exempt_copies} 份`} tone="warning" loading={query.isLoading} /></Col>
+        <Col xs={24} sm={12} md={8}><MetricCard label="正常计入中通运费" value={summary?.billable_rows ?? '—'} suffix="笔"
+          note={summary && `合计 ${summary.billable_copies} 份`} tone="success" loading={query.isLoading} /></Col>
+      </Row>
+      <Text type="secondary">按实际出库日期筛选；未发记录按登记日期列示。未关联运单的记录仅供核对，结算时以已关联的运单为准。</Text>
+      <div className="finance-toolbar-filters">
+        <Select<MakeupResponsibility | 'all'> aria-label="按补发责任归属筛选" style={{ minWidth: 200 }}
+          options={MAKEUP_RESPONSIBILITY_OPTIONS} value={filters.responsibility ?? 'all'}
+          onChange={value => updateFilters({ responsibility: value === 'all' ? undefined : value })}
+        />
+        <RangePicker placeholder={['对账起始日期', '对账截止日期']} allowEmpty={[true, true]}
+          onChange={dates => updateFilters({ start_date: dates?.[0]?.format(DATE_FORMAT), end_date: dates?.[1]?.format(DATE_FORMAT) })}
+        />
+      </div>
+      {query.isError ? <FinanceListError
+        title="中通补发运费对账未能加载" error={query.error}
+        retry={() => void query.refetch()} retrying={query.isFetching}
+      /> : <Table<MakeupFreightRow>
+        className="finance-data-table" rowKey="id" size="small" columns={makeupFreightColumns} dataSource={query.data?.rows ?? []}
+        loading={query.isFetching} scroll={{ x: 1095 }}
+        pagination={{ current: page, total: query.data?.total, pageSize: FINANCE_DETAIL_PAGE_SIZE, onChange: setPage, showSizeChanger: false }}
+        locale={{ emptyText: '没有符合当前筛选条件的中通补发记录' }}
+      />}
+    </Space>
+  );
+}
+
+// =========================================================================== //
 export default function FinanceManagement() {
   const { isAdmin } = useAuth();
   return (
     <div className="finance-page">
       <PageHeader
         title="财务工作台"
-        description="集中处理订单发票、渠道结算与邮局回款"
+        description="集中处理订单发票、渠道结算、邮局回款、退报款实收与补发运费对账"
         actions={<Text type="secondary">{isAdmin ? '管理员 · 可登记与维护' : '只读模式'}</Text>}
       />
       <section className="finance-workspace">
@@ -1652,6 +1970,8 @@ export default function FinanceManagement() {
             { key: 'invoices', label: '订单发票', children: <InvoicesPanel isAdmin={isAdmin} /> },
             { key: 'settlements', label: '渠道结算', children: <SettlementsPanel isAdmin={isAdmin} /> },
             { key: 'postal-receipts', label: '邮局收款', children: <PostalReceiptsPanel /> },
+            { key: 'channel-returns', label: '退报款实收账', children: <ChannelReturnsPanel isAdmin={isAdmin} /> },
+            { key: 'makeup-freight', label: '中通补发运费对账', children: <MakeupFreightPanel /> },
             { key: 'source-fees', label: '运费来源核对', children: <OrderSources financeView /> },
           ]}
         />

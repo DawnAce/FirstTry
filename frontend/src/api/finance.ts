@@ -170,6 +170,64 @@ export interface SettlementPayload {
 }
 export type SettlementUpdatePayload = Partial<SettlementPayload>;
 
+export interface ChannelReturnReceiptPayload {
+  partner_id: number;
+  settlement_id?: number | null;
+  period?: string | null;
+  return_start_date?: string | null;
+  return_end_date?: string | null;
+  amount: string | number;
+  received_date: string;
+  reference_no?: string | null;
+  notes?: string | null;
+}
+
+export interface ChannelReturnReceipt {
+  id: number;
+  partner_id: number;
+  settlement_id: number | null;
+  period: string | null;
+  return_start_date: string | null;
+  return_end_date: string | null;
+  amount: string;
+  received_date: string;
+  reference_no: string | null;
+  notes: string | null;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChannelReturnReceiptListOut {
+  rows: ChannelReturnReceipt[];
+  total: number;
+  total_amount: string;
+}
+
+export interface ChannelReturnReceiptListParams {
+  partner_id?: number;
+  date_from?: string;
+  date_to?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export const channelReturnQueryKeys = {
+  all: ['channel-returns'] as const,
+  list: (params?: ChannelReturnReceiptListParams) => [...channelReturnQueryKeys.all, params ?? {}] as const,
+};
+
+// 退报款独立实收账，不属于结算付款或开票流水。
+export function listChannelReturnReceipts(params?: ChannelReturnReceiptListParams): Promise<AxiosResponse<ChannelReturnReceiptListOut>> {
+  return api.get('/finance/channel-returns', { params });
+}
+export function createChannelReturnReceipt(body: ChannelReturnReceiptPayload): Promise<AxiosResponse<ChannelReturnReceipt>> {
+  return api.post('/finance/channel-returns', body);
+}
+export function deleteChannelReturnReceipt(id: number): Promise<AxiosResponse<void>> {
+  return api.delete(`/finance/channel-returns/${id}`);
+}
+
 export const invoiceQueryKeys = {
   all: ['invoices'] as const,
   orders: (params?: { status?: string; q?: string }) => ['invoices', 'orders', params ?? {}] as const,

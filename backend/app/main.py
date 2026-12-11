@@ -30,7 +30,7 @@ from app.api.shipping import router as shipping_router
 from app.api.exports import router as exports_router
 from app.api.templates import router as templates_router
 from app.api.auth import router as auth_router
-from app.api.shipping_details import router as shipping_details_router
+from app.api.shipping_details import makeup_freight_router, router as shipping_details_router
 from app.api.operation_logs import router as operation_logs_router
 from app.api.history_import import router as history_import_router
 from app.api.orders import router as orders_router
@@ -45,6 +45,7 @@ from app.api.partners import router as partners_router
 from app.api.contracts import router as contracts_router
 from app.api.invoices import router as invoices_router
 from app.api.settlements import router as settlements_router
+from app.api.channel_returns import router as channel_returns_router
 from app.api.postal import router as postal_router
 from app.api.postal_finance import router as postal_finance_router
 from app.api.subscription import router as subscription_router
@@ -119,6 +120,7 @@ app.include_router(exports_router, dependencies=[Depends(require_mutation_permis
 app.include_router(templates_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(auth_router)
 app.include_router(shipping_details_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(makeup_freight_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(operation_logs_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(history_import_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(orders_router, dependencies=[Depends(require_mutation_permission)])
@@ -133,6 +135,7 @@ app.include_router(partners_router, dependencies=[Depends(require_mutation_permi
 app.include_router(contracts_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(invoices_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(settlements_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(channel_returns_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(postal_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(postal_finance_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(subscription_router, dependencies=[Depends(require_mutation_permission)])

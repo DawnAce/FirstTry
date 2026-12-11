@@ -34,6 +34,7 @@ class PartnerBase(BaseModel):
     default_invoice_unit_price: Optional[Decimal] = Field(default=None, ge=0)
     notes: Optional[str] = None
     active: bool = True
+    has_return_business: bool = False
 
 
 class PartnerCreate(PartnerBase):
@@ -57,6 +58,7 @@ class PartnerUpdate(BaseModel):
     default_invoice_unit_price: Optional[Decimal] = Field(default=None, ge=0)
     notes: Optional[str] = None
     active: Optional[bool] = None
+    has_return_business: bool = False
 
 
 class PartnerOut(PartnerBase):

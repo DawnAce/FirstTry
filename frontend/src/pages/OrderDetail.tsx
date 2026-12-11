@@ -12,9 +12,11 @@ import {
   Input,
   InputNumber,
   Modal,
+  Radio,
   Select,
   Space,
   Spin,
+  Switch,
   Table,
   Tabs,
   Tag,
@@ -71,6 +73,7 @@ import type {
   OrderShippingSyncPreview,
   PaymentOut,
   PaymentPayload,
+  RefundMakeupPayload,
   RefundOut,
   RefundPayload,
 } from '../api/orders';
@@ -124,6 +127,22 @@ const isSourceDeliveryTarget = (target: FulfillmentTargetOut) => !!target.source
 const onlyPostal = (items: OrderItemOut[]) => items.length > 0 && items.every(item => item.delivery_method === 'post_office'
   && !item.allocations.some(allocation => allocation.targets.some(target => isSourceDeliveryTarget(target) && target.status === 'active' && target.shipping_channel === 'zto_outsource')));
 
+type RefundFormValues = Omit<RefundPayload, 'makeup'> & {
+  includeMakeup: boolean;
+  makeup?: Omit<RefundMakeupPayload, 'issue_numbers'> & { issue_numbers: string };
+};
+
+function parseMakeupIssues(input: string | undefined) {
+  const tokens = input?.trim().split(/[,，、\s]+/).filter(Boolean) ?? [];
+  const issues = tokens.map(Number);
+  if (!tokens.length || tokens.some(token => !/^\d+$/.test(token)) ||
+    issues.some(issue => !Number.isSafeInteger(issue) || issue <= 0)) {
+    return { error: '请输入用逗号或空格分隔的正整数期号，例如 2645, 2646' };
+  }
+  if (new Set(issues).size !== issues.length) return { error: '补发期号不能重复' };
+  return { issues };
+}
+
 export default function OrderDetail() {
   const { id } = useParams<{ id: string }>();
   // Order-bound modal and shipping-preview state reset together when changing route IDs.
@@ -139,10 +158,8 @@ function OrderDetailPage({ orderId }: { orderId: number }) {
   const [voidModalOpen, setVoidModalOpen] = useState(false);
   const [voidReason, setVoidReason] = useState('');
   const [refundModalOpen, setRefundModalOpen] = useState(false);
-  const [refundAmount, setRefundAmount] = useState<number | null>(null);
-  const [refundReason, setRefundReason] = useState('');
-  const [refundItemId, setRefundItemId] = useState<number | undefined>(undefined);
-  const [refundStopIssue, setRefundStopIssue] = useState<number | null>(null);
+  const [refundForm] = Form.useForm<RefundFormValues>();
+  const includeRefundMakeup = Form.useWatch('includeMakeup', refundForm);
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
@@ -206,8 +223,8 @@ function OrderDetailPage({ orderId }: { orderId: number }) {
 
   const refundMutation = useMutation({
     mutationFn: (payload: RefundPayload) => refundOrder(orderId, payload),
-    onSuccess: () => {
-      message.success('已记录退款');
+    onSuccess: (_response, payload) => {
+      message.success(payload.makeup ? '已记录退款并发起中通库存补发' : '已记录退款');
       invalidateOrderChanges();
       setRefundModalOpen(false);
     },
@@ -323,23 +340,44 @@ function OrderDetailPage({ orderId }: { orderId: number }) {
   };
 
   const openRefundModal = () => {
-    setRefundAmount(null);
-    setRefundReason('');
-    setRefundItemId(undefined);
-    setRefundStopIssue(null);
+    refundForm.resetFields();
     setRefundModalOpen(true);
   };
-  const handleRefundSubmit = () => {
-    if (!refundAmount || refundAmount <= 0) {
-      message.warning('请输入退款金额（大于 0）');
-      return;
+  const handleRefundMakeupToggle = (checked: boolean) => {
+    // 第一次展开时预填；再次切换开关不覆盖操作员已经核对的地址。
+    if (!checked || refundForm.getFieldValue(['makeup', 'recipient_name']) !== undefined) return;
+    const selectedItem = order.items.find(item => item.id === refundForm.getFieldValue('order_item_id'));
+    const recipient = resolveEffectiveRecipient(selectedItem ? { id: order.id, items: [selectedItem] } : order, postalDeliveries);
+    refundForm.setFieldsValue({ makeup: {
+      recipient_name: recipient?.recipient_name ?? '',
+      recipient_phone: recipient?.recipient_phone ?? '',
+      recipient_address: recipient?.recipient_address ?? '',
+    } });
+  };
+  const handleRefundSubmit = (values: RefundFormValues) => {
+    if (refundMutation.isPending) return;
+    const payload: RefundPayload = {
+      amount: values.amount,
+      reason: values.reason?.trim() || null,
+      order_item_id: values.order_item_id ?? null,
+      stop_from_issue: values.stop_from_issue ?? null,
+    };
+    if (values.includeMakeup) {
+      const makeup = values.makeup;
+      if (!makeup) return;
+      const { issues } = parseMakeupIssues(makeup.issue_numbers);
+      if (!issues) return;
+      payload.makeup = {
+        issue_numbers: issues,
+        copies: makeup.copies,
+        recipient_name: makeup.recipient_name.trim(),
+        recipient_phone: makeup.recipient_phone?.trim() || null,
+        recipient_address: makeup.recipient_address.trim(),
+        responsibility: makeup.responsibility,
+        notes: makeup.notes?.trim() || null,
+      };
     }
-    refundMutation.mutate({
-      amount: refundAmount,
-      reason: refundReason.trim() || null,
-      order_item_id: refundItemId ?? null,
-      stop_from_issue: refundStopIssue ?? null,
-    });
+    refundMutation.mutate(payload);
   };
   const handleCancelSubmit = () => {
     const reason = cancelReason.trim();
@@ -669,34 +707,31 @@ function OrderDetailPage({ orderId }: { orderId: number }) {
       <Modal
         title={`退款 ${order.order_code ?? `#${order.id}`}`}
         open={refundModalOpen}
-        onCancel={() => setRefundModalOpen(false)}
-        onOk={handleRefundSubmit}
-        okText="确认退款"
-        okButtonProps={{ loading: refundMutation.isPending }}
+        destroyOnHidden
+        onCancel={() => { if (!refundMutation.isPending) setRefundModalOpen(false); }}
+        onOk={() => refundForm.submit()}
+        okText={includeRefundMakeup ? '确认退款并补发' : '确认退款'}
+        confirmLoading={refundMutation.isPending}
+        cancelButtonProps={{ disabled: refundMutation.isPending }}
         cancelText="取消"
       >
-        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
-          <div>
-            <Text>
-              退款金额（实付 {formatMoney(order.paid_amount)}、已退{' '}
-              {formatMoney(order.refunded_amount)}）
-            </Text>
-            <InputNumber
-              value={refundAmount}
-              onChange={(v) => setRefundAmount(v as number | null)}
-              min={0.01}
-              precision={2}
-              style={{ width: '100%', marginTop: 4 }}
-              placeholder="本次退款金额"
-            />
-          </div>
-          <div>
-            <Text type="secondary">退哪条明细（可选；留空 = 整单 / 纯退钱）</Text>
+        <Form<RefundFormValues>
+          name="order-refund"
+          form={refundForm}
+          layout="vertical"
+          disabled={refundMutation.isPending}
+          initialValues={{ includeMakeup: false, makeup: { copies: 1, responsibility: 'non_zto' } }}
+          onFinish={handleRefundSubmit}
+        >
+          <Form.Item name="amount"
+            label={`退款金额（实付 ${formatMoney(order.paid_amount)}、已退 ${formatMoney(order.refunded_amount)}）`}
+            rules={[{ required: true, type: 'number', min: 0.01, message: '请输入退款金额（至少 0.01 元）' }]}
+          >
+            <InputNumber min={0.01} precision={2} style={{ width: '100%' }} placeholder="本次退款金额" />
+          </Form.Item>
+          <Form.Item name="order_item_id" label="退哪条明细（可选）">
             <Select
               allowClear
-              value={refundItemId}
-              onChange={(v) => setRefundItemId(v)}
-              style={{ width: '100%', marginTop: 4 }}
               placeholder="不选 = 不针对单条明细"
               options={order.items.map((it) => ({
                 value: it.id,
@@ -705,31 +740,64 @@ function OrderDetailPage({ orderId }: { orderId: number }) {
                 )}（${formatMoney(it.subtotal)}）`,
               }))}
             />
-          </div>
-          <div>
-            <Text type="secondary">从第几期起停发（可选；订阅中途退订填此项）</Text>
-            <InputNumber
-              value={refundStopIssue}
-              onChange={(v) => setRefundStopIssue(v as number | null)}
-              min={1}
-              style={{ width: '100%', marginTop: 4 }}
-              placeholder="留空 = 不按期停发"
-            />
-          </div>
-          <div>
-            <Text type="secondary">退款原因</Text>
-            <Input.TextArea
-              value={refundReason}
-              onChange={(e) => setRefundReason(e.target.value)}
-              rows={2}
-              maxLength={500}
-              placeholder="例如：客户少订一份 / 协商退差价"
-            />
-          </div>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            退款累计达到实付即视为全额退款、整单停发；部分退款按上面的范围停发；都不填则纯退钱、履约不变。
-          </Text>
-        </Space>
+          </Form.Item>
+          <Form.Item name="stop_from_issue" label="从第几期起停发（可选；订阅中途退订填此项）"
+            rules={[{ type: 'integer', min: 1, message: '停发期号须为正整数' }]}
+            extra="累计退至实付金额即整单停发；部分退款按指定范围停发。未指定明细和期号时，部分退款不影响原投递。"
+          >
+            <InputNumber min={1} style={{ width: '100%' }} placeholder="留空 = 不按期停发" />
+          </Form.Item>
+          <Form.Item name="reason" label="退款原因">
+            <Input.TextArea rows={2} maxLength={500} placeholder="例如：客户少订一份 / 协商退差价" />
+          </Form.Item>
+          <Form.Item name="includeMakeup" label="同时发起一次性中通库存补发" valuePropName="checked">
+            <Switch aria-label="同时发起一次性中通库存补发" onChange={handleRefundMakeupToggle} />
+          </Form.Item>
+          {includeRefundMakeup && <>
+            <Alert type="info" showIcon title="补发走中通往期库存，不回写已出刊印数" style={{ marginBottom: 16 }} />
+            <Form.Item name={['makeup', 'issue_numbers']} label="补发期号"
+              required
+              extra="多个期号用逗号或空格分隔。"
+              rules={[{ validator: async (_, value: string | undefined) => {
+                const { error } = parseMakeupIssues(value);
+                if (error) throw new Error(error);
+              } }]}
+            >
+              <Input placeholder="例如 2645, 2646" />
+            </Form.Item>
+            <Form.Item name={['makeup', 'copies']} label="补发份数（每期）"
+              rules={[{ required: true, type: 'integer', min: 1, max: Number.MAX_SAFE_INTEGER, message: '请输入正整数份数' }]}
+            >
+              <InputNumber min={1} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name={['makeup', 'recipient_name']} label="补发收件人姓名"
+              rules={[{ required: true, whitespace: true, max: 100, message: '请填写补发收件人姓名（最多 100 字）' }]}
+            >
+              <Input maxLength={100} />
+            </Form.Item>
+            <Form.Item name={['makeup', 'recipient_phone']} label="补发收件人电话（可选）">
+              <Input type="tel" maxLength={50} />
+            </Form.Item>
+            <Form.Item name={['makeup', 'recipient_address']} label="补发收件地址"
+              rules={[{ required: true, whitespace: true, message: '请填写补发收件地址' }]}
+            >
+              <Input.TextArea rows={2} />
+            </Form.Item>
+            <Form.Item name={['makeup', 'responsibility']} label="责任归属"
+              rules={[{ required: true, message: '请选择补发责任归属' }]}
+            >
+              <Radio.Group>
+                <Space orientation="vertical">
+                  <Radio value="non_zto">非中通责任 · 正常计入中通运费</Radio>
+                  <Radio value="zto">中通物流责任 · 免运费 / 应扣减运费</Radio>
+                </Space>
+              </Radio.Group>
+            </Form.Item>
+            <Form.Item name={['makeup', 'notes']} label="补发备注（可选）">
+              <Input.TextArea rows={2} />
+            </Form.Item>
+          </>}
+        </Form>
       </Modal>
 
       <Modal

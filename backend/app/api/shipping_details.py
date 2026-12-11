@@ -15,6 +15,8 @@ from app.models.user import User
 from app.auth import get_current_user, require_admin
 from app.services.operation_log_service import record_operation
 from app.schemas.shipping_detail import (
+    MakeupFreightReconciliationOut,
+    MakeupResponsibility,
     ShipDetailIn,
     ShippingDetailBatchDelete,
     ShippingDetailBatchResult,
@@ -41,6 +43,24 @@ from app.services.shipping_suspension_service import (
 from app.upload import read_upload
 
 router = APIRouter(prefix="/api/shipping-details", tags=["shipping-details"])
+makeup_freight_router = APIRouter(prefix="/api/shipping", tags=["shipping-details"])
+
+
+@makeup_freight_router.get("/makeup-freight-reconciliation", response_model=MakeupFreightReconciliationOut)
+def list_makeup_freight_reconciliation(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    responsibility: MakeupResponsibility | None = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    """对账日按实际出库日期，未发明细按登记日期；统计不受分页限制。"""
+    return makeup_svc.makeup_freight_reconciliation(
+        db, start_date=start_date, end_date=end_date, responsibility=responsibility,
+        page=page, page_size=page_size,
+    )
 
 # Fields to track in operation logs
 _TRACKED_FIELDS = [

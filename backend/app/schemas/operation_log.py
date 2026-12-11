@@ -5,6 +5,15 @@ from datetime import datetime
 
 # 机器 action key -> 中文「操作内容」标签。读取时派生，不落库（避免回填历史行）。
 ACTION_LABELS: dict[str, str] = {
+    "postal_mark_gift_kept": "邮局待顶替坑位标记赠阅",
+    "postal_replace_delivery": "邮局坑位换人顶替",
+    "partner_return_business_change": "调整机构退报款业务开关",
+    "channel_return_receipt_create": "登记退报款实收",
+    "channel_return_receipt_delete": "删除误录退报款实收",
+    "makeup_created": "登记中通库存补发",
+    "makeup_shipped": "登记中通库存补发出库",
+    "makeup_completed": "完成中通库存补发",
+    "makeup_cancelled": "取消中通库存补发",
     "save_channel_demand": "保存机构渠道需求",
     "confirm_channel_demand": "确认机构渠道需求",
     "revise_channel_demand": "创建机构需求更正版本",

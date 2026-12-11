@@ -48,7 +48,8 @@ import dayjs, { type Dayjs } from 'dayjs';
 import { getIssues } from '../api/issues';
 import { useAuth } from '../contexts/AuthContext';
 import { listPartners, partnerQueryKeys } from '../api/contracts';
-import { invalidatePostalChangeDomain } from '../api/invalidation';
+import { getApiErrorMessage } from '../api/errorMessage';
+import { appQueryKeys, invalidateOrderDomain, invalidatePostalChangeDomain } from '../api/invalidation';
 import {
   addComplaintHandling,
   cancelComplaintMakeup,
@@ -73,16 +74,21 @@ import {
   getDelivery,
   getFollowUp,
   generatePostalRenewals,
+  getPostalRenewalPeriodMismatches,
+  getPostalReplacementPeriodMismatch,
+  getSelectedPostalRenewalMismatches,
   linkExactPostalDelivery,
   linkExactPostalDeliveries,
   listDeliveries,
   listComplaintMakeups,
   listPostalRenewals,
   listTickets,
+  markPostalDeliveryGiftKept,
   previewAddressChangeImport,
   previewComplaintImport,
   previewFollowUpImport,
   previewPostalImport,
+  replacePostalDelivery,
   resolveAddressChangePending,
   shipComplaintMakeup,
   supplementAddressAllocationStartDate,
@@ -98,20 +104,26 @@ import type {
   AddressAllocation,
   ComplaintImportPreview,
   ComplaintImportRow,
+  ComplaintMakeupCreatePayload,
   ComplaintMakeupTask,
   DeliveryPayload,
   DeliveryStatusFilter,
   FollowImportRow,
+  MakeupResponsibility,
   PostalAddressChange,
   PostalComplaint,
   PostalComplaintHandling,
   PostalComplaintStatus,
   PostalDelivery,
+  PostalDeliveryReplacePayload,
   PostalFollowUp,
   PostalImportDecision,
   PostalImportPreview,
   PostalImportRow,
+  PostalPeriodComparison,
+  PostalRenewalPeriodComparison,
   PostalRenewalRow,
+  PostalSlotStatus,
   SimpleImportPreview,
   Ticket,
   TicketType,
@@ -143,6 +155,11 @@ const MAKEUP_STATUS_META = {
   completed: { label: '已完成', color: 'green' },
   cancelled: { label: '已取消', color: 'default' },
 } as const;
+
+const MAKEUP_RESPONSIBILITY_LABELS: Record<MakeupResponsibility, string> = {
+  non_zto: '非中通责任',
+  zto: '中通物流责任',
+};
 
 const COMPLAINT_SOURCE_OPTS = ['客服中心', '发行电话接入', '同事反馈'].map((value) => ({ label: value, value }));
 
@@ -184,6 +201,36 @@ const DELIVERY_STATUS_OPTIONS: { label: string; value: DeliveryStatusFilter }[] 
   { label: '已完结', value: 'completed' },
 ];
 
+const SLOT_STATUS_META = {
+  normal: { label: '正常履约', tone: 'success' },
+  pending_replacement: { label: '待顶替', tone: 'warning' },
+  gift_kept: { label: '原读者收完', tone: 'info' },
+  replaced: { label: '已换人顶替', tone: 'neutral' },
+} as const satisfies Record<PostalSlotStatus, { label: string; tone: string }>;
+const SLOT_STATUS_OPTIONS = (Object.keys(SLOT_STATUS_META) as PostalSlotStatus[]).map((value) => ({
+  value,
+  label: SLOT_STATUS_META[value].label,
+}));
+
+function slotStatusPill(status: PostalSlotStatus = 'normal') {
+  const { label, tone } = SLOT_STATUS_META[status];
+  return <StatusPill tone={tone}>{label}</StatusPill>;
+}
+
+function vacatedFromLabel(record: PostalDelivery) {
+  return [
+    record.vacated_from_issue != null ? `第 ${record.vacated_from_issue} 期` : null,
+    record.vacated_from_date,
+  ].filter(Boolean).join(' · ');
+}
+
+function PeriodComparison({ comparison }: { comparison: PostalPeriodComparison }) {
+  return <Descriptions size="small" column={1} bordered items={[
+    { key: 'entitlement', label: '订单正式订期', children: `${comparison.entitlement_start_date ?? '未登记'} ~ ${comparison.entitlement_end_date ?? '未登记'}` },
+    { key: 'proposed', label: '邮局拟登记范围', children: `${comparison.proposed_start_date} ~ ${comparison.proposed_end_date}` },
+  ]} />;
+}
+
 function deliveryStatusTag(record: Pick<PostalDelivery, 'coverage_start_date' | 'coverage_end_date'>) {
   const meta = DELIVERY_STATUS_META[coverageStatus(record.coverage_start_date, record.coverage_end_date)];
   return <Tag color={meta.color}>{meta.label}</Tag>;
@@ -195,7 +242,7 @@ function expiryDays(record: Pick<PostalDelivery, 'coverage_start_date' | 'covera
 }
 
 function errText(err: unknown): string {
-  return (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? '操作失败';
+  return getApiErrorMessage(err, '操作失败');
 }
 
 function formatPostalNo(value?: string | number | null, year?: string | number | null): string {
@@ -414,6 +461,7 @@ function DeliveriesTab() {
   const [month, setMonth] = useState<number | undefined>();
   const [channel, setChannel] = useState<string | undefined>();
   const [status, setStatus] = useState<DeliveryStatusFilter | undefined>();
+  const [slotStatus, setSlotStatus] = useState<PostalSlotStatus | 'all'>('all');
   const [unitId, setUnitId] = useState<number | undefined>();
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
@@ -421,6 +469,7 @@ function DeliveriesTab() {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<PostalDelivery | null>(null);
   const [detail, setDetail] = useState<PostalDelivery | null>(null);
+  const [replacement, setReplacement] = useState<PostalDelivery | null>(null);
   const [sourceChangeId, setSourceChangeId] = useState<number | null>(null);
   const [complaintForm, setComplaintForm] = useState(false);
   const [addressForm, setAddressForm] = useState(false);
@@ -436,20 +485,19 @@ function DeliveriesTab() {
     ? ticketTypeParam
     : null;
   const deepLinkQ = useQuery({
-    queryKey: ['postalDelivery', requestedDeliveryId],
+    queryKey: [...appQueryKeys.postalDelivery, requestedDeliveryId],
     queryFn: () => getDelivery(requestedDeliveryId as number).then((r) => r.data),
     enabled: requestedDeliveryId != null,
   });
-  const setDetailUrl = (record: PostalDelivery | null) => {
+  const activeDelivery = deepLinkQ.data ?? (detail?.id === requestedDeliveryId ? detail : null);
+  const setDetailUrl = (record: PostalDelivery | number | null) => {
     const next = new URLSearchParams(searchParams);
-    if (record) next.set('delivery_id', String(record.id));
-    else {
-      next.delete('delivery_id');
-      next.delete('ticket_type');
-      next.delete('ticket_id');
-    }
+    if (record == null) next.delete('delivery_id');
+    else next.set('delivery_id', String(typeof record === 'number' ? record : record.id));
+    next.delete('ticket_type');
+    next.delete('ticket_id');
     setSearchParams(next, { replace: true });
-    setDetail(record);
+    setDetail(typeof record === 'number' ? null : record);
   };
 
   const openTicketDetail = (ticket: Ticket) => {
@@ -473,13 +521,21 @@ function DeliveriesTab() {
   const linkMut = useMutation({
     mutationFn: (id: number) => linkExactPostalDelivery(id),
     onSuccess: ({ data }) => {
-      setDetail(data);
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
-      qc.invalidateQueries({ queryKey: ['postalDelivery', data.id] });
+      qc.setQueryData([...appQueryKeys.postalDelivery, data.id], data);
       if (data.order_id) message.success('已关联来源订单');
       else message.warning(data.link_message || '当前记录暂时无法唯一关联来源订单');
+      return invalidatePostalChangeDomain(qc);
     },
     onError: (e) => message.error(errText(e)),
+  });
+  const giftMut = useMutation({
+    mutationFn: markPostalDeliveryGiftKept,
+    onSuccess: ({ data }) => {
+      qc.setQueryData([...appQueryKeys.postalDelivery, data.id], data);
+      message.success('已标记由原读者收完，不再顶替');
+      return invalidatePostalChangeDomain(qc);
+    },
+    onError: (e) => message.error(getApiErrorMessage(e, '标记原读者收完失败')),
   });
   const bulkLinkMut = useMutation({
     mutationFn: linkExactPostalDeliveries,
@@ -509,9 +565,10 @@ function DeliveriesTab() {
   const unitOpts = (unitsQ.data ?? []).filter((p) => p.partner_type === 'distribution').map((p) => ({ label: p.name, value: p.id }));
 
   const q = useQuery({
-    queryKey: ['postalDeliveries', { year, month, channel, status, unitId, search, page }],
+    queryKey: [...appQueryKeys.postalDeliveries, { year, month, channel, status, slotStatus, unitId, search, page }],
     queryFn: () => listDeliveries({
       year, month, channel, status, distribution_unit_id: unitId,
+      slot_status: slotStatus === 'all' ? undefined : slotStatus,
       search: search.trim() || undefined, page, page_size: PAGE_SIZE,
     }).then((r) => r.data),
   });
@@ -541,6 +598,14 @@ function DeliveriesTab() {
         {expiryDays(r) != null && <Text className="postal-expiry-countdown">剩 {expiryDays(r)} 天</Text>}
       </Space>
     ) },
+    { title: '坑位状态', key: 'slot_status', width: 180, render: (_: unknown, r) => (
+      <Space direction="vertical" size={2}>
+        {slotStatusPill(r.slot_status)}
+        {r.slot_status === 'pending_replacement' && <Text type="secondary">停发：{vacatedFromLabel(r) || '未登记'}</Text>}
+        {r.segment_kind === 'replacement_handover' && <StatusPill tone="info">顶替交接段</StatusPill>}
+        {r.replaced_from_delivery_id != null && <Text type="secondary">顶替自记录 #{r.replaced_from_delivery_id}</Text>}
+      </Space>
+    ) },
     { title: '投递单位', key: 'distribution_unit', width: 180, render: (_: unknown, r) => (
       r.distribution_unit_name
         ? <Text className="postal-distribution-unit">{r.distribution_unit_name}</Text>
@@ -558,7 +623,7 @@ function DeliveriesTab() {
     <>
       <PageHeader
         title="投递明细"
-        description={`投递记录 ${(q.data?.total ?? 0).toLocaleString()} 条`}
+        description={q.data ? `投递记录 ${q.data.total.toLocaleString()} 条` : '查看邮局投递记录与固定坑位状态'}
         actions={<Space>
           {isAdmin && <Button loading={bulkLinkMut.isPending} onClick={() => bulkLinkMut.mutate()}>补齐来源关联</Button>}
           {canMutate && <Button icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>导入</Button>}
@@ -571,6 +636,8 @@ function DeliveriesTab() {
         <Select allowClear placeholder="订单来源" style={{ width: 150 }} value={channel} onChange={(v) => { setChannel(v); setPage(1); }} options={sourceOptions(POSTAL_CHANNELS)} />
         <Select allowClear placeholder="订阅状态" className={status === 'expiring' ? 'postal-status-filter-expiring' : undefined}
           style={{ width: 190 }} value={status} onChange={(v) => { setStatus(v); setPage(1); }} options={DELIVERY_STATUS_OPTIONS} />
+        <Select<PostalSlotStatus | 'all'> aria-label="坑位状态" style={{ width: 190 }} value={slotStatus}
+          onChange={(v) => { setSlotStatus(v); setPage(1); }} options={[{ label: '坑位状态：全部', value: 'all' }, ...SLOT_STATUS_OPTIONS]} />
         <Dropdown trigger={['click']} dropdownRender={() => (
           <Card size="small">
             <Space direction="vertical">
@@ -590,7 +657,8 @@ function DeliveriesTab() {
           </Tag>
         </Space>
       )}
-      <Card className="postal-table-card" styles={{ body: { padding: 0 } }}>
+      {q.isError ? <Alert type="error" showIcon title="投递台账加载失败" description={errText(q.error)}
+        action={<Button onClick={() => void q.refetch()}>重试</Button>} /> : <Card className="postal-table-card" styles={{ body: { padding: 0 } }}>
         <div className="postal-summary">
           {status === 'expiring' ? <>
             即将到期 <b>{q.data?.total ?? 0}</b> 位订户 <span className="sep">·</span> 合计 <b>{(q.data?.summary.total_copies ?? 0).toLocaleString()}</b> 份
@@ -602,19 +670,26 @@ function DeliveriesTab() {
           </>}
         </div>
         <Table<PostalDelivery> rowKey="id" columns={cols} dataSource={q.data?.rows ?? []} loading={q.isLoading} size="small"
-          scroll={{ x: 1100 }}
+          scroll={{ x: 1250 }}
           pagination={{ current: page, pageSize: PAGE_SIZE, total: q.data?.total ?? 0, onChange: setPage, showTotal: (t) => `共 ${t} 条投递记录`, showSizeChanger: false }} />
-      </Card>
+      </Card>}
+      {requestedDeliveryId != null && deepLinkQ.isError && <Alert type="error" showIcon title="投递详情加载失败" description={errText(deepLinkQ.error)}
+        action={<Space><Button onClick={() => void deepLinkQ.refetch()}>重试</Button><Button onClick={() => setDetailUrl(null)}>关闭</Button></Space>} />}
+      {requestedDeliveryId != null && !activeDelivery && deepLinkQ.isLoading && <Spin tip="加载投递详情" fullscreen />}
       {canMutate && <ReaderImportModal open={importOpen} onClose={() => setImportOpen(false)} />}
-      <DeliveryDetailDrawer record={detail ?? deepLinkQ.data ?? null} isAdmin={isAdmin} deleting={deleteMut.isPending}
-        linking={linkMut.isPending}
+      <DeliveryDetailDrawer record={activeDelivery} isAdmin={isAdmin} deleting={deleteMut.isPending}
+        linking={linkMut.isPending} markingGift={giftMut.isPending}
         onClose={() => setDetailUrl(null)}
         onEdit={(record) => { setDetailUrl(null); setEditing(record); setFormOpen(true); }}
         onDelete={(record) => deleteMut.mutate(record.id, { onSuccess: () => setDetailUrl(null) })}
         onRetryLink={(record) => linkMut.mutate(record.id)}
+        onMarkGiftKept={(record) => giftMut.mutate(record.id)}
+        onReplace={setReplacement}
+        onOpenReplacementSource={setDetailUrl}
         onOpenAddressChange={setSourceChangeId}
         onCreateTicket={openTicketForm}
         onOpenTicket={openTicketDetail} />
+      {isAdmin && replacement && <DeliveryReplacementModal record={replacement} onClose={() => setReplacement(null)} />}
       <ComplaintHandlingDrawer
         complaintId={requestedTicketType === 'complaint' ? requestedTicketId : null}
         modal
@@ -642,12 +717,141 @@ function DeliveriesTab() {
   );
 }
 
+type ReplacementFormValues = Omit<PostalDeliveryReplacePayload,
+  'handover_start_date' | 'handover_end_date' | 'formal_start_date' | 'formal_end_date' | 'confirm_period_mismatch' | 'segment_kind'
+> & {
+  split?: boolean;
+  handover_start_date: Dayjs;
+  handover_end_date?: Dayjs | null;
+  formal_start_date?: Dayjs | null;
+  formal_end_date?: Dayjs | null;
+};
+
+function DeliveryReplacementModal({ record, onClose }: { record: PostalDelivery; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [form] = Form.useForm<ReplacementFormValues>();
+  const split = Form.useWatch('split', form);
+  const [conflict, setConflict] = useState<{ payload: PostalDeliveryReplacePayload; comparison: PostalPeriodComparison } | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const replaceMut = useMutation({
+    mutationFn: (payload: PostalDeliveryReplacePayload) => replacePostalDelivery(record.id, payload),
+    onSuccess: ({ data }) => {
+      qc.setQueryData([...appQueryKeys.postalDelivery, data.original.id], data.original);
+      message.success(`已完成换人顶替，新增 ${data.created.length} 条投递记录`);
+      onClose();
+      return invalidatePostalChangeDomain(qc);
+    },
+    onError: (error, payload) => {
+      const comparison = !payload.confirm_period_mismatch && getPostalReplacementPeriodMismatch(error);
+      if (comparison) {
+        setConfirmed(false);
+        setConflict({ payload, comparison });
+      } else {
+        message.error(getApiErrorMessage(error, '换人顶替失败'));
+      }
+    },
+  });
+  const submit = ({ split, handover_start_date, handover_end_date, formal_start_date, formal_end_date, ...fields }: ReplacementFormValues) => {
+    if (replaceMut.isPending || conflict) return;
+    replaceMut.mutate({
+      ...fields,
+      recipient_name: fields.recipient_name.trim(),
+      handover_start_date: handover_start_date.format('YYYY-MM-DD'),
+      handover_end_date: fromDay(handover_end_date),
+      ...(split ? { formal_start_date: fromDay(formal_start_date), formal_end_date: fromDay(formal_end_date) } : {}),
+    });
+  };
+  const cancel = () => {
+    if (replaceMut.isPending) return;
+    if (conflict) { setConflict(null); setConfirmed(false); }
+    else onClose();
+  };
+
+  return (
+    <Modal open title={conflict ? '确认非整月订期差异' : '换人顶替'} width={640}
+      okText={conflict ? '确认并提交顶替' : '提交顶替'} cancelText={conflict ? '返回修改' : '取消'}
+      confirmLoading={replaceMut.isPending} okButtonProps={{ disabled: conflict != null && !confirmed }}
+      cancelButtonProps={{ disabled: replaceMut.isPending }} onCancel={cancel}
+      onOk={() => {
+        if (replaceMut.isPending) return;
+        if (!conflict) form.submit();
+        else if (confirmed) replaceMut.mutate({ ...conflict.payload, confirm_period_mismatch: true });
+      }}>
+      <div hidden={conflict != null}>
+        <Form form={form} layout="vertical" disabled={replaceMut.isPending} onFinish={submit}
+          initialValues={{ copies: record.copies, handover_start_date: toDay(record.vacated_from_date) }}>
+          <Alert type="info" showIcon title={`原投递记录 ${formatPostalNo(record.delivery_no, record.year)}`}
+            description="交接后原记录会截断并留档，新收件人另建台账；不会更改新订单正式订期。" />
+          <Flex gap={12} wrap style={{ marginTop: 16 }}>
+            <Form.Item name="recipient_name" label="新收件人姓名" style={{ flex: '1 1 200px' }}
+              rules={[{ required: true, whitespace: true, message: '请输入新收件人姓名' }]}><Input maxLength={128} /></Form.Item>
+            <Form.Item name="recipient_phone" label="新收件人电话" style={{ flex: '1 1 160px' }}><Input maxLength={64} /></Form.Item>
+            <Form.Item name="copies" label="份数" rules={[{ type: 'integer', min: 1, message: '请输入正整数份数' }]}>
+              <InputNumber min={1} precision={0} />
+            </Form.Item>
+          </Flex>
+          <Form.Item name="recipient_address" label="新收件人地址" extra="留空时，仅可使用新订单当时有效的收件地址；未关联新订单时请填写。">
+            <Input.TextArea autoSize={{ minRows: 2, maxRows: 3 }} />
+          </Form.Item>
+          <Flex gap={12} wrap>
+            <Form.Item name="new_order_id" label="新订单 ID" rules={[{ type: 'integer', min: 1 }]}><InputNumber min={1} precision={0} /></Form.Item>
+            <Form.Item name="external_order_no" label="外部订单号" style={{ flex: '1 1 180px' }}><Input maxLength={128} /></Form.Item>
+          </Flex>
+          <Flex gap={12} wrap>
+            <Form.Item name="new_order_item_id" label="新订单明细 ID" rules={[{ type: 'integer', min: 1 }]}
+              extra="新订单有多个邮局明细时填写"><InputNumber min={1} precision={0} /></Form.Item>
+            <Form.Item name="new_fulfillment_target_id" label="新履约目标 ID" rules={[{ type: 'integer', min: 1 }]}
+              extra="需明确指定收件目标时填写"><InputNumber min={1} precision={0} /></Form.Item>
+          </Flex>
+          <Flex gap={12} wrap>
+            <Form.Item name="handover_start_date" label="交接开始日期" rules={[{ required: true, message: '请选择交接开始日期' }]}><DatePicker /></Form.Item>
+            <Form.Item name="handover_end_date" label="交接截止日期" dependencies={['handover_start_date']}
+              extra={split ? '留空时按正式订期开始前一天衔接' : '留空时沿用原坑位截止日（未登记则至年底）'}
+              rules={[({ getFieldValue }) => ({ validator: (_, end: Dayjs | null) => {
+                const start = getFieldValue('handover_start_date') as Dayjs | undefined;
+                return end && start && end.isBefore(start, 'day')
+                  ? Promise.reject(new Error('交接截止日期不能早于开始日期')) : Promise.resolve();
+              } })]}><DatePicker /></Form.Item>
+          </Flex>
+          <Form.Item name="split" valuePropName="checked">
+            <Checkbox>月中顶替 + 次月起算正式订期（拆两段）</Checkbox>
+          </Form.Item>
+          {split && <>
+            <Alert type="info" showIcon title="交接段不扣减新订单正式订期；两段应连续且不重叠。" />
+            <Flex gap={12} wrap style={{ marginTop: 12 }}>
+              <Form.Item name="formal_start_date" label="正式订期开始日期" preserve={false}
+                rules={[{ required: true, message: '请选择正式订期开始日期' }]}><DatePicker /></Form.Item>
+              <Form.Item name="formal_end_date" label="正式订期截止日期" preserve={false} dependencies={['formal_start_date']}
+                rules={[{ required: true, message: '请选择正式订期截止日期' }, ({ getFieldValue }) => ({ validator: (_, end: Dayjs | null) => {
+                  const start = getFieldValue('formal_start_date') as Dayjs | undefined;
+                  return end && start && end.isBefore(start, 'day')
+                    ? Promise.reject(new Error('正式订期截止日期不能早于开始日期')) : Promise.resolve();
+                } })]}><DatePicker /></Form.Item>
+            </Flex>
+          </>}
+        </Form>
+      </div>
+      {conflict && <Space direction="vertical" style={{ width: '100%' }}>
+        <Alert type="warning" showIcon title="订单正式订期与邮局拟登记起止范围不一致" description="请核对日期。确认后仅按所示范围登记邮局台账，订单正式订期保持不变。" />
+        <PeriodComparison comparison={conflict.comparison} />
+        <Checkbox checked={confirmed} disabled={replaceMut.isPending} onChange={(e) => setConfirmed(e.target.checked)}>我已核对订期差异，同意按拟登记范围顶替</Checkbox>
+      </Space>}
+    </Modal>
+  );
+}
+
+type RenewalGenerationRequest = { targetMonth: string; selectedIds: number[]; confirmPeriodMismatch?: boolean };
+
 /** 待续投：按目标期月核对订单权益与邮局投递覆盖。 */
 function RenewalsTab() {
   const now = dayjs();
   const defaultMonth = (now.month() === 0 ? now : now.add(1, 'year').startOf('year')).format('YYYY-MM');
   const [targetMonth, setTargetMonth] = useState(defaultMonth);
   const [selected, setSelected] = useState<number[]>([]);
+  const [review, setReview] = useState<{
+    request: RenewalGenerationRequest;
+    comparisons: { id: number; label: string; dates: PostalPeriodComparison }[];
+  } | null>(null);
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -655,25 +859,48 @@ function RenewalsTab() {
     queryKey: ['postalRenewals', targetMonth],
     queryFn: () => listPostalRenewals(targetMonth).then((r) => r.data),
   });
+  const openReview = (request: RenewalGenerationRequest, rows: PostalRenewalPeriodComparison[]) => {
+    const listed = new Map(q.data?.rows.map((row) => [row.fulfillment_target_id, row]));
+    setReview({ request, comparisons: rows.map((dates) => {
+      const id = dates.fulfillment_target_id;
+      const row = listed.get(id);
+      return { id, label: row ? `${row.order_code || `订单 #${row.order_id}`} · ${row.recipient_name} · 履约目标 #${id}` : `履约目标 #${id}`, dates };
+    }) });
+  };
   const generateMut = useMutation({
-    mutationFn: () => generatePostalRenewals(targetMonth, selected),
+    mutationFn: (request: RenewalGenerationRequest) => generatePostalRenewals(request.targetMonth, request.selectedIds, request.confirmPeriodMismatch),
     onSuccess: ({ data }) => {
       message.success(`已生成 ${data.created_count} 条投递记录${data.skipped_count ? `，跳过 ${data.skipped_count} 条` : ''}`);
       setSelected([]);
-      qc.invalidateQueries({ queryKey: ['postalRenewals'] });
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
+      setReview(null);
+      return invalidatePostalChangeDomain(qc);
     },
-    onError: (e) => message.error(errText(e)),
+    onError: (error, request) => {
+      if (!request.confirmPeriodMismatch) {
+        const comparisons = getPostalRenewalPeriodMismatches(error, request.selectedIds);
+        if (comparisons.length > 0) { openReview(request, comparisons); return; }
+      }
+      message.error(getApiErrorMessage(error, '生成续投记录失败'));
+    },
   });
   const linkMut = useMutation({
     mutationFn: linkExactPostalDeliveries,
     onSuccess: ({ data }) => {
       message.success(`已补齐 ${data.linked} 条来源订单关联${data.unresolved ? `，另有 ${data.unresolved} 条需人工核对` : ''}`);
-      qc.invalidateQueries({ queryKey: ['postalRenewals'] });
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
+      return invalidatePostalChangeDomain(qc);
     },
     onError: (e) => message.error(errText(e)),
   });
+  const availableIds = new Set(q.data?.rows.filter((row) => row.status === 'pending').map((row) => row.fulfillment_target_id));
+  const selectedIds = selected.filter((id) => availableIds.has(id));
+  const generationLocked = generateMut.isPending || review != null;
+  const startGeneration = () => {
+    if (!selectedIds.length || generationLocked || q.isError || q.isFetching || linkMut.isPending) return;
+    const request = { targetMonth, selectedIds };
+    const comparisons = getSelectedPostalRenewalMismatches(q.data?.rows ?? [], selectedIds);
+    if (comparisons.length > 0) openReview(request, comparisons);
+    else generateMut.mutate(request);
+  };
   const summary = q.data?.summary;
   const columns: TableColumnsType<PostalRenewalRow> = [
     { title: '状态', dataIndex: 'status', width: 100, render: (status) => status === 'pending'
@@ -704,6 +931,7 @@ function RenewalsTab() {
       <Space direction="vertical" size={0}>
         <Text strong>{row.proposed_start_date} — {row.proposed_end_date}</Text>
         <Text type="secondary" className="postal-cell-secondary">{row.product} · ¥{row.proposed_amount}</Text>
+        {row.has_period_mismatch && <StatusPill tone="warning">订期非整月对齐</StatusPill>}
       </Space>
     ) },
   ];
@@ -713,36 +941,38 @@ function RenewalsTab() {
         title="待续投"
         description="按目标期月核对订单权益，防止跨年投递断档"
         actions={<Space>
-          {isAdmin && <Button onClick={() => linkMut.mutate()} loading={linkMut.isPending}>补齐现有来源关联</Button>}
-          {isAdmin && <Button type="primary" disabled={!selected.length} loading={generateMut.isPending} onClick={() => generateMut.mutate()}>
-            生成所选投递记录{selected.length ? `（${selected.length}）` : ''}
+          {isAdmin && <Button onClick={() => linkMut.mutate()} loading={linkMut.isPending} disabled={generationLocked}>补齐现有来源关联</Button>}
+          {isAdmin && <Button type="primary" disabled={!selectedIds.length || q.isError || q.isFetching || generationLocked || linkMut.isPending}
+            loading={generateMut.isPending} onClick={startGeneration}>
+            生成所选投递记录{selectedIds.length ? `（${selectedIds.length}）` : ''}
           </Button>}
         </Space>}
       />
       <Flex className="postal-toolbar" align="center" gap={12} wrap>
         <Text strong>目标期月</Text>
-        <DatePicker picker="month" allowClear={false} value={dayjs(`${targetMonth}-01`)} onChange={(value) => {
+        <DatePicker picker="month" allowClear={false} disabled={generationLocked} value={dayjs(`${targetMonth}-01`)} onChange={(value) => {
           if (value) { setTargetMonth(value.format('YYYY-MM')); setSelected([]); }
         }} />
         <Text type="secondary">系统比较“订单应投月份”和“现有邮局记录已覆盖月份”</Text>
       </Flex>
-      <Flex gap={12} wrap className="postal-renewal-stats">
+      {!q.isError && summary && <Flex gap={12} wrap className="postal-renewal-stats">
         {[
-          ['待续投来源订单', summary?.pending_order_count ?? 0],
-          ['待续投明细', summary?.pending_detail_count ?? 0],
-          ['待续投份数', summary?.pending_copies ?? 0],
-          ['该月已覆盖', summary?.covered_count ?? 0],
+          ['待续投来源订单', summary.pending_order_count],
+          ['待续投明细', summary.pending_detail_count],
+          ['待续投份数', summary.pending_copies],
+          ['该月已覆盖', summary.covered_count],
         ].map(([label, value]) => <Card size="small" key={label} className="postal-renewal-stat"><Text type="secondary">{label}</Text><strong>{value}</strong></Card>)}
-      </Flex>
-      {(summary?.needs_link_count ?? 0) > 0 && (
+      </Flex>}
+      {!q.isError && (summary?.needs_link_count ?? 0) > 0 && (
         <Card size="small" className="postal-renewal-warning">
           <Text type="danger">有 {summary?.needs_link_count} 条同源投递记录尚未正式关联，已阻止重复生成；请先“补齐现有来源关联”。</Text>
         </Card>
       )}
-      <Card className="postal-table-card" styles={{ body: { padding: 0 } }}>
-        <div className="postal-summary">
-          {targetMonth} 共识别 <b>{summary?.candidate_count ?? 0}</b> 条应投明细，尚需生成 <b>{summary?.pending_detail_count ?? 0}</b> 条
-        </div>
+      {q.isError ? <Alert type="error" showIcon title="待续投列表加载失败" description={errText(q.error)}
+        action={<Button onClick={() => void q.refetch()}>重试</Button>} /> : <Card className="postal-table-card" styles={{ body: { padding: 0 } }}>
+        {summary && <div className="postal-summary">
+          {targetMonth} 共识别 <b>{summary.candidate_count}</b> 条应投明细，尚需生成 <b>{summary.pending_detail_count}</b> 条
+        </div>}
         <Table<PostalRenewalRow>
           rowKey="fulfillment_target_id"
           columns={columns}
@@ -751,13 +981,29 @@ function RenewalsTab() {
           size="small"
           scroll={{ x: 1100 }}
           rowSelection={isAdmin ? {
-            selectedRowKeys: selected,
+            selectedRowKeys: selectedIds,
             onChange: (keys) => setSelected(keys.map(Number)),
-            getCheckboxProps: (row) => ({ disabled: row.status !== 'pending' }),
+            getCheckboxProps: (row) => ({ disabled: row.status !== 'pending' || generationLocked }),
           } : undefined}
           pagination={false}
         />
-      </Card>
+      </Card>}
+      {isAdmin && <Modal title="确认非整月订期差异" open={review != null} width={680} okText="确认并生成"
+        cancelText="取消" confirmLoading={generateMut.isPending} cancelButtonProps={{ disabled: generateMut.isPending }}
+        onCancel={() => { if (!generateMut.isPending) setReview(null); }}
+        onOk={() => {
+          if (review && !generateMut.isPending) generateMut.mutate({ ...review.request, confirmPeriodMismatch: true });
+        }}>
+        {review && <Space direction="vertical" style={{ width: '100%' }}>
+          <Alert type="warning" showIcon title={`${review.request.targetMonth} 续投：${review.comparisons.length} 条订期不一致`}
+            description="请逐条核对。确认后将按拟登记范围生成所选投递记录，不会更改订单正式订期。" />
+          <Space direction="vertical" style={{ width: '100%', maxHeight: '55vh', overflowY: 'auto' }}>
+            {review.comparisons.map(({ id, label, dates }) => <Card key={id} size="small" title={label}>
+              <PeriodComparison comparison={dates} />
+            </Card>)}
+          </Space>
+        </Space>}
+      </Modal>}
     </>
   );
 }
@@ -917,15 +1163,19 @@ function DeliveryFormDrawer({ open, editing, unitOpts, onClose }: {
   );
 }
 
-function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, onClose, onEdit, onDelete, onRetryLink, onOpenAddressChange, onCreateTicket, onOpenTicket }: {
+function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, markingGift, onClose, onEdit, onDelete, onRetryLink, onMarkGiftKept, onReplace, onOpenReplacementSource, onOpenAddressChange, onCreateTicket, onOpenTicket }: {
   record: PostalDelivery | null;
   isAdmin: boolean;
   deleting: boolean;
   linking: boolean;
+  markingGift: boolean;
   onClose: () => void;
   onEdit: (record: PostalDelivery) => void;
   onDelete: (record: PostalDelivery) => void;
   onRetryLink: (record: PostalDelivery) => void;
+  onMarkGiftKept: (record: PostalDelivery) => void;
+  onReplace: (record: PostalDelivery) => void;
+  onOpenReplacementSource: (id: number) => void;
   onOpenAddressChange: (id: number) => void;
   onCreateTicket: (record: PostalDelivery, type: TicketType) => void;
   onOpenTicket: (ticket: Ticket) => void;
@@ -953,6 +1203,10 @@ function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, onClose, onE
   const nextActiveComplaint = activeComplaints[0];
   const statusKey = record ? coverageStatus(record.coverage_start_date, record.coverage_end_date) : 'unknown';
   const statusMeta = DELIVERY_STATUS_META[statusKey];
+  const slot = record?.slot_status ?? 'normal';
+  const canEdit = isAdmin && slot === 'normal';
+  const canReplace = isAdmin && (slot === 'pending_replacement' || slot === 'normal');
+  const replacementSourceId = record?.replaced_from_delivery_id;
   const statusClass = statusKey === 'active' ? 'status-resolved'
     : statusKey === 'pending' ? 'status-open'
       : statusKey === 'expiring' ? 'status-address' : 'status-completed';
@@ -967,24 +1221,24 @@ function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, onClose, onE
     )} open={record != null} onClose={onClose} size={720} destroyOnHidden
       rootClassName="app-drawer-root"
       extra={record ? <Space>
-        {isAdmin && !record.order_id && record.external_order_no && (
+        {canEdit && !record.order_id && record.external_order_no && (
           <Button loading={linking} onClick={() => onRetryLink(record)}>尝试关联</Button>
         )}
         {isAdmin && (
           <Dropdown menu={{ items: [
             { key: 'complaint', label: `新建投诉${activeComplaintCount ? `（已有 ${activeComplaintCount} 条未解决）` : ''}`, onClick: () => onCreateTicket(record, 'complaint') },
-            { key: 'address', label: '变更投递资料', onClick: () => onCreateTicket(record, 'address') },
+            ...(canEdit ? [{ key: 'address', label: '变更投递资料', onClick: () => onCreateTicket(record, 'address') }] : []),
             { key: 'follow', label: '新增回访', onClick: () => onCreateTicket(record, 'follow') },
           ] }}>
             <Button type="primary" icon={<PlusOutlined />}>新增处理</Button>
           </Dropdown>
         )}
-        {isAdmin && <Button icon={<EditOutlined />} onClick={() => onEdit(record)}>编辑记录</Button>}
+        {canEdit && <Button icon={<EditOutlined />} onClick={() => onEdit(record)}>编辑记录</Button>}
       </Space> : null}
       footer={record ? (
         <div className="complaint-form-footer">
           <span className="complaint-form-save-tip"><b>✓</b>投诉、信息修改和回访均通过投递编号关联</span>
-          {isAdmin && (
+          {canEdit && replacementSourceId == null && (
             <Popconfirm title="删除该投递记录？" okText="删除" okButtonProps={{ danger: true }} onConfirm={() => onDelete(record)}>
               <Button danger icon={<DeleteOutlined />} loading={deleting}>删除记录</Button>
             </Popconfirm>
@@ -1004,6 +1258,26 @@ function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, onClose, onE
               {record.order_id ? '✓ 来源订单已关联' : '尚未关联来源订单'}
             </span>
           </div>
+
+          <section className="complaint-form-section postal-detail-section">
+            <h3>固定坑位</h3>
+            <Descriptions size="small" column={{ xs: 1, sm: 2 }} items={[
+              { key: 'slot', label: '坑位状态', children: slotStatusPill(slot) },
+              { key: 'segment', label: '段类型', children: record.segment_kind === 'replacement_handover'
+                ? <StatusPill tone="info">顶替交接段</StatusPill> : '正式订期段' },
+              { key: 'vacated', label: '停发期号 / 日期', children: vacatedFromLabel(record) || '—' },
+              { key: 'replacement-source', label: '顶替来源', children: replacementSourceId != null
+                ? <Button type="link" className="postal-inline-link" onClick={() => onOpenReplacementSource(replacementSourceId)}>原投递记录 #{replacementSourceId}</Button> : '—' },
+            ]} />
+            {canReplace && <Space wrap>
+              {slot === 'pending_replacement' && <Popconfirm title="标记由原读者收完？"
+                description="本次不安排顶替，当年剩余投递由原读者收完，不恢复次年续投。"
+                okText="确认标记" onConfirm={() => onMarkGiftKept(record)}>
+                <Button loading={markingGift}>标记原读者收完（无顶替）</Button>
+              </Popconfirm>}
+              <Button type="primary" disabled={markingGift} onClick={() => onReplace(record)}>换人顶替</Button>
+            </Space>}
+          </section>
 
           <section className="complaint-form-section postal-detail-section postal-service-section">
             <h3><span aria-hidden>🧭</span>服务处理<small>共 {servicesQ.data?.total ?? 0} 条记录</small></h3>
@@ -1266,7 +1540,7 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
   const { isAdmin } = useAuth();
   const qc = useQueryClient();
   const [form] = Form.useForm();
-  const [makeupForm] = Form.useForm();
+  const [makeupForm] = Form.useForm<ComplaintMakeupCreatePayload>();
   const [shipForm] = Form.useForm();
   const [editingFollow, setEditingFollow] = useState<PostalFollowUp | null>(null);
   const [shippingTask, setShippingTask] = useState<ComplaintMakeupTask | null>(null);
@@ -1293,14 +1567,8 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
     enabled: open && isAdmin,
   });
 
-  const invalidate = () => {
-    qc.invalidateQueries({ queryKey: ['postalComplaints'] });
-    qc.invalidateQueries({ queryKey: ['postalTickets'] });
-    qc.invalidateQueries({ queryKey: ['postalComplaintDetail', complaintId] });
-    qc.invalidateQueries({ queryKey: ['postalComplaintMakeups', complaintId] });
-    qc.invalidateQueries({ queryKey: ['postalMakeups'] });
-    qc.invalidateQueries({ queryKey: ['shippingDetails'] });
-  };
+  const invalidate = () => invalidatePostalChangeDomain(qc);
+  const invalidateMakeups = () => invalidateOrderDomain(qc, { includePostal: true, includeLogistics: true });
   const addMut = useMutation({
     mutationFn: (v: any) => addComplaintHandling(complaintId as number, {
       action: v.action, follow_result: v.follow_result || null, result_status: v.result_status,
@@ -1324,17 +1592,11 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
     }
   };
   const createMakeupMut = useMutation({
-    mutationFn: (values: any) => createComplaintMakeup(complaintId as number, {
-      items: values.items,
-      recipient_name: values.recipient_name,
-      recipient_phone: values.recipient_phone,
-      recipient_address: values.recipient_address,
-      notes: values.notes,
-    }),
+    mutationFn: (values: ComplaintMakeupCreatePayload) => createComplaintMakeup(complaintId as number, values),
     onSuccess: () => {
       message.success('中通补发任务已创建，并已同步到 ZTO-MF');
       makeupForm.resetFields();
-      invalidate();
+      return invalidateMakeups();
     },
     onError: (e) => message.error(errText(e)),
   });
@@ -1347,18 +1609,18 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
       message.success('补发已登记发出，工单与 ZTO-MF 已同步');
       setShippingTask(null);
       shipForm.resetFields();
-      invalidate();
+      return invalidateMakeups();
     },
     onError: (e) => message.error(errText(e)),
   });
   const completeMakeupMut = useMutation({
     mutationFn: (id: number) => completeComplaintMakeup(id),
-    onSuccess: () => { message.success('补发任务已完成'); invalidate(); },
+    onSuccess: () => { message.success('补发任务已完成'); return invalidateMakeups(); },
     onError: (e) => message.error(errText(e)),
   });
   const cancelMakeupMut = useMutation({
     mutationFn: (id: number) => cancelComplaintMakeup(id),
-    onSuccess: () => { message.success('补发任务已取消，待发 ZTO-MF 记录已移除'); invalidate(); },
+    onSuccess: () => { message.success('补发任务已取消，待发 ZTO-MF 记录已移除'); return invalidateMakeups(); },
     onError: (e) => message.error(errText(e)),
   });
 
@@ -1366,8 +1628,8 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
   const c = detail?.complaint;
   const makeupTasks = makeupsQ.data?.rows ?? [];
   const makeupExpandedOverride = makeupExpansion?.complaintId === complaintId ? makeupExpansion.expanded : null;
-  const makeupExpanded = makeupExpandedOverride ?? makeupTasks.length > 0;
-  const makeupSummary = makeupsQ.isLoading
+  const makeupExpanded = makeupExpandedOverride ?? (makeupsQ.isError || makeupTasks.length > 0);
+  const makeupSummary = makeupsQ.isError ? '加载失败' : makeupsQ.isLoading
     ? '查询中'
     : makeupTasks.length === 0
       ? '未使用'
@@ -1432,6 +1694,8 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
                 title="补发属于本投诉工单的处理任务"
                 description="原订单仍按邮局投递履约；这里创建的快递只用于补漏，不会重复增加订单履约进度。"
               />
+              {makeupsQ.isError && <Alert type="error" showIcon title="补发任务加载失败" description={errText(makeupsQ.error)}
+                action={<Button onClick={() => void makeupsQ.refetch()}>重试</Button>} />}
               <div className="complaint-makeup-list">
                 {makeupTasks.map((task) => {
                   const meta = MAKEUP_STATUS_META[task.status];
@@ -1439,7 +1703,12 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
                     <article className={`complaint-makeup-card is-${task.status}`} key={task.id}>
                       <div className="complaint-makeup-card-head">
                         <div><strong>补发任务 #{task.id}</strong><span>{task.items.map((item) => `第 ${item.issue_number} 期 × ${item.quantity}份`).join('、')}</span></div>
-                        <Tag color={meta.color}>{meta.label}</Tag>
+                        <Space wrap size={4}>
+                          <Tag color={meta.color}>{meta.label}</Tag>
+                          <StatusPill tone={task.freight_exempt ? 'warning' : 'neutral'}>
+                            {MAKEUP_RESPONSIBILITY_LABELS[task.responsibility]} · {task.freight_exempt ? '免运费／应扣减运费' : '正常计运费'}
+                          </StatusPill>
+                        </Space>
                       </div>
                       <div className="complaint-makeup-recipient">
                         <span>{task.recipient_name} · {task.recipient_phone || '未记录电话'}</span>
@@ -1454,7 +1723,7 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
                     </article>
                   );
                 })}
-                {!makeupsQ.isLoading && makeupTasks.length === 0 && <div className="complaint-makeup-empty">暂无补发任务，需要补发时可在下方创建。</div>}
+                {!makeupsQ.isLoading && !makeupsQ.isError && makeupTasks.length === 0 && <div className="complaint-makeup-empty">暂无补发任务，需要补发时可在下方创建。</div>}
               </div>
               {isAdmin && <Card size="small" title="创建中通补发" className="complaint-makeup-create">
                 <Form
@@ -1491,7 +1760,13 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
                     <Form.Item name="recipient_phone" label="联系电话"><Input /></Form.Item>
                   </div>
                   <Form.Item name="recipient_address" label="补发地址" rules={[{ required: true }]}><Input.TextArea autoSize={{ minRows: 2, maxRows: 3 }} /></Form.Item>
-                  <Form.Item name="notes" label="补发说明"><Input placeholder="如：漏收后中通补发" /></Form.Item>
+                  <Form.Item name="responsibility" label="责任归属" rules={[{ required: true, message: '请选择补发责任归属' }]}>
+                     <Radio.Group options={[
+                       { value: 'non_zto', label: `${MAKEUP_RESPONSIBILITY_LABELS.non_zto} · 正常计运费` },
+                       { value: 'zto', label: `${MAKEUP_RESPONSIBILITY_LABELS.zto} · 免运费／应扣减运费` },
+                     ]} />
+                   </Form.Item>
+                   <Form.Item name="notes" label="补发说明"><Input placeholder="如：漏收后中通补发" /></Form.Item>
                   <Button type="primary" htmlType="submit" loading={createMakeupMut.isPending}>创建并同步 ZTO-MF</Button>
                 </Form>
               </Card>}

@@ -209,6 +209,7 @@ def test_cross_year_gap_links_and_generates_remaining_segment(db):
         db,
         target_month="2027-01",
         fulfillment_target_ids=[target.id],
+        confirm_period_mismatch=True,
         operator_id=None,
     )
     assert result["created_count"] == 1
@@ -386,6 +387,7 @@ def test_renewal_http_flow(api_client):
     generated = client.post("/api/postal/renewals/generate", json={
         "target_month": "2027-01",
         "fulfillment_target_ids": [target_id],
+        "confirm_period_mismatch": True,
     })
     assert generated.status_code == 200, generated.text
     body = generated.json()

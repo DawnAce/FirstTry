@@ -26,6 +26,7 @@ export interface Partner {
   default_invoice_unit_price: string | null;
   notes: string | null;
   active: boolean;
+  has_return_business?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -47,8 +48,10 @@ export interface PartnerPayload {
   default_invoice_unit_price?: string | number | null;
   notes?: string | null;
   active?: boolean;
+  has_return_business?: boolean;
 }
-export type PartnerUpdatePayload = Partial<PartnerPayload>;
+export type PartnerCreatePayload = PartnerPayload;
+export type PartnerUpdatePayload = Partial<PartnerCreatePayload>;
 
 export interface Contract {
   id: number;
@@ -109,7 +112,7 @@ export function listPartners(params?: {
 }): Promise<AxiosResponse<Partner[]>> {
   return api.get('/partners', { params });
 }
-export function createPartner(body: PartnerPayload): Promise<AxiosResponse<Partner>> {
+export function createPartner(body: PartnerCreatePayload): Promise<AxiosResponse<Partner>> {
   return api.post('/partners', body);
 }
 export function updatePartner(

@@ -20,6 +20,7 @@ from sqlalchemy import (
     DateTime,
     Enum as SAEnum,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -91,6 +92,13 @@ class PostalDelivery(Base):
         nullable=False,
         index=True,
     )
+    slot_status = Column(String(32), nullable=False, default="normal", server_default="normal", index=True)
+    vacated_from_issue = Column(Integer)
+    vacated_from_date = Column(Date)
+    replaced_from_delivery_id = Column(
+        Integer, ForeignKey("postal_delivery.id", name="fk_postal_delivery_replaced_from", ondelete="SET NULL")
+    )
+    segment_kind = Column(String(32), nullable=False, default="formal", server_default="formal")
     # 收报人。
     recipient_name = Column(String(128), nullable=False)
     recipient_phone = Column(String(64), nullable=True)
@@ -128,4 +136,5 @@ class PostalDelivery(Base):
 
     __table_args__ = (
         UniqueConstraint("year", "delivery_no", name="uq_postal_delivery_year_no"),
+        Index("ix_postal_delivery_replaced_from", "replaced_from_delivery_id"),
     )

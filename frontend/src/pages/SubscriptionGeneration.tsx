@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Button, Card, Collapse, DatePicker, Drawer, Empty, Flex, Form, InputNumber, List, Modal,
+  Alert, Button, Card, Collapse, DatePicker, Drawer, Empty, Flex, Form, InputNumber, List, Modal,
   Popconfirm, Select, Space, Steps, Table, Tag, Typography, Upload, message,
 } from 'antd';
 import {
@@ -188,6 +188,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const [filesB, setFilesB] = useState<UploadFile[]>([]);
   const [draftVersion, setDraftVersion] = useState<ImportVersion | null>(null);
   const [activated, setActivated] = useState(false);
+  const [activationNotice, setActivationNotice] = useState<{ versionNo: number; skipped: number; warnings: string[] } | null>(null);
   const [generationDone, setGenerationDone] = useState(false);
   const [distributionOpen, setDistributionOpen] = useState(false);
 
@@ -214,8 +215,11 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const activateMut = useMutation({
     mutationFn: (vid: number) => activateSubImport(vid),
     onSuccess: (res) => {
-      const s = res.data.postal_sync;
-      message.success(`已设为当前有效版本 · 名册新增 ${s.created}、更新 ${s.updated}、归档 ${s.archived} 条`);
+      const s = res.data.postal_sync as typeof res.data.postal_sync & { skipped_protected?: number; warnings?: string[] };
+      const skipped = s.skipped_protected ?? 0;
+      const warnings = s.warnings ?? [];
+      setActivationNotice(skipped > 0 || warnings.length > 0 ? { versionNo: res.data.version.version_no, skipped, warnings } : null);
+      message.success(`已设为当前有效版本 · 名册新增 ${s.created}、更新 ${s.updated}、归档 ${s.archived} 条${skipped > 0 ? `，保护性跳过 ${skipped} 条` : ''}`);
       if (draftVersion?.id === res.data.version.id) setActivated(true);
       setDistributionOpen(true);
       refresh();
@@ -250,6 +254,14 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const effectiveUnitPrice = batch.unit_price != null
     ? Number(batch.unit_price)
     : (13 - batch.start_month) * 20;
+  const activationWarning = activationNotice && <Alert type="warning" showIcon
+    title={`V${activationNotice.versionNo} 已激活 · 邮局台账同步提示${activationNotice.skipped > 0 ? `（保护性跳过 ${activationNotice.skipped} 条）` : ''}`}
+    description={<>
+      {activationNotice.skipped > 0 && <div>已转投、停投、顶替或归档的旧台账受保护，未被重传名单覆盖或恢复投递。</div>}
+      {activationNotice.warnings.length > 0 && <ul style={{ marginBlock: '4px 0' }}>
+        {activationNotice.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
+      </ul>}
+    </>} />;
   const distributionModal = distributionOpen && <SubscriptionDistributionUnitsModal
     batchId={batchId} batchLabel={`${batch.year}年${batch.start_month}月批次`}
     onClose={() => setDistributionOpen(false)} />;
@@ -382,6 +394,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
           </Space>
         )}
 
+        {draftVersion && activated && activationWarning}
         {draftVersion && activated && (
           <div className="subscription-success">
             <CheckCircleOutlined />
@@ -439,6 +452,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
         </div>
       )}
 
+      {activationWarning}
       <Card size="small" title="版本历史（不可变流水）" styles={{ body: { padding: 0 } }}>
         {versions.length === 0
           ? <Empty style={{ padding: 24 }} description="尚无导入版本" image={Empty.PRESENTED_IMAGE_SIMPLE} />

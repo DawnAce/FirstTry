@@ -10,6 +10,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.sql import func
 
@@ -70,6 +71,7 @@ class Partner(Base):
     default_invoice_unit_price = Column(Numeric(12, 4), nullable=True)
     notes = Column(Text, nullable=True)
     active = Column(Boolean, default=True, nullable=False)
+    has_return_business = Column(Boolean, nullable=False, default=False, server_default=false())
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(
         DateTime,

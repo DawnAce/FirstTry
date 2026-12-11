@@ -181,6 +181,10 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
         raise HTTPException(409, "生效期超出当前收件目标范围")
     _guard_shipping(db, item, target, data.effective_from_issue, lock)
     postal = _postal_candidates(db, item, target, schedule.publish_date, lock)
+    if any(row.slot_status != "normal" for row in postal
+           if row.order_id == order.id or row.fulfillment_target_id == target.id):
+        raise HTTPException(409, "该订单已有停投或顶替的台账，请在邮局投递明细核对")
+    postal = [row for row in postal if row.slot_status == "normal"]
     selected = set(data.postal_delivery_ids)
     required = {row.id for row in postal if target.id is not None and row.fulfillment_target_id == target.id}
     if not selected.issubset({row.id for row in postal}):
@@ -301,6 +305,8 @@ def undo(db: Session, source_id: int, data: SourceDeliveryUndoIn, operator_id: i
         raise HTTPException(409, "转投后的订阅或目标已修改，请从后续刊期更正")
     postal = current(db.query(PostalDelivery).filter(PostalDelivery.id.in_(
         [row["id"] for row in change.previous_state["after_postal"]]))).all()
+    if any(row.slot_status != "normal" for row in postal):
+        raise HTTPException(409, "邮局台账已停投或顶替，不能恢复旧投递范围")
     current = json.loads(json.dumps([_postal_state(row) for row in postal], default=str))
     if current != change.previous_state["after_postal"]:
         raise HTTPException(409, "邮局记录已更新，请核对后从后续刊期更正")

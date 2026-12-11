@@ -23,6 +23,7 @@ from app.models import (
     PostalDeliverySourceType,
     SubscriptionImportVersion,
 )
+from app.services.postal_delivery_service import next_delivery_number
 from app.services.subscription_parser import province_to_region
 
 FALLBACK_UNIT_NAME = "北京集订分送"   # 全国兜底：无本省专属集订分送时归此
@@ -44,17 +45,6 @@ def resolve_distribution_unit(db: Session, province: Optional[str], _cache: Opti
     if region and f"{region}集订分送" in dist_map:
         return dist_map[f"{region}集订分送"]
     return dist_map.get(FALLBACK_UNIT_NAME)
-
-
-def _next_delivery_no(db: Session, year: int) -> int:
-    """该年度现有数字编号的最大值 +1（作为汇入起始流水）。"""
-    nos = db.query(PostalDelivery.delivery_no).filter(PostalDelivery.year == year).all()
-    mx = 0
-    for (no,) in nos:
-        s = "".join(ch for ch in (no or "") if ch.isdigit())
-        if s:
-            mx = max(mx, int(s))
-    return mx + 1
 
 
 def _parse_remittance_date(raw: Optional[str]) -> Optional[date]:
@@ -134,13 +124,14 @@ def sync_version_to_postal(db: Session, version: SubscriptionImportVersion, oper
         key = _record_key(delivery.recipient_name, delivery.recipient_phone)
         # 来源交易转投会归档未开始台账、截断已开始台账；人工停投也可能直接缩短。
         # 旧归档没有原因字段，不能安全推定可恢复；仅同一批次内应用这一保护。
-        if delivery.is_archived or (delivery.coverage_end_date is not None and delivery.coverage_end_date < coverage_end):
+        if (delivery.is_archived or delivery.slot_status != "normal"
+                or (delivery.coverage_end_date is not None and delivery.coverage_end_date < coverage_end)):
             protected_keys.add(key)
         else:
             old_by_key[key].append(delivery)
 
     dist_cache = _distribution_map(db)
-    seq = _next_delivery_no(db, year)
+    seq = next_delivery_number(db, year)
     created = 0
     updated = 0
     skipped_protected = 0
@@ -190,5 +181,5 @@ def sync_version_to_postal(db: Session, version: SubscriptionImportVersion, oper
     }
     if skipped_protected:
         result["skipped_protected"] = skipped_protected
-        result["warnings"] = [f"本批次有 {skipped_protected} 条台账已转投、停投或归档，未被重传名单覆盖。"]
+        result["warnings"] = [f"本批次有 {skipped_protected} 条台账已转投、停投、顶替或归档，未被重传名单覆盖。"]
     return result
