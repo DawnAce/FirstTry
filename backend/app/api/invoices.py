@@ -54,9 +54,13 @@ def _validate_normal_amount(
     *,
     exclude_invoice_id: Optional[int] = None,
 ) -> None:
-    """正票可分次登记，但累计金额不能超过订单应开金额。"""
+    """正票可分次登记，但累计金额不能超过扣减退款后的有效上限。"""
     if amount is None or amount <= 0:
         raise HTTPException(status_code=400, detail="开票金额必须大于 0")
+
+    invoiceable = finance_service.invoiceable_amount(order)
+    if invoiceable == 0:
+        raise HTTPException(status_code=400, detail="该订单的可开正票额度为零，不能登记正票")
 
     query = db.query(Invoice).filter(
         Invoice.order_id == order.id,
@@ -72,7 +76,7 @@ def _validate_normal_amount(
         )
 
     already_invoiced = sum((invoice.amount or Decimal("0") for invoice in existing), Decimal("0"))
-    remaining = max(Decimal(str(order.total_amount or 0)) - already_invoiced, Decimal("0"))
+    remaining = max(invoiceable - already_invoiced, Decimal("0.00"))
     if remaining == 0:
         raise HTTPException(status_code=400, detail="该订单已足额开票，不能继续登记正票")
     if amount > remaining:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from hashlib import sha256
@@ -18,9 +19,12 @@ from sqlalchemy.orm import Session, joinedload, noload
 from app.models import (
     Issue,
     IssueAuditSnapshot,
+    Order,
+    OrderStatus,
     PublicationSchedule,
     ShippingDetail,
     ShippingDetailSourceType,
+    ShippingDetailSyncStatus,
     ShippingDeferral,
     ShippingFulfillmentAdjustment,
     ShippingPackage,
@@ -47,6 +51,11 @@ from app.schemas.shipping_waybill import (
     WaybillImportRowUpdate,
 )
 from app.services.operation_log_service import record_operation
+from app.services.order_delivery_policy import (
+    NON_SHIPPABLE_COMMERCIAL_STATUSES,
+    refund_delivery_stops,
+    refund_stops_issue,
+)
 from app.services.original_zto_shipping_import_service import is_original_zto_shipping_workbook
 from app.services.shipping_suspension_service import (
     MANUAL_ADJUSTMENT_SOURCE,
@@ -625,6 +634,58 @@ def _deferral_targets_issue(deferral: ShippingDeferral, issue: Issue) -> bool:
     )
 
 
+def _deferrable_detail_ids(db: Session, detail_ids: Iterable[int], *, lock: bool = False) -> set[int]:
+    ids = set(detail_ids)
+    if not ids:
+        return set()
+    details_query = db.query(
+        ShippingDetail.id, ShippingDetail.order_id, ShippingDetail.order_item_id,
+        ShippingDetail.issue_number, ShippingDetail.sync_status,
+    ).filter(ShippingDetail.id.in_(ids)).order_by(ShippingDetail.id)
+    if lock:
+        # 和订单停发共用锁序：订单 → 发货明细 → 合寄记录。
+        order_ids = {row.order_id for row in details_query.all() if row.order_id is not None}
+    else:
+        details = details_query.all()
+        order_ids = {row.order_id for row in details if row.order_id is not None}
+    order_query = db.query(Order.id, Order.status, Order.commercial_status).filter(
+        Order.id.in_(order_ids),
+    ).order_by(Order.id)
+    orders = (order_query.with_for_update() if lock else order_query).all() if order_ids else []
+    eligible_orders = {
+        row.id for row in orders
+        if row.status != OrderStatus.void and row.commercial_status not in NON_SHIPPABLE_COMMERCIAL_STATUSES
+    }
+    if lock:
+        details = details_query.with_for_update().all()
+    refund_stops = refund_delivery_stops(db, eligible_orders, lock=lock)
+    return {
+        detail.id for detail in details
+        if detail.sync_status != ShippingDetailSyncStatus.orphaned
+        and (
+            detail.order_id is None
+            or (detail.order_id in eligible_orders and not refund_stops_issue(
+                refund_stops.get(detail.order_id, ()), detail.order_item_id, detail.issue_number,
+            ))
+        )
+    }
+
+
+def _locked_deferrals(
+    db: Session, ids: list[int], *, extra_detail_id: int | None = None,
+) -> tuple[list[ShippingDeferral], set[int]]:
+    query = db.query(ShippingDeferral).filter(ShippingDeferral.id.in_(ids))
+    detail_ids = {
+        detail_id for (detail_id,) in query.with_entities(ShippingDeferral.shipping_detail_id).all()
+        if detail_id is not None
+    }
+    if extra_detail_id is not None:
+        detail_ids.add(extra_detail_id)
+    eligible_ids = _deferrable_detail_ids(db, detail_ids, lock=True)
+    deferrals = query.order_by(ShippingDeferral.issue_number, ShippingDeferral.id).populate_existing().with_for_update().all()
+    return deferrals, eligible_ids
+
+
 def _matching_month_end_deferrals(
     db: Session,
     *,
@@ -646,7 +707,11 @@ def _matching_month_end_deferrals(
             ShippingDeferral.target_publish_date == issue.publish_date,
         ),
     ).order_by(ShippingDeferral.issue_number, ShippingDeferral.id).all()
-    candidates = [item for item in candidates if _deferral_targets_issue(item, issue)]
+    eligible_ids = _deferrable_detail_ids(db, {item.shipping_detail_id for item in candidates if item.shipping_detail_id is not None})
+    candidates = [
+        item for item in candidates if _deferral_targets_issue(item, issue)
+        and (item.shipping_detail_id is None or item.shipping_detail_id in eligible_ids)
+    ]
     row_name, row_phone, row_address = _match_key(row.recipient_name, row.phone, row.address)
     matched = []
     for deferral in candidates:
@@ -1582,9 +1647,7 @@ def _validated_consolidation_deferrals(
     ids = list(dict.fromkeys(row.consolidation_deferral_ids or []))
     if len(ids) != len(row.consolidation_deferral_ids or []):
         raise HTTPException(status_code=409, detail="月底合寄预览包含重复的待合寄记录，请重新解析")
-    deferrals = db.query(ShippingDeferral).filter(
-        ShippingDeferral.id.in_(ids)
-    ).with_for_update().order_by(ShippingDeferral.issue_number, ShippingDeferral.id).all()
+    deferrals, eligible_ids = _locked_deferrals(db, ids, extra_detail_id=row.shipping_detail_id)
     issue = db.query(Issue).filter(Issue.id == batch.issue_id).first()
     if issue is None:
         raise HTTPException(status_code=409, detail="运单批次对应的刊期不存在")
@@ -1597,6 +1660,8 @@ def _validated_consolidation_deferrals(
         for item in deferrals
     ):
         raise HTTPException(status_code=409, detail="月底待合寄记录的目标刊期或明细归属已经变化")
+    if row.shipping_detail_id not in eligible_ids or any(item.shipping_detail_id not in eligible_ids for item in deferrals):
+        raise HTTPException(status_code=409, detail="月底合寄包含已停发或已取消的发货明细，请重新解析")
     if len({item.consolidation_batch for item in deferrals}) != 1:
         raise HTTPException(status_code=409, detail="月底待合寄记录不属于同一个合寄批次")
     row_key = _match_key(row.recipient_name, row.phone or "", row.address or "")
@@ -2663,6 +2728,7 @@ def create_shipping_deferrals(
     requested_ids = [item.shipping_detail_id for item in body.items]
     if len(requested_ids) != len(set(requested_ids)):
         raise HTTPException(status_code=400, detail="同一发货明细不能重复选择")
+    eligible_ids = _deferrable_detail_ids(db, requested_ids, lock=True)
     details = db.query(ShippingDetail).filter(
         ShippingDetail.id.in_(requested_ids),
         ShippingDetail.issue_number == issue.issue_number,
@@ -2671,6 +2737,8 @@ def create_shipping_deferrals(
     by_id = {detail.id: detail for detail in details}
     if len(by_id) != len(requested_ids):
         raise HTTPException(status_code=400, detail="所选发货明细不属于本期确认版计划")
+    if set(requested_ids) != eligible_ids:
+        raise HTTPException(status_code=409, detail="所选发货明细已停发或订单已取消，不能加入待合寄")
     total = 0
     created: list[ShippingDeferral] = []
     for item in body.items:
@@ -2725,15 +2793,15 @@ def create_shipping_deferrals(
 
 
 def list_pending_shipping_deferrals(db: Session) -> list[ShippingDeferral]:
-    return db.query(ShippingDeferral).filter(
-        ShippingDeferral.status == "pending"
-    ).order_by(
+    pending = db.query(ShippingDeferral).filter(ShippingDeferral.status == "pending").order_by(
         ShippingDeferral.target_publish_date,
         ShippingDeferral.deferral_type,
         ShippingDeferral.detail_name_snapshot,
         ShippingDeferral.issue_number,
         ShippingDeferral.id,
     ).all()
+    eligible_ids = _deferrable_detail_ids(db, {item.shipping_detail_id for item in pending if item.shipping_detail_id is not None})
+    return [item for item in pending if item.shipping_detail_id in eligible_ids]
 
 
 def delete_shipping_deferral(
@@ -2770,13 +2838,13 @@ def create_consolidated_package(
     ids = [item.deferral_id for item in body.deferrals]
     if len(ids) != len(set(ids)):
         raise HTTPException(status_code=400, detail="待合寄记录不能重复选择")
-    deferrals = db.query(ShippingDeferral).filter(
-        ShippingDeferral.id.in_(ids)
-    ).with_for_update().all()
+    deferrals, eligible_ids = _locked_deferrals(db, ids)
     if len(deferrals) != len(ids) or any(item.status != "pending" for item in deferrals):
-        raise HTTPException(status_code=409, detail="部分待合寄记录不存在或已经完成")
+        raise HTTPException(status_code=409, detail="部分待合寄记录不存在、已取消或已经完成")
     if any(item.shipping_detail_id is None for item in deferrals):
         raise HTTPException(status_code=400, detail="待合寄记录缺少收件明细归属")
+    if any(item.shipping_detail_id not in eligible_ids for item in deferrals):
+        raise HTTPException(status_code=409, detail="待合寄记录对应明细已停发或订单已取消，不能生成运单")
     deferral_types = {item.deferral_type for item in deferrals}
     if len(deferral_types) != 1:
         raise HTTPException(status_code=400, detail="一张合寄运单不能混合两种合寄方式")

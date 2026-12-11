@@ -292,6 +292,7 @@ class ReportShippingChainTests(unittest.TestCase):
         db.add(issue)
         db.flush()
         db.add_all([
+            ReportEntry(issue_id=issue.id, category="postal", sub_category="本市", value=10),
             ReportEntry(issue_id=issue.id, category="social_use", sub_category="临时加印", value=0),
             ReportEntry(issue_id=issue.id, category="social_use", sub_category="临时加印_自留", value=50),
             TempPrintDetail(issue_id=issue.id, department="财经中心", quantity=50, self_quantity=50),

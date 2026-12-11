@@ -78,6 +78,15 @@ class _FakeQuery:
     def with_for_update(self):
         return self
 
+    def populate_existing(self):
+        return self
+
+    def join(self, *args, **kwargs):
+        return self
+
+    def order_by(self, *args, **kwargs):
+        return self
+
     def options(self, *args, **kwargs):
         return self
 
@@ -296,6 +305,7 @@ def test_void_order_sets_void_status_and_logs_event():
     assert event.payload_json == {
         "reason": "customer cancelled",
         "orphaned_shipping_details": 0,
+        "cancelled_shipping_deferrals": 0,
     }
     assert event.operator_id == 7
     assert db.committed == 1

@@ -1,24 +1,70 @@
 """订单各期实际投递的共同口径；历史默认中通不构成转投依据。"""
+from collections import defaultdict
 from collections.abc import Iterable
 from datetime import date
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.models import FulfillmentTarget, Order, OrderItem, PublicationSchedule
+from app.models import FulfillmentTarget, Order, OrderCommercialStatus, OrderItem, PublicationSchedule, Refund, ShippingDetail
 from app.models.fulfillment_target import ShippingChannel
 from app.models.order_item import DeliveryMethod
 from app.models.order_source import OrderSource, OrderSourceDeliveryChange
 from app.models.order_item import Publication, PublicationFormat
 
 
-def managed_target_ids(db: Session, item_ids: Iterable[int]) -> set[int]:
+NON_SHIPPABLE_COMMERCIAL_STATUSES = (
+    OrderCommercialStatus.refunded,
+    OrderCommercialStatus.cancelled,
+)
+
+
+def actual_shipment_quantity(detail: ShippingDetail) -> int:
+    """优先使用运单/合寄核销量，兼容仅记录实发份数的历史明细。"""
+    return detail.physical_shipped_quantity or max(detail.shipped_quantity or 0, 0)
+
+
+def has_actual_shipment(detail: ShippingDetail) -> bool:
+    return detail.shipped_at is not None or actual_shipment_quantity(detail) > 0
+
+
+def refund_delivery_stops(
+    db: Session, order_ids: Iterable[int], *, lock: bool = False,
+) -> dict[int, list[tuple[int | None, int | None]]]:
+    """退款流水的停发范围；两项均空的纯金额退款不约束履约。"""
+    ids = set(order_ids)
+    if not ids:
+        return {}
+    query = db.query(Refund.order_id, Refund.order_item_id, Refund.stop_from_issue).filter(
+        Refund.order_id.in_(ids),
+        or_(Refund.order_item_id.isnot(None), Refund.stop_from_issue.isnot(None)),
+    )
+    if lock:
+        query = query.with_for_update()
+    result = defaultdict(list)
+    for order_id, item_id, from_issue in query.all():
+        result[order_id].append((item_id, from_issue))
+    return dict(result)
+
+
+def refund_stops_issue(
+    stops: Iterable[tuple[int | None, int | None]], item_id: int | None, issue_number: int,
+) -> bool:
+    return any(
+        (scope_item is None or scope_item == item_id)
+        and (from_issue is None or issue_number >= from_issue)
+        for scope_item, from_issue in stops
+    )
+
+
+def managed_target_ids(db: Session, item_ids: Iterable[int], *, lock: bool = False) -> set[int]:
     ids = list(item_ids)
     if not ids:
         return set()
-    changes = db.query(OrderSourceDeliveryChange.from_target_id, OrderSourceDeliveryChange.to_target_id).join(
+    query = db.query(OrderSourceDeliveryChange.from_target_id, OrderSourceDeliveryChange.to_target_id).join(
         FulfillmentTarget, FulfillmentTarget.id == OrderSourceDeliveryChange.to_target_id).filter(
-        FulfillmentTarget.order_item_id.in_(ids), OrderSourceDeliveryChange.status == "applied").all()
+        FulfillmentTarget.order_item_id.in_(ids), OrderSourceDeliveryChange.status == "applied")
+    changes = (query.with_for_update(read=True) if lock else query).all()
     return {target for row in changes for target in row}
 
 

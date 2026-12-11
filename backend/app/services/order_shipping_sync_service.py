@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Iterable
 
-from app.services.order_source_identity import canonical_platform, normalize_source, SOURCE_CATALOG
+from app.services.order_source_identity import normalize_source, SOURCE_CATALOG
 from app.models.order_item import BillingType
 
 from fastapi import HTTPException
@@ -40,7 +40,12 @@ from app.schemas.order import (
 )
 from app.services.address_service import normalize_address
 from app.services.order_event_logger import log_event
-from app.services.order_delivery_policy import managed_target_ids, target_channel
+from app.services.order_delivery_policy import (
+    managed_target_ids,
+    refund_delivery_stops,
+    refund_stops_issue,
+    target_channel,
+)
 
 
 SYNC_FIELDS = (
@@ -64,9 +69,7 @@ COVERAGE_BASED_FULFILLMENT_TYPES = {
     FulfillmentType.replacement,
 }
 
-# 商业状态为「已退款 / 已取消」的订单不再生成发货明细（停发）。其余状态
-# （待付款/已付款/已发货/部分退款）以及手工单（commercial_status 为 NULL）照常。
-# 部分退款暂仍发货——精确到份数的停发依赖退款模块（refunded_amount），见 backlog。
+# 全退／取消整单停发；部分退款以退款流水记录的明细及起始期为准。
 _NON_SHIPPABLE_COMMERCIAL_STATUSES = {
     OrderCommercialStatus.refunded: "订单已退款，不生成发货明细",
     OrderCommercialStatus.cancelled: "订单已取消，不生成发货明细",
@@ -81,28 +84,52 @@ class SyncCandidate:
     data: dict
 
 
-def preview_order_shipping_sync(
-    db: Session,
-    order_id: int,
-    issue_number: int,
-    *,
-    lock: bool = False,
-) -> OrderShippingSyncPreview:
-    issue = _get_issue(db, issue_number)
+@dataclass(frozen=True)
+class PlannedShippingWrite:
+    candidate: SyncCandidate
+    detail: ShippingDetail | None
+    preview_index: int
+
+
+@dataclass(frozen=True)
+class ShippingSyncPlan:
+    preview: OrderShippingSyncPreview
+    writes: list[PlannedShippingWrite]
+
+
+@dataclass(frozen=True)
+class ShippingSyncResult:
+    preview: OrderShippingSyncPreview
+    created_count: int = 0
+    updated_count: int = 0
+
+
+def preview_order_shipping_sync(db: Session, order_id: int, issue_number: int) -> OrderShippingSyncPreview:
+    return _build_plan(db, order_id, issue_number).preview
+
+
+def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = False) -> ShippingSyncPlan:
     order = _get_order(db, order_id, lock=lock)
+    issue = _get_issue(db, issue_number)
     if _is_suspended_issue(db, issue):
-        return OrderShippingSyncPreview(
-            order_id=order_id,
-            issue_number=issue_number,
-            summary=OrderShippingSyncSummary(),
-            items=[],
-            message="目标期号为休刊期，不生成发货明细",
+        return ShippingSyncPlan(
+            OrderShippingSyncPreview(
+                order_id=order_id,
+                issue_number=issue_number,
+                summary=OrderShippingSyncSummary(),
+                items=[],
+                message="目标期号为休刊期，不生成发货明细",
+            ),
+            [],
         )
 
-    candidates, skipped = _build_candidates(order, issue_number, issue.publish_date,
-        managed_target_ids(db, [item.id for item in order.items]))
-    items: list[OrderShippingSyncItem] = skipped[:]
-    summary = OrderShippingSyncSummary(skipped=len(skipped))
+    stops = refund_delivery_stops(db, [order_id], lock=lock).get(order_id, ())
+    candidates, items = _build_candidates(
+        order, issue_number, issue.publish_date,
+        managed_target_ids(db, [item.id for item in order.items], lock=lock), stops,
+    )
+    writes: list[PlannedShippingWrite] = []
+    summary = OrderShippingSyncSummary(skipped=len(items))
 
     for candidate in candidates:
         summary.candidates += 1
@@ -110,13 +137,9 @@ def preview_order_shipping_sync(
             summary.conflicts += 1
             items.append(_preview_item("conflict", candidate, None, "销售来源缺少明确的发货业务分类，请先核对订单来源或履约类型"))
             continue
-        linked = _find_linked_detail(db, issue_number, candidate)
+        linked = _find_linked_detail(db, issue_number, candidate, lock=lock)
         if linked is None:
-            possible_duplicate = _find_possible_manual_duplicate(
-                db,
-                issue_number,
-                candidate,
-            )
+            possible_duplicate = _find_possible_manual_duplicate(db, issue_number, candidate, lock=lock)
             if possible_duplicate is not None:
                 summary.conflicts += 1
                 items.append(
@@ -129,7 +152,13 @@ def preview_order_shipping_sync(
                 )
             else:
                 summary.to_create += 1
+                writes.append(PlannedShippingWrite(candidate, None, len(items)))
                 items.append(_preview_item("create", candidate, None, None))
+            continue
+
+        if linked.sync_status == ShippingDetailSyncStatus.orphaned:
+            summary.skipped += 1
+            items.append(_preview_item("skip", candidate, None, "原发货明细已停发（孤儿行），不会重新激活"))
             continue
 
         if linked.sync_status == ShippingDetailSyncStatus.manually_modified:
@@ -140,17 +169,18 @@ def preview_order_shipping_sync(
         diff = _diff_detail(linked, candidate.data)
         if diff:
             summary.to_update += 1
+            writes.append(PlannedShippingWrite(candidate, linked, len(items)))
             items.append(_preview_item("update", candidate, linked, None, diff))
         else:
             summary.skipped += 1
             items.append(_preview_item("skip", candidate, linked, "已同步，无字段变化"))
 
-    return OrderShippingSyncPreview(
+    return ShippingSyncPlan(OrderShippingSyncPreview(
         order_id=order_id,
         issue_number=issue_number,
         summary=summary,
         items=items,
-    )
+    ), writes)
 
 
 def apply_order_shipping_sync(
@@ -159,8 +189,24 @@ def apply_order_shipping_sync(
     issue_number: int,
     operator_id: int | None,
 ) -> OrderShippingSyncPreview:
-    preview = preview_order_shipping_sync(db, order_id, issue_number, lock=True)
+    return apply_order_shipping_sync_with_counts(db, order_id, issue_number, operator_id).preview
+
+
+def apply_order_shipping_sync_with_counts(
+    db: Session,
+    order_id: int,
+    issue_number: int,
+    operator_id: int | None,
+    *,
+    skip_conflicts: bool = False,
+) -> ShippingSyncResult:
+    """锁内只生成一次同步计划；批量调用只累计实际提交成功的写入。"""
+    plan = _build_plan(db, order_id, issue_number, lock=True)
+    preview = plan.preview
     if preview.summary.conflicts:
+        if skip_conflicts:
+            db.commit()  # 释放本单锁；批量只呈现冲突，保留原有不记失败事件的行为。
+            return ShippingSyncResult(preview)
         log_event(
             db,
             order_id=order_id,
@@ -179,49 +225,49 @@ def apply_order_shipping_sync(
         db.commit()
         raise HTTPException(status_code=409, detail=preview.model_dump())
 
-    issue = _get_issue(db, issue_number)
-    if _is_suspended_issue(db, issue):
-        return preview
-    order = _get_order(db, order_id, lock=True)
-    candidates, _ = _build_candidates(order, issue_number, issue.publish_date)
     created_count = 0
     updated_count = 0
-
-    for candidate in candidates:
-        linked = _find_linked_detail(db, issue_number, candidate)
-        if linked is None:
-            db.add(ShippingDetail(**candidate.data))
-            created_count += 1
-            continue
-
-        diff = _diff_detail(linked, candidate.data)
-        if diff:
-            for field in SYNC_FIELDS:
-                setattr(linked, field, candidate.data[field])
-            linked.source_type = ShippingDetailSourceType.order_generated
-            linked.sync_status = ShippingDetailSyncStatus.synced
-            updated_count += 1
-
-    if created_count or updated_count:
-        log_event(
-            db,
-            order_id=order_id,
-            event_type=OrderEventType.synced_to_shipping,
-            payload={
-                "issue_number": issue_number,
-                "created_count": created_count,
-                "updated_count": updated_count,
-            },
-            operator_id=operator_id,
-        )
+    written: list[tuple[PlannedShippingWrite, ShippingDetail]] = []
     try:
+        for write in plan.writes:
+            detail = write.detail
+            if detail is None:
+                detail = ShippingDetail(**write.candidate.data)
+                db.add(detail)
+                created_count += 1
+            else:
+                for field in SYNC_FIELDS:
+                    setattr(detail, field, write.candidate.data[field])
+                detail.source_type = ShippingDetailSourceType.order_generated
+                detail.sync_status = ShippingDetailSyncStatus.synced
+                updated_count += 1
+            written.append((write, detail))
+
+        if written:
+            log_event(
+                db,
+                order_id=order_id,
+                event_type=OrderEventType.synced_to_shipping,
+                payload={
+                    "issue_number": issue_number,
+                    "created_count": created_count,
+                    "updated_count": updated_count,
+                },
+                operator_id=operator_id,
+            )
+            db.flush()
+            # 单订单接口仍返回提交后视图，但不再重新查候选或重算计划。
+            for write, detail in written:
+                preview.items[write.preview_index] = _preview_item("skip", write.candidate, detail, "已同步，无字段变化")
+            preview.summary.to_create = preview.summary.to_update = 0
+            preview.summary.skipped += len(written)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
         if _is_order_target_issue_unique_violation(exc):
-            return preview_order_shipping_sync(db, order_id, issue_number)
+            return ShippingSyncResult(preview_order_shipping_sync(db, order_id, issue_number))
         raise
-    return preview_order_shipping_sync(db, order_id, issue_number)
+    return ShippingSyncResult(preview, created_count, updated_count)
 
 
 def _get_issue(db: Session, issue_number: int) -> Issue:
@@ -276,7 +322,8 @@ def _build_candidates(
     order: Order,
     issue_number: int,
     publish_date: date,
-    managed: set[int] | None = None,
+    managed: set[int],
+    stops: Iterable[tuple[int | None, int | None]],
 ) -> tuple[list[SyncCandidate], list[OrderShippingSyncItem]]:
     candidates: list[SyncCandidate] = []
     skipped: list[OrderShippingSyncItem] = []
@@ -301,6 +348,9 @@ def _build_candidates(
             continue
         if not _item_applies_to_issue(item, issue_number, publish_date):
             continue
+        if refund_stops_issue(stops, item.id, issue_number):
+            skipped.append(_skip_item(order.id, item.id, None, "退款已对该明细的本期停发"))
+            continue
         allocation = _select_allocation(item.allocations, issue_number)
         if allocation is None:
             skipped.append(_skip_item(order.id, item.id, None, "当期没有生效的履约方案"))
@@ -309,7 +359,7 @@ def _build_candidates(
             if target.status != TargetStatus.active:
                 skipped.append(_skip_item(order.id, item.id, target.id, "履约目标非 active"))
                 continue
-            if target_channel(item, target, managed or set()) != ShippingChannel.zto_outsource:
+            if target_channel(item, target, managed) != ShippingChannel.zto_outsource:
                 skipped.append(_skip_item(order.id, item.id, target.id, "非中通外包目标"))
                 continue
             if not _target_applies_to_issue(target, issue_number):
@@ -431,34 +481,32 @@ def _find_linked_detail(
     db: Session,
     issue_number: int,
     candidate: SyncCandidate,
+    *,
+    lock: bool = False,
 ) -> ShippingDetail | None:
-    return (
-        db.query(ShippingDetail)
-        .filter(
-            ShippingDetail.issue_number == issue_number,
-            ShippingDetail.order_id == candidate.order.id,
-            ShippingDetail.order_item_id == candidate.item.id,
-            ShippingDetail.fulfillment_target_id == candidate.target.id,
-        )
-        .first()
+    query = db.query(ShippingDetail).filter(
+        ShippingDetail.issue_number == issue_number,
+        ShippingDetail.order_id == candidate.order.id,
+        ShippingDetail.order_item_id == candidate.item.id,
+        ShippingDetail.fulfillment_target_id == candidate.target.id,
     )
+    return (query.populate_existing().with_for_update() if lock else query).first()
 
 
 def _find_possible_manual_duplicate(
     db: Session,
     issue_number: int,
     candidate: SyncCandidate,
+    *,
+    lock: bool = False,
 ) -> ShippingDetail | None:
-    return (
-        db.query(ShippingDetail)
-        .filter(
-            ShippingDetail.issue_number == issue_number,
-            ShippingDetail.order_id.is_(None),
-            ShippingDetail.name == candidate.target.recipient_name,
-            ShippingDetail.phone == candidate.target.recipient_phone,
-        )
-        .first()
+    query = db.query(ShippingDetail).filter(
+        ShippingDetail.issue_number == issue_number,
+        ShippingDetail.order_id.is_(None),
+        ShippingDetail.name == candidate.target.recipient_name,
+        ShippingDetail.phone == candidate.target.recipient_phone,
     )
+    return (query.populate_existing().with_for_update() if lock else query).first()
 
 
 def _diff_detail(detail: ShippingDetail, data: dict) -> dict:

@@ -3,61 +3,45 @@ import zipfile
 from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.models import Issue, IssueAuditSnapshot, IssueStatus, ReportEntry, ShippingDetail, ShippingDetailSourceType, User
+from app.models import Issue, IssueAuditSnapshot, IssueStatus, ShippingDetail, User, UserRole
 from app.auth import get_current_user
-from app.services.report_destination_service import DESTINATION_ZTO, resolve_report_destination
+from app.services.issue_service import compute_zt_report_totals
 from app.services.operation_log_service import record_operation
 from app.services.excel_service import (
     export_report_excel, export_shipping_excel,
-    get_report_filename, get_shipping_filename,
+    get_report_filename, get_shipping_filename, shipping_plan_rows, shipping_plan_total,
 )
 
 router = APIRouter(prefix="/api/issues/{issue_id}/export", tags=["export"])
 
-_REPORT_TOTAL_EXCLUDED_SUB_CATEGORIES = {
-    "临时加印_自留",
-    "营报传媒加印",
-    "财经中心加印",
-    "中经未来",
-    "产经中心加印",
-}
-
-
-def _export_totals(issue: Issue, db: Session) -> tuple[int, int]:
-    entries = db.query(ReportEntry).filter(ReportEntry.issue_id == issue.id).all()
-    zt_report_total = sum(
-        entry.value or 0
-        for entry in entries
-        if entry.sub_category not in _REPORT_TOTAL_EXCLUDED_SUB_CATEGORIES
-        and resolve_report_destination(entry.category, entry.sub_category, entry.destination) == DESTINATION_ZTO
-    )
-    zt_shipping_total = (
-        db.query(func.coalesce(func.sum(ShippingDetail.quantity), 0))
-        .filter(
-            ShippingDetail.issue_number == issue.issue_number,
-            ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
-        )
-        .scalar()
-    )
-    return zt_report_total, zt_shipping_total
-
-
-def _get_export_ready_issue(db: Session, issue_id: int) -> tuple[Issue, int, int]:
+def _get_export_ready_issue(
+    db: Session, issue_id: int, *, include_shipping: bool = False,
+) -> tuple[Issue, int, int, list[ShippingDetail] | None]:
     issue = db.query(Issue).filter(Issue.id == issue_id).first()
     if not issue:
         raise HTTPException(status_code=404, detail="刊期不存在")
     if issue.status not in {IssueStatus.confirmed, IssueStatus.exported}:
         raise HTTPException(status_code=409, detail="报数尚未确认，不能正式导出")
-    report_total, shipping_total = _export_totals(issue, db)
+    report_total = compute_zt_report_totals(db, [issue_id]).get(issue_id, 0)
+    # The workbook receives these exact rows so it cannot diverge from the gate.
+    plan_rows = shipping_plan_rows(db, issue.issue_number) if include_shipping else None
+    shipping_total = (
+        sum(row.quantity for row in plan_rows) if plan_rows is not None
+        else shipping_plan_total(db, issue.issue_number)
+    )
     if report_total != shipping_total:
         raise HTTPException(
             status_code=409,
             detail=f"中通份数不一致：报数 {report_total} 份，发货明细 {shipping_total} 份",
         )
-    return issue, report_total, shipping_total
+    return issue, report_total, shipping_total, plan_rows
+
+
+def _require_shipping_export_permission(user: User) -> None:
+    if user.role == UserRole.viewer:
+        raise HTTPException(status_code=403, detail="只读账号不能导出包含收件信息的发货原件")
 
 
 def _persist_export_snapshot(
@@ -77,7 +61,6 @@ def _persist_export_snapshot(
             is_match=True,
         )
     )
-    db.commit()
 
 
 def _should_audit_export(user: User) -> bool:
@@ -87,7 +70,7 @@ def _should_audit_export(user: User) -> bool:
 
 @router.get("/report")
 def export_report(issue_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    issue, report_total, shipping_total = _get_export_ready_issue(db, issue_id)
+    issue, report_total, shipping_total, _ = _get_export_ready_issue(db, issue_id)
 
     output = export_report_excel(issue_id, db)
     if _should_audit_export(user):
@@ -101,6 +84,7 @@ def export_report(issue_id: int, db: Session = Depends(get_db), user: User = Dep
             issue_number=issue.issue_number,
         )
         _persist_export_snapshot(issue, "report_export", report_total, shipping_total, db)
+        db.commit()
     filename = get_report_filename(issue)
     return StreamingResponse(
         output,
@@ -111,9 +95,11 @@ def export_report(issue_id: int, db: Session = Depends(get_db), user: User = Dep
 
 @router.get("/shipping")
 def export_shipping(issue_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    issue, report_total, shipping_total = _get_export_ready_issue(db, issue_id)
+    """下载经对账的中通发货原件，只允许非只读账号。"""
+    _require_shipping_export_permission(user)
+    issue, report_total, shipping_total, plan_rows = _get_export_ready_issue(db, issue_id, include_shipping=True)
 
-    output = export_shipping_excel(issue_id, db)
+    output = export_shipping_excel(issue_id, db, plan_rows=plan_rows)
     if _should_audit_export(user):
         record_operation(
             db,
@@ -125,6 +111,7 @@ def export_shipping(issue_id: int, db: Session = Depends(get_db), user: User = D
             issue_number=issue.issue_number,
         )
         _persist_export_snapshot(issue, "shipping_export", report_total, shipping_total, db)
+        db.commit()
     filename = get_shipping_filename(issue)
     return StreamingResponse(
         output,
@@ -135,10 +122,12 @@ def export_shipping(issue_id: int, db: Session = Depends(get_db), user: User = D
 
 @router.get("/all")
 def export_all(issue_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    issue, report_total, shipping_total = _get_export_ready_issue(db, issue_id)
+    """下载报数和发货原件，沿用同一发货门禁和权限。"""
+    _require_shipping_export_permission(user)
+    issue, report_total, shipping_total, plan_rows = _get_export_ready_issue(db, issue_id, include_shipping=True)
 
     report_bytes = export_report_excel(issue_id, db)
-    shipping_bytes = export_shipping_excel(issue_id, db)
+    shipping_bytes = export_shipping_excel(issue_id, db, plan_rows=plan_rows)
     if _should_audit_export(user):
         record_operation(
             db,
@@ -151,6 +140,7 @@ def export_all(issue_id: int, db: Session = Depends(get_db), user: User = Depend
         )
         _persist_export_snapshot(issue, "report_export", report_total, shipping_total, db)
         _persist_export_snapshot(issue, "shipping_export", report_total, shipping_total, db)
+        db.commit()
 
     zip_buffer = io.BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:

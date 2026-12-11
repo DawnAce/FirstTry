@@ -7,15 +7,16 @@ import json
 
 from fastapi import HTTPException
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.cache import invalidate_overview_cache
 from app.models import (ChannelDemand, ChannelDemandLine, ChannelDemandAttachment,
-    ChannelDemandAdoption, ChannelDemandProfile, Contract, Issue, IssueStatus, Partner,
+    ChannelDemandAdoption, ChannelDemandProfile, Contract, Issue, IssueStatus, OperationLog, Partner,
     PublicationSchedule, PublicationScheduleUpload, ReportEntry, ReportItemTemplate, ReportSourceItem, User)
 from app.schemas.channel_demand import DemandIn, DemandOut, PrintPreviewOut, PrintPreviewRow
 from app.services.operation_log_service import record_operation
+from app.services.report_source_service import PREPRESS_ACTIONS
 
 
 def digest(value: object) -> str:
@@ -60,9 +61,14 @@ def options(db: Session) -> dict:
 
 
 
-def annual_pricing(db: Session, year: int, *, lock: bool = False) -> dict:
-    query = db.query(PublicationSchedule).filter(PublicationSchedule.year == year).order_by(PublicationSchedule.publish_date)
-    rows = (query.with_for_update().populate_existing() if lock else query).all()
+def annual_pricing(
+    db: Session, year: int, *, lock: bool = False, schedule_rows: list[PublicationSchedule] | None = None,
+) -> dict:
+    if schedule_rows is None:
+        query = db.query(PublicationSchedule).filter(PublicationSchedule.year == year).order_by(PublicationSchedule.publish_date)
+        rows = (query.with_for_update().populate_existing() if lock else query).all()
+    else:
+        rows = sorted((row for row in schedule_rows if row.year == year), key=lambda row: row.publish_date)
     published = [r for r in rows if not r.is_suspended and r.issue_number is not None]
     if not published or any(not r.is_suspended and r.issue_number is None for r in rows) or len({r.issue_number for r in published}) != len(published):
         raise HTTPException(422, f"{year}年正式刊期缺失或期号重复，请先核对年度刊期表")
@@ -155,23 +161,62 @@ def save_demand(db: Session, data: DemandIn, user: User, demand_id: int | None =
     return get_demand(db, doc.id)
 
 
+def _lock_demand_issues(db: Session, numbers: set[int]) -> list[Issue]:
+    return (db.query(Issue).filter(Issue.issue_number.in_(numbers)).order_by(Issue.issue_number)
+        .with_for_update().populate_existing().all())
+
+
+def _legacy_print_keys(
+    db: Session, numbers: set[int], *, category: str | None = None,
+    confirmed_only: bool = False, lock: bool = False,
+) -> set[tuple[int, str, str]]:
+    # The per-period mapping is authoritative: a multi-period document can
+    # still be under review even though this particular item is confirmed.
+    query = db.query(ReportSourceItem.issue_number, ReportSourceItem.category, ReportSourceItem.sub_category).filter(
+        ReportSourceItem.issue_number.in_(numbers), ReportSourceItem.effect_status == "active",
+        ReportSourceItem.source_action.in_(PREPRESS_ACTIONS),
+    )
+    if category is not None:
+        query = query.filter(ReportSourceItem.category == category)
+    if confirmed_only:
+        query = query.filter(ReportSourceItem.source_status == "confirmed")
+    return set((query.with_for_update() if lock else query).all())
+
+
 def confirm_demand(db: Session, demand_id: int, version: int, reviewed: bool, user: User) -> ChannelDemand:
+    initial = get_demand(db, demand_id)
+    numbers = {l.issue_number for l in initial.lines}
+    pricing = initial.pricing
+    # Take schedule locks before issue locks, then lock the demand. This keeps
+    # confirmation, print adoption and withdrawal from locking in reverse order.
+    schedule_scope = PublicationSchedule.issue_number.in_(numbers)
+    if pricing:
+        schedule_scope = or_(schedule_scope, PublicationSchedule.year.in_(int(year) for year in pricing))
+    locked_schedules = (db.query(PublicationSchedule).filter(schedule_scope)
+        .order_by(PublicationSchedule.id).with_for_update().populate_existing().all())
+    if initial.status == "draft" and initial.version == version and reviewed:
+        for year, stored in sorted((pricing or {}).items()):
+            if annual_pricing(db, int(year), lock=True, schedule_rows=locked_schedules) != stored:
+                raise HTTPException(409, "年度刊期或计价依据已变化，请重新保存并核对")
+    schedules = [row for row in locked_schedules if row.issue_number in numbers]
+    issues = _lock_demand_issues(db, numbers)
     doc = get_demand(db, demand_id, lock=True)
     if doc.status == "confirmed" and doc.version == version:
         return doc
-    if doc.status != "draft" or doc.version != version:
+    if doc.status != "draft" or doc.version != version or numbers != {l.issue_number for l in doc.lines} or pricing != doc.pricing:
         raise HTTPException(409, "需求版本已变化，请刷新后重新核对")
     if not reviewed:
         raise HTTPException(422, "必须人工核对订数、刊期和凭证后再确认")
-    partner = db.query(Partner).filter(Partner.id == doc.partner_id).with_for_update().first()
-    if not partner.active:
+    if not doc.partner.active:
         raise HTTPException(409, "机构已停用")
-    numbers = sorted({l.issue_number for l in doc.lines})
-    schedules = db.query(PublicationSchedule).filter(PublicationSchedule.issue_number.in_(numbers)).order_by(PublicationSchedule.id).with_for_update().all()
     dates = {s.issue_number: s.publish_date for s in schedules if not s.is_suspended}
     if len(schedules) != len(numbers) or len(dates) != len(numbers) or any(dates.get(l.issue_number) != l.publish_date for l in doc.lines):
         raise HTTPException(409, "正式刊期已变化，请重新保存并核对需求")
-    issues = db.query(Issue).filter(Issue.issue_number.in_(numbers)).order_by(Issue.issue_number).with_for_update().all()
+    legacy = _legacy_print_keys(db, numbers, category=doc.category, confirmed_only=True, lock=True)
+    conflicts = legacy & {(line.issue_number, doc.category, line.sub_category) for line in doc.lines}
+    if conflicts:
+        number, _, sub_category = min(conflicts)
+        raise HTTPException(409, f"第{number}期「{sub_category}」已有已确认原始报数来源，不能重复确认渠道需求；请沿用原来源，或在草稿期由管理员清理原来源后再确认需求")
     locked_numbers = {i.issue_number for i in issues if i.status != IssueStatus.draft}
     if locked_numbers:
         if not doc.supersedes_id:
@@ -184,10 +229,6 @@ def confirm_demand(db: Session, demand_id: int, version: int, reviewed: bool, us
             raise HTTPException(409, "已锁定刊期的数量、状态和价格必须保持原版本；仅可更正未来未锁定刊期")
     if not any(l.review_status != "pending" for l in doc.lines):
         raise HTTPException(422, "没有已核对明细，不能确认")
-    if doc.pricing:
-        for year, stored in doc.pricing.items():
-            if annual_pricing(db, int(year), lock=True) != stored:
-                raise HTTPException(409, "年度刊期或计价依据已变化，请重新保存并核对")
     conflicts = db.query(ChannelDemandLine.issue_number, ChannelDemandLine.sub_category).join(ChannelDemand, ChannelDemand.id == ChannelDemandLine.demand_id).filter(
         ChannelDemand.partner_id == doc.partner_id, ChannelDemand.category == doc.category,
         ChannelDemand.status == "confirmed", ChannelDemand.id != (doc.supersedes_id or -1),
@@ -213,6 +254,90 @@ def confirm_demand(db: Session, demand_id: int, version: int, reviewed: bool, us
         action="confirm_channel_demand", record_name=f"机构需求-{doc.id}",
         changes={"version": doc.version, "supersedes_id": doc.supersedes_id,
             "pending": sum(l.review_status == "pending" for l in doc.lines)})
+    db.commit()
+    invalidate_overview_cache()
+    return get_demand(db, doc.id)
+
+
+def _demand_ancestor_ids(db: Session, demand_id: int) -> set[int]:
+    chain = select(ChannelDemand.id, ChannelDemand.supersedes_id).where(ChannelDemand.id == demand_id).cte(recursive=True)
+    chain = chain.union_all(select(ChannelDemand.id, ChannelDemand.supersedes_id).join(chain, ChannelDemand.id == chain.c.supersedes_id))
+    return set(db.execute(select(chain.c.id)).scalars())
+
+
+def _pre_adoption_quantity(db: Session, adoption: ChannelDemandAdoption) -> int | None:
+    logs = db.query(OperationLog).filter_by(
+        table_name="channel_demand_adoptions", record_id=adoption.id,
+        issue_number=adoption.issue_number, action="adopt_channel_demand",
+    )
+    latest = logs.order_by(OperationLog.id.desc()).with_for_update().first()
+    if latest and "pre_adoption_quantity" in (latest.changes or {}):
+        quantity = latest.changes["pre_adoption_quantity"]
+    else:
+        first = logs.order_by(OperationLog.id).with_for_update().first()
+        quantity = (first.changes or {}).get("before") if first else None
+    return quantity if isinstance(quantity, int) else None
+
+
+def withdraw_demand(
+    db: Session, demand_id: int, version: int, reason: str | None, user: User,
+) -> ChannelDemand:
+    """Keep the evidence and version chain, but discard unlocked contributions."""
+    initial = get_demand(db, demand_id)
+    numbers = {l.issue_number for l in initial.lines}
+    issues = {i.issue_number: i for i in _lock_demand_issues(db, numbers)}
+    doc = get_demand(db, demand_id, lock=True)
+    if doc.version != version or numbers != {l.issue_number for l in doc.lines}:
+        raise HTTPException(409, "需求版本已变化，请刷新后再撤回")
+    if doc.status == "void":
+        return doc
+    if doc.status not in {"draft", "confirmed"}:
+        raise HTTPException(409, "只能撤回草稿或当前有效的需求，更正历史不可撤回")
+
+    affected: list[tuple[ChannelDemandAdoption, dict]] = []
+    if doc.status == "confirmed":
+        ancestors = _demand_ancestor_ids(db, doc.id)
+        adoptions = (db.query(ChannelDemandAdoption).filter(
+            ChannelDemandAdoption.issue_number.in_(numbers), ChannelDemandAdoption.category == doc.category,
+        ).with_for_update().populate_existing().all())
+        for adoption in adoptions:
+            contribution = next((s for s in adoption.source_snapshot if s["demand_id"] in ancestors), None)
+            if contribution is None:
+                continue
+            issue = issues.get(adoption.issue_number)
+            if issue is not None and issue.status != IssueStatus.draft:
+                raise HTTPException(409, f"第{issue.issue_number}期已锁定报数并采用此需求，不能撤回；如需更正未来刊期，请创建更正版本")
+            affected.append((adoption, contribution))
+
+    previous_status = doc.status
+    doc.status = "void"
+    undone = []
+    for adoption, contribution in affected:
+        issue = issues.get(adoption.issue_number)
+        key = (adoption.category, adoption.sub_category)
+        remaining = [source for source in adoption.source_snapshot if source != contribution]
+        remaining_quantity = sum(source["quantity"] or 0 for source in remaining)
+        entry = (db.query(ReportEntry).filter_by(issue_id=issue.id, category=key[0], sub_category=key[1])
+            .with_for_update().populate_existing().first() if issue is not None else None)
+        before = entry.value if entry is not None else None
+        if entry is not None and before == adoption.quantity:
+            # Preserve manual edits and unrelated adopted contributions. Once
+            # the last contribution is removed, restore the pre-adoption draft.
+            baseline = _pre_adoption_quantity(db, adoption) if not remaining else None
+            entry.value = baseline if baseline is not None else remaining_quantity
+        undone.append({"issue_number": adoption.issue_number, "category": key[0], "sub_category": key[1],
+            "previous_sources": adoption.source_snapshot, "before": before,
+            "after": entry.value if entry is not None else None})
+        if remaining and issue is not None:
+            adoption.source_snapshot = remaining
+            adoption.quantity = remaining_quantity
+            adoption.fingerprint = ""  # Remaining sources require explicit re-adoption.
+        else:
+            db.delete(adoption)
+
+    record_operation(db, user=user, table_name="channel_demands", record_id=doc.id,
+        action="withdraw_channel_demand", record_name=f"机构需求-{doc.id}",
+        changes={"previous_status": previous_status, "version": doc.version, "reason": reason, "undone_adoptions": undone})
     db.commit()
     invalidate_overview_cache()
     return get_demand(db, doc.id)
@@ -252,18 +377,20 @@ def demand_groups(db: Session, issue_number: int, *, lock: bool = False) -> dict
     return dict(groups)
 
 
-def print_preview(db: Session, issue_id: int, *, lock: bool = False) -> PrintPreviewOut:
+def print_preview(
+    db: Session, issue_id: int, *, lock: bool = False,
+    report_values: dict[tuple[str, str], int | None] | None = None,
+) -> PrintPreviewOut:
     issue = db.get(Issue, issue_id)
     if issue is None:
         raise HTTPException(404, "刊期不存在")
-    entry_query = db.query(ReportEntry).filter(ReportEntry.issue_id == issue_id)
-    entries = {(e.category, e.sub_category): e.value for e in (entry_query.with_for_update().populate_existing() if lock else entry_query).all()}
+    entries = report_values
+    if entries is None:
+        entry_query = db.query(ReportEntry).filter(ReportEntry.issue_id == issue_id)
+        entries = {(e.category, e.sub_category): e.value for e in (entry_query.with_for_update().populate_existing() if lock else entry_query).all()}
     adoption_query = db.query(ChannelDemandAdoption).filter(ChannelDemandAdoption.issue_number == issue.issue_number)
     adoptions = {(a.category, a.sub_category): a for a in (adoption_query.with_for_update().populate_existing() if lock else adoption_query).all()}
-    source_query = db.query(ReportSourceItem).filter(
-        ReportSourceItem.issue_number == issue.issue_number, ReportSourceItem.effect_status == "active",
-        ReportSourceItem.source_action.in_(["base", "prepress_addition"]))
-    existing_sources = {(r.category, r.sub_category) for r in (source_query.with_for_update().populate_existing() if lock else source_query).all()}
+    existing_sources = {(category, sub) for _, category, sub in _legacy_print_keys(db, {issue.issue_number}, lock=lock)}
     rows = []
     groups = demand_groups(db, issue.issue_number, lock=lock)
     for key, sources in sorted(groups.items()):
@@ -289,8 +416,6 @@ def apply_print(db: Session, issue_id: int, token: str, user: User) -> PrintPrev
     issue = db.query(Issue).filter(Issue.id == issue_id).with_for_update().populate_existing().first()
     if issue is None:
         raise HTTPException(404, "刊期不存在")
-    db.query(ChannelDemand).join(ChannelDemandLine, ChannelDemandLine.demand_id == ChannelDemand.id).filter(
-        ChannelDemandLine.issue_number == issue.issue_number).order_by(ChannelDemand.id).with_for_update().all()
     preview = print_preview(db, issue_id, lock=True)
     if preview.token != token:
         adoptions = {(a.category, a.sub_category): a for a in db.query(ChannelDemandAdoption).filter(
@@ -308,10 +433,13 @@ def apply_print(db: Session, issue_id: int, token: str, user: User) -> PrintPrev
             ChannelDemandAdoption.category == row.category, ChannelDemandAdoption.sub_category == row.sub_category).with_for_update().populate_existing().first()
         if row.adopted and entry.value == row.quantity:
             continue
+        before = entry.value
+        baseline = before
         if adoption is None:
             adoption = ChannelDemandAdoption(issue_number=issue.issue_number, category=row.category, sub_category=row.sub_category)
             db.add(adoption)
-        before = entry.value
+        elif before == adoption.quantity:
+            baseline = _pre_adoption_quantity(db, adoption)
         entry.value = row.quantity
         adoption.quantity = row.quantity
         adoption.fingerprint = row.fingerprint
@@ -322,15 +450,16 @@ def apply_print(db: Session, issue_id: int, token: str, user: User) -> PrintPrev
         record_operation(db, user=user, table_name="channel_demand_adoptions", record_id=adoption.id,
             action="adopt_channel_demand", issue_number=issue.issue_number,
             changes={"category": row.category, "sub_category": row.sub_category, "before": before,
-                "quantity": row.quantity, "sources": row.sources})
+                "pre_adoption_quantity": baseline, "quantity": row.quantity, "sources": row.sources})
     db.commit()
     invalidate_overview_cache()
     return print_preview(db, issue_id)
 
 
-def print_confirmation_errors(db: Session, issue: Issue) -> list[dict]:
-    db.flush()
-    preview = print_preview(db, issue.id, lock=True)
+def print_confirmation_errors(
+    db: Session, issue: Issue, *, report_values: dict[tuple[str, str], int | None],
+) -> list[dict]:
+    preview = print_preview(db, issue.id, lock=True, report_values=report_values)
     errors = []
     for row in preview.rows:
         messages = list(row.errors)
@@ -347,14 +476,19 @@ def assert_no_demand_adoption(db: Session, issue_number: int, category: str, sub
     if db.query(ChannelDemandAdoption.id).filter(ChannelDemandAdoption.issue_number == issue_number,
         ChannelDemandAdoption.category == category, ChannelDemandAdoption.sub_category == sub_category).with_for_update().first():
         raise HTTPException(409, "该项目已采用机构／渠道需求，不能再通过原始来源重复计入；请从需求单更正")
+    confirmed_demand = (db.query(ChannelDemand.id)
+        .join(ChannelDemandLine, ChannelDemandLine.demand_id == ChannelDemand.id)
+        .filter(ChannelDemand.status == "confirmed", ChannelDemand.category == category,
+                ChannelDemandLine.issue_number == issue_number, ChannelDemandLine.sub_category == sub_category)
+        .with_for_update().first())
+    if confirmed_demand:
+        raise HTTPException(409, "该项目已有已确认机构／渠道需求，不能再确认原始报数来源；请先撤回误录需求")
 
 
 def trace_demand(db: Session, demand_id: int) -> list[dict]:
     doc = get_demand(db, demand_id)
     numbers = {l.issue_number for l in doc.lines}
-    chain = select(ChannelDemand.id, ChannelDemand.supersedes_id).where(ChannelDemand.id == doc.id).cte(recursive=True)
-    chain = chain.union_all(select(ChannelDemand.id, ChannelDemand.supersedes_id).join(chain, ChannelDemand.id == chain.c.supersedes_id))
-    ancestor_ids = set(db.execute(select(chain.c.id)).scalars())
+    ancestor_ids = _demand_ancestor_ids(db, doc.id)
     adopted = {(a.issue_number, a.category, a.sub_category): a for a in db.query(ChannelDemandAdoption).filter(ChannelDemandAdoption.issue_number.in_(numbers)).all()}
     issues = {i.issue_number: i for i in db.query(Issue).filter(Issue.issue_number.in_(numbers)).all()}
     result = []

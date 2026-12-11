@@ -223,6 +223,10 @@ def test_refund_and_cancel_endpoints_round_trip(client):
     assert cbody["commercial_status"] == "cancelled"
     assert float(cbody["refunded_amount"]) == 180.0
     assert len(cbody["refunds"]) == 2
+    payment = client.post(f"/api/orders/{oid}/payments", json={"amount": "1"})
+    assert payment.status_code == 409
+    assert "取消" in payment.json()["detail"]
+    assert client.get(f"/api/orders/{oid}").json()["payments"] == []
 
 
 def test_batch_shipping_sync_endpoints_round_trip(client):
@@ -508,15 +512,18 @@ def test_update_active_blocks_structural_fields_with_422(client):
     assert "payer_name" in r.text
 
 
-def test_update_active_allows_notes(client):
+def test_update_active_allows_notes_but_paid_amount_requires_ledger(client):
     created = client.post("/api/orders", json=_make_create_payload()).json()
-    client.post(f"/api/orders/{created['id']}/confirm")
-    r = client.put(
-        f"/api/orders/{created['id']}",
-        json={"notes": "after confirm"},
-    )
+    path = f"/api/orders/{created['id']}"
+    client.post(path + "/confirm")
+    denied = client.put(path, json={"notes": "not saved", "paid_amount": "1.00"})
+    assert denied.status_code == 422
+    assert "收款/退款流水" in denied.json()["detail"]
+    assert client.get(path).json()["notes"] == created["notes"]
+    r = client.put(path, json={"notes": "after confirm", "paid_amount": created["paid_amount"]})
     assert r.status_code == 200
     assert r.json()["notes"] == "after confirm"
+    assert r.json()["paid_amount"] == created["paid_amount"]
 
 
 def test_invoice_fields_round_trip_on_create_and_active_update(client):

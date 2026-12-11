@@ -17,9 +17,10 @@
 
 1. 先执行 `git status --short`，保留用户已有修改，不覆盖、不清理无关文件。
 2. 阅读与任务直接相关的代码和文档；不要仅凭旧截图、旧计划或单个接口推断当前行为。
-3. 功能现状优先参考 `README.md`，业务定义参考 `docs/requirements.md`，技术实现参考 `docs/technical.md`，用户流程参考 `docs/user-guide.md`。
-4. 涉及订单导入时同时查看 `docs/order-import-progress.md`；涉及性能时查看 `docs/performance-optimization-2026-08.md`；涉及人工验收时查看 `docs/manual-test-plan.md`。
-5. 先定位根因和影响范围，再做最小且完整的修改。避免顺手重构无关代码。
+3. 功能现状优先参考 `README.md`，**业务口径与联动铁律以 `docs/business-rules-canonical.md` 为最高准则**，详细需求参考 `docs/requirements.md`，技术实现参考 `docs/technical.md`，用户流程参考 `docs/user-guide.md`。
+4. **铁律冲突暂停原则**：后续任何修改需求只要与 `docs/business-rules-canonical.md` 中的已定铁律存在冲突或边界模糊，必须立即暂停执行，先向用户明确提示冲突点与影响，经用户确认后再继续。
+5. 涉及订单导入时同时查看 `docs/order-import-progress.md`；涉及性能时查看 `docs/performance-optimization-2026-08.md`；涉及人工验收时查看 `docs/manual-test-plan.md`。
+6. 先定位根因和影响范围，再做最小且完整的修改。避免顺手重构无关代码。
 
 ## 核心业务不变量
 

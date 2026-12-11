@@ -1,57 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
-from typing import List
-from app.database import get_db
-from app.models import Issue, ShippingRecord, Recipient
-from app.schemas.shipping import ShippingRecordOut, ShippingDataUpdate
-from app.services.shipping_service import generate_shipping_records
+"""旧单期发货 API 已封存，仅保留迁移提示。"""
 
-router = APIRouter(prefix="/api/issues/{issue_id}/shipping", tags=["shipping"])
+from fastapi import APIRouter, HTTPException, status
+
+router = APIRouter(prefix="/api/issues/{issue_id}/shipping", include_in_schema=False)
+_RETIRED_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
 
 
-def _to_out(record: ShippingRecord, db: Session) -> ShippingRecordOut:
-    recipient = db.query(Recipient).filter(Recipient.id == record.recipient_id).first()
-    return ShippingRecordOut(
-        id=record.id,
-        issue_id=record.issue_id,
-        recipient_id=record.recipient_id,
-        recipient_name=recipient.name if recipient else "",
-        recipient_address=recipient.address if recipient else None,
-        recipient_phone=recipient.phone if recipient else None,
-        recipient_type=recipient.type.value if recipient else "",
-        quantity=record.quantity,
-        status=record.status,
+@router.api_route("", methods=_RETIRED_METHODS)
+@router.api_route("/{legacy_path:path}", methods=_RETIRED_METHODS)
+async def legacy_shipping_gone() -> None:
+    """拒绝旧发货接口的访问，包括会自动生成旧发货记录的 GET。"""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="旧版发货接口已下线，请使用新版快递管理（/api/shipping-details）或订单管理（/api/orders）。",
     )
-
-
-@router.get("", response_model=List[ShippingRecordOut])
-def get_shipping(issue_id: int, db: Session = Depends(get_db)):
-    issue = db.query(Issue).filter(Issue.id == issue_id).first()
-    if not issue:
-        raise HTTPException(status_code=404, detail="刊期不存在")
-
-    records = db.query(ShippingRecord).filter(ShippingRecord.issue_id == issue_id).all()
-    if not records:
-        records = generate_shipping_records(issue_id, db)
-
-    return [_to_out(r, db) for r in records]
-
-
-@router.put("")
-def update_shipping(issue_id: int, data: ShippingDataUpdate, db: Session = Depends(get_db)):
-    for item in data.records:
-        record = (
-            db.query(ShippingRecord)
-            .filter(ShippingRecord.issue_id == issue_id, ShippingRecord.recipient_id == item.recipient_id)
-            .first()
-        )
-        if record:
-            record.quantity = item.quantity
-    db.commit()
-    return {"message": "Shipping records updated"}
-
-
-@router.post("/regenerate", response_model=List[ShippingRecordOut])
-def regenerate_shipping(issue_id: int, db: Session = Depends(get_db)):
-    records = generate_shipping_records(issue_id, db)
-    return [_to_out(r, db) for r in records]

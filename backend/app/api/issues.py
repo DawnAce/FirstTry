@@ -7,7 +7,10 @@ from app.auth import require_admin, get_current_user
 from app.models import Issue, ShippingDetail, ShippingDetailSourceType, User
 from app.models.report_revision import ReportRevision
 from app.schemas.issue import IssueCreate, IssueOut, IssueUpdate, NextIssueInfo
-from app.services.issue_service import build_issue_out, get_issue_out, get_next_issue_info, get_available_issues, create_issue_with_data, list_issue_outs
+from app.services.issue_service import (
+    IssueAlreadyExistsError, build_issue_out, create_issue_with_data,
+    get_available_issues, get_issue_out, get_next_issue_info, list_issue_outs,
+)
 from app.services.operation_log_service import record_operation
 
 router = APIRouter(prefix="/api/issues", tags=["issues"])
@@ -38,20 +41,27 @@ def create_issue(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    existing = db.query(Issue).filter(Issue.issue_number == data.issue_number).first()
-    if existing:
-        raise HTTPException(status_code=409, detail=f"刊期 {data.issue_number} 已存在")
-    result = create_issue_with_data(db, data.issue_number, data.publish_date, data.notes)
-    record_operation(
-        db,
-        user=user,
-        table_name="issues",
-        record_id=result.id,
-        record_name=f"第{data.issue_number}期",
-        action="create_issue",
-        issue_number=data.issue_number,
-    )
-    db.commit()
+    """按正式刊期表建期，草稿与审计一次提交。"""
+    try:
+        try:
+            result = create_issue_with_data(db, data.issue_number, data.publish_date, data.notes)
+        except IssueAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        record_operation(
+            db,
+            user=user,
+            table_name="issues",
+            record_id=result.id,
+            record_name=f"第{data.issue_number}期",
+            action="create_issue",
+            issue_number=data.issue_number,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     invalidate_dashboard_cache()
     return build_issue_out(db, result)
 

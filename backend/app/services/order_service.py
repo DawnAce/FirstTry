@@ -53,6 +53,7 @@ from app.models import (
     PostalDelivery,
     PublicationSchedule,
     Refund,
+    ShippingDeferral,
     ShippingDetail,
 )
 from app.models.fulfillment_target import TargetStatus, ShippingChannel
@@ -76,6 +77,7 @@ from app.schemas.order import (
 )
 from app.services.expected_issues_calculator import compute_expected_issues
 from app.services.order_code_service import generate_order_code
+from app.services.order_delivery_policy import has_actual_shipment
 from app.services.order_event_logger import log_event
 from app.services.order_pricing_service import build_pricing_preview
 from app.services.order_subscription_coverage import validate_start_selection
@@ -104,7 +106,6 @@ ACTIVE_EDITABLE_FIELDS = frozenset(
         "source_platform",
         "source_store",
         "total_amount",
-        "paid_amount",
     }
 )
 
@@ -681,6 +682,13 @@ def confirm_order(
     return order
 
 
+def _get_order_for_update(db: Session, order_id: int) -> Order:
+    order = db.query(Order).filter(Order.id == order_id).populate_existing().with_for_update().first()
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"订单 {order_id} 不存在")
+    return order
+
+
 @serialized_identity
 def update_order(
     db: Session,
@@ -693,13 +701,16 @@ def update_order(
     The diff is recorded in the ``modified`` event payload so the audit
     log shows exactly what changed. Voided orders cannot be updated.
     """
-    order = db.query(Order).filter(Order.id == order_id).first()
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"订单 {order_id} 不存在")
+    order = _get_order_for_update(db, order_id)
     if order.status == OrderStatus.void:
         raise HTTPException(status_code=409, detail="已作废的订单无法修改")
 
     update_dict = data.model_dump(exclude_unset=True)
+    is_active = order.status == OrderStatus.active
+    if is_active and "paid_amount" in update_dict:
+        if update_dict.pop("paid_amount") != order.paid_amount:
+            raise HTTPException(status_code=422, detail="生效订单不能直接修改已付金额，请通过收款/退款流水操作")
+
     if {"source_platform", "source_store", "external_order_no"} & update_dict.keys():
         platform, store = normalize_source(update_dict.get("source_platform", order.source_platform),
                                            update_dict.get("source_store", order.source_store), validate=True)
@@ -713,8 +724,6 @@ def update_order(
             if db.query(OrderSourceLink.id).filter_by(order_id=order.id, active=1).first():
                 raise HTTPException(409, "订单已关联来源交易，不能直接改写交易身份，请先在来源交易核对关联")
         update_dict.update(source_platform=platform, source_store=store)
-
-    is_active = order.status == OrderStatus.active
 
     diff: dict = {}
     items_update = update_dict.pop("items_update", None)
@@ -772,31 +781,34 @@ def _orphan_order_generated_details(
     *,
     order_item_id: Optional[int] = None,
     from_issue: Optional[int] = None,
-) -> int:
-    """Mark this order's ``order_generated`` shipping_details as ``orphaned``.
-
-    Stops the rows being exported / shipped. Returns the number of rows touched
-    (already-orphaned rows are skipped). Manual rows (``order_id`` NULL or
-    ``source_type=manual``) are never touched — they aren't owned by this order.
-
-    Optional scope (used by partial refunds):
-    * ``order_item_id`` — only that item's rows (退某条明细).
-    * ``from_issue``    — only issues ``>= from_issue`` (订阅从某期起停发).
-    No scope → all of the order's generated rows (void / full refund / cancel).
-    """
-    q = db.query(ShippingDetail).filter(
+) -> tuple[int, int]:
+    """停发未寄明细并取消相应待合寄记录，返回各自处理条数；实发历史不动。"""
+    scope = [
         ShippingDetail.order_id == order_id,
         ShippingDetail.source_type == ShippingDetailSourceType.order_generated,
-        ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned,
-    )
+    ]
     if order_item_id is not None:
-        q = q.filter(ShippingDetail.order_item_id == order_item_id)
+        scope.append(ShippingDetail.order_item_id == order_item_id)
     if from_issue is not None:
-        q = q.filter(ShippingDetail.issue_number >= from_issue)
-    rows = q.all()
+        scope.append(ShippingDetail.issue_number >= from_issue)
+    rows = (db.query(ShippingDetail).filter(
+        *scope, ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned,
+    ).order_by(ShippingDetail.id).populate_existing().with_for_update().all())
+    orphaned_count = 0
     for row in rows:
+        if has_actual_shipment(row):
+            continue
         row.sync_status = ShippingDetailSyncStatus.orphaned
-    return len(rows)
+        orphaned_count += 1
+
+    # 已寄过一部分或原先就已孤儿的明细也可能残留尚未执行的合寄记录。
+    deferrals = (db.query(ShippingDeferral)
+        .join(ShippingDetail, ShippingDetail.id == ShippingDeferral.shipping_detail_id)
+        .filter(*scope, ShippingDeferral.status == "pending")
+        .order_by(ShippingDeferral.id).populate_existing().with_for_update().all())
+    for deferral in deferrals:
+        deferral.status = "cancelled"
+    return orphaned_count, len(deferrals)
 
 
 def void_order(
@@ -805,26 +817,22 @@ def void_order(
     reason: str,
     operator_id: Optional[int] = None,
 ) -> Order:
-    """Mark order ``void``, orphan its generated shipping details, log it.
-
-    Voiding an order that already produced ``order_generated`` 发货明细 must
-    retract those rows, otherwise the courier export would still ship a
-    cancelled order. The rows are flipped to ``orphaned`` (not deleted) so the
-    audit trail and any manual edits survive; the ZTO export filters them out.
-    """
-    order = db.query(Order).filter(Order.id == order_id).first()
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"订单 {order_id} 不存在")
+    """Mark the order void, stop unshipped details and retain shipment history."""
+    order = _get_order_for_update(db, order_id)
     if order.status == OrderStatus.void:
         raise HTTPException(status_code=409, detail="订单已作废")
 
     order.status = OrderStatus.void
-    orphaned_count = _orphan_order_generated_details(db, order_id)
+    orphaned_count, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
     log_event(
         db,
         order_id=order.id,
         event_type=OrderEventType.voided,
-        payload={"reason": reason, "orphaned_shipping_details": orphaned_count},
+        payload={
+            "reason": reason,
+            "orphaned_shipping_details": orphaned_count,
+            "cancelled_shipping_deferrals": cancelled_deferrals,
+        },
         operator_id=operator_id,
     )
     db.commit()
@@ -937,16 +945,12 @@ def refund_order(
     delivery (orphans the matching ``order_generated`` shipping rows). Refund is
     a commercial event — it never touches the internal ``OrderStatus``.
 
-    Scope (covers all three partial-refund shapes):
-    * no scope                  → money-only, delivery unchanged
-    * ``order_item_id``         → orphan that item's future generated rows
-    * ``stop_from_issue``       → orphan that scope from the given issue onward
-    A refund whose cumulative total reaches ``paid_amount`` becomes a full refund
-    (``commercial_status=refunded``) and stops ALL delivery.
+    Scope: no scope is money-only; ``order_item_id`` limits the stop to one
+    item, and ``stop_from_issue`` sets the first stopped issue (inclusive).
+    Once cumulative refunds reach ``paid_amount`` (``commercial_status=refunded``),
+    all unshipped delivery stops regardless of the scope of the final refund.
     """
-    order = db.query(Order).filter(Order.id == order_id).first()
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"订单 {order_id} 不存在")
+    order = _get_order_for_update(db, order_id)
     if order.status == OrderStatus.void:
         raise HTTPException(status_code=409, detail="已作废的订单无法退款")
 
@@ -988,13 +992,13 @@ def refund_order(
     )
 
     if is_full:
-        orphaned = _orphan_order_generated_details(db, order_id)
+        orphaned, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
     elif order_item_id is not None or stop_from_issue is not None:
-        orphaned = _orphan_order_generated_details(
+        orphaned, cancelled_deferrals = _orphan_order_generated_details(
             db, order_id, order_item_id=order_item_id, from_issue=stop_from_issue
         )
     else:
-        orphaned = 0  # 纯退钱、履约不变
+        orphaned = cancelled_deferrals = 0  # 纯退钱、履约不变
 
     log_event(
         db,
@@ -1007,6 +1011,7 @@ def refund_order(
             "is_full": is_full,
             "refunded_amount_total": str(order.refunded_amount),
             "orphaned_shipping_details": orphaned,
+            "cancelled_shipping_deferrals": cancelled_deferrals,
             "reason": reason,
         },
         operator_id=operator_id,
@@ -1025,14 +1030,12 @@ def cancel_order(
     operator_id: Optional[int] = None,
 ) -> Order:
     """Cancel an order: mark ``commercial_status=cancelled``, record a full refund
-    of the outstanding paid amount (实付 − 已退), and stop ALL delivery.
+    of the outstanding paid amount (实付 − 已退), and stop unshipped delivery.
 
     Like refund, cancel is a commercial event — the internal ``OrderStatus`` stays
     as-is (use ``void`` for "this order shouldn't exist").
     """
-    order = db.query(Order).filter(Order.id == order_id).first()
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"订单 {order_id} 不存在")
+    order = _get_order_for_update(db, order_id)
     if order.status == OrderStatus.void:
         raise HTTPException(status_code=409, detail="已作废的订单无法取消")
     if order.commercial_status == OrderCommercialStatus.cancelled:
@@ -1057,7 +1060,7 @@ def cancel_order(
         order.refunded_amount = already + refund_amount
 
     order.commercial_status = OrderCommercialStatus.cancelled
-    orphaned = _orphan_order_generated_details(db, order_id)
+    orphaned, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
     log_event(
         db,
         order_id=order.id,
@@ -1066,6 +1069,7 @@ def cancel_order(
             "reason": reason,
             "refund_amount": str(refund_amount),
             "orphaned_shipping_details": orphaned,
+            "cancelled_shipping_deferrals": cancelled_deferrals,
         },
         operator_id=operator_id,
     )
@@ -1089,11 +1093,11 @@ def record_payment(
     收款是商业事件，不动内部 ``OrderStatus``。允许超付应收（预付/定金/应收后调），
     不硬拦；欠款按 max(0, 应收 − 实付) 展示。
     """
-    order = db.query(Order).filter(Order.id == order_id).first()
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"订单 {order_id} 不存在")
+    order = _get_order_for_update(db, order_id)
     if order.status == OrderStatus.void:
         raise HTTPException(status_code=409, detail="已作废的订单无法收款")
+    if order.commercial_status == OrderCommercialStatus.cancelled:
+        raise HTTPException(status_code=409, detail="已取消的订单无法收款")
 
     amount = _as_money(amount)
     if amount <= 0:

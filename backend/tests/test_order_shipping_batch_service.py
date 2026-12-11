@@ -16,6 +16,7 @@ os.environ.setdefault("MYSQL_DATABASE", "test")
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -30,6 +31,8 @@ from app.models import (
     IssueStatus,
     Order,
     OrderEntryMethod,
+    OrderEvent,
+    OrderEventType,
     OrderItem,
     OrderStatus,
     Publication,
@@ -286,6 +289,26 @@ def test_apply_all_issues_reports_issues_without_calendar_row(db):
     assert summary.issues_total == 1  # 只有 2655 可同步
     assert summary.issues_synced == 1
     assert summary.issues_no_calendar == [2660]
+
+
+@pytest.mark.parametrize("mode", ["issue", "order"])
+def test_batch_does_not_count_a_rolled_back_sync_as_created(db, monkeypatch, mode):
+    _seed_issue(db, 2655, date(2026, 6, 1))
+    order, _, _ = _mk_order(db, "ORD-SYNTHETIC")
+
+    def reject_commit():
+        raise IntegrityError("synthetic commit conflict", {}, RuntimeError("uq_shipping_detail_order_target_issue"))
+
+    monkeypatch.setattr(db, "commit", reject_commit)
+    if mode == "issue":
+        result = apply_all_for_issue(db, 2655, operator_id=None)
+        assert result.orders_applied == 0
+    else:
+        result = apply_all_issues_for_order(db, order.id, operator_id=None)
+        assert result.issues_synced == 0
+    assert result.rows_created == result.rows_updated == 0
+    assert db.query(ShippingDetail).count() == 0
+    assert db.query(OrderEvent).filter_by(event_type=OrderEventType.synced_to_shipping).count() == 0
 
 
 # --- 已发货回写 + 对账 -------------------------------------------------------

@@ -4,8 +4,8 @@
 
 * 投递单位：省→集订分送映射，**北京兜底**（查不到本省专属单位即归「北京集订分送」）。
 * 编号：订报无天然编号 → 年内流水自增（max 现有数字编号 +1）。
-* 幂等：同一订户原位更新，保留 ``PostalDelivery.id / delivery_no``；新版已移除的订户
-  只归档不物理删除，避免工单外键被 ``SET NULL``。
+* 幂等：同批次仍可维护的订户原位更新，保留 ``PostalDelivery.id / delivery_no``；新版
+  已移除的订户只归档。已经截断或归档的历史不由名单重传恢复。
 """
 
 import re
@@ -124,23 +124,35 @@ def sync_version_to_postal(db: Session, version: SubscriptionImportVersion, oper
         db.query(PostalDelivery)
         .filter(PostalDelivery.subscription_batch_id == batch.id)
         .order_by(PostalDelivery.id)
+        .populate_existing()
         .with_for_update()
         .all()
     )
     old_by_key = defaultdict(deque)
-    for d in old:
-        old_by_key[_record_key(d.recipient_name, d.recipient_phone)].append(d)
-        # 默认归档；当前版本匹配到时由 _apply_record 恢复为有效。
-        d.is_archived = True
+    protected_keys: set[tuple[str, str]] = set()
+    for delivery in old:
+        key = _record_key(delivery.recipient_name, delivery.recipient_phone)
+        # 来源交易转投会归档未开始台账、截断已开始台账；人工停投也可能直接缩短。
+        # 旧归档没有原因字段，不能安全推定可恢复；仅同一批次内应用这一保护。
+        if delivery.is_archived or (delivery.coverage_end_date is not None and delivery.coverage_end_date < coverage_end):
+            protected_keys.add(key)
+        else:
+            old_by_key[key].append(delivery)
 
     dist_cache = _distribution_map(db)
     seq = _next_delivery_no(db, year)
     created = 0
     updated = 0
+    skipped_protected = 0
+    matched_ids: set[int] = set()
     for rec in version.records:
         if rec.excluded:
             continue
-        candidates = old_by_key.get(_record_key(rec.name, rec.phone))
+        key = _record_key(rec.name, rec.phone)
+        if key in protected_keys:
+            skipped_protected += 1
+            continue
+        candidates = old_by_key.get(key)
         delivery = candidates.popleft() if candidates else None
         if delivery is None:
             delivery = PostalDelivery(
@@ -152,6 +164,7 @@ def sync_version_to_postal(db: Session, version: SubscriptionImportVersion, oper
             seq += 1
             created += 1
         else:
+            matched_ids.add(delivery.id)
             updated += 1
         _apply_record(
             delivery,
@@ -163,12 +176,19 @@ def sync_version_to_postal(db: Session, version: SubscriptionImportVersion, oper
             distribution_unit_id=resolve_distribution_unit(db, rec.province, dist_cache),
         )
 
+    for delivery in old:
+        if delivery.id not in matched_ids and _record_key(delivery.recipient_name, delivery.recipient_phone) not in protected_keys:
+            delivery.is_archived = True
+
     # skipped_sent 恒为 0：月度批次冻结层已移除，保留字段仅为响应结构兼容。
-    archived = sum(1 for d in old if d.is_archived)
-    return {
+    result = {
         "created": created,
         "updated": updated,
-        "archived": archived,
+        "archived": sum(1 for delivery in old if delivery.is_archived),
         "replaced": len(old),  # 兼容既有调用方：本次处理的上一版记录数。
         "skipped_sent": 0,
     }
+    if skipped_protected:
+        result["skipped_protected"] = skipped_protected
+        result["warnings"] = [f"本批次有 {skipped_protected} 条台账已转投、停投或归档，未被重传名单覆盖。"]
+    return result

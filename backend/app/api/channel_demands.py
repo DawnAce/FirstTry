@@ -9,7 +9,10 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app.auth import get_current_user, require_mutation_permission
 from app.database import get_db
 from app.models import ChannelDemand, ChannelDemandAttachment, User
-from app.schemas.channel_demand import AnnualPricingOut, DemandOptionsOut, DemandTraceOut, DemandIn, DemandListOut, DemandOut, DemandVersionIn, PrintApplyIn, PrintPreviewOut
+from app.schemas.channel_demand import (
+    AnnualPricingOut, DemandIn, DemandListOut, DemandOptionsOut, DemandOut,
+    DemandTraceOut, DemandVersionIn, DemandWithdrawIn, PrintApplyIn, PrintPreviewOut,
+)
 from app.services import attachment_service
 from app.services import channel_demand_service as service
 from app.services.operation_log_service import record_operation
@@ -79,6 +82,12 @@ def update(demand_id: int, body: DemandIn, db: Session = Depends(get_db), user: 
 def confirm(demand_id: int, body: DemandVersionIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """人工核对当前版本；已核对部分生效，待定项持续阻断印数采用。"""
     return service.output(service.confirm_demand(db, demand_id, body.version, body.reviewed, user))
+
+
+@router.post('/{demand_id}/withdraw', response_model=DemandOut)
+def withdraw(demand_id: int, body: DemandWithdrawIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """撤回未被锁定报数采用的需求，保留原单、凭证和操作审计。"""
+    return service.output(service.withdraw_demand(db, demand_id, body.version, body.reason, user))
 
 
 @router.post('/{demand_id}/revise', response_model=DemandOut, status_code=201)

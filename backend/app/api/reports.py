@@ -29,22 +29,16 @@ from app.schemas.report import (
     TempPrintDetailOut,
 )
 from app.auth import get_current_user, require_admin
+from app.services.excel_service import shipping_plan_total, valid_shipping_plan_row
+from app.services.issue_service import PRINT_TOTAL_EXCLUDED_SUBS
 from app.services.report_destination_service import DESTINATION_ZTO, resolve_report_destination
 from app.services.operation_log_service import record_operation
-from app.services.report_source_service import get_report_source_mismatches
+from app.services.report_source_service import PREPRESS_ACTIONS
 from app.services.report_source_ocr import CHANNEL_LABELS
 from app.services.shipping_suspension_service import sync_plan_status_adjustment
 from app.cache import invalidate_overview_cache
 
 router = APIRouter(prefix="/api/issues/{issue_id}/report", tags=["reports"])
-
-_REPORT_TOTAL_EXCLUDED_SUB_CATEGORIES = {
-    '临时加印_自留',
-    '营报传媒加印',
-    '财经中心加印',
-    '中经未来',
-    '产经中心加印',
-}
 
 _SHIPPING_DETAIL_COPY_FIELDS = [
     "sheet_name", "channel", "sub_channel", "transport", "frequency",
@@ -52,6 +46,18 @@ _SHIPPING_DETAIL_COPY_FIELDS = [
     "notes", "extra_info", "station_name", "station_hall",
     "contact_person", "seq_number", "period_count", "company",
 ]
+
+
+def _lock_report_issue(db: Session, issue_id: int) -> Issue:
+    issue = db.query(Issue).filter(Issue.id == issue_id).with_for_update().populate_existing().first()
+    if not issue:
+        raise HTTPException(status_code=404, detail="刊期不存在")
+    return issue
+
+
+def _locked_report_entries(db: Session, issue_id: int) -> list[ReportEntry]:
+    return (db.query(ReportEntry).filter(ReportEntry.issue_id == issue_id)
+        .with_for_update().populate_existing().all())
 
 
 def _apply_report_updates(
@@ -82,18 +88,14 @@ def _copy_previous_shipping_details_for_confirm(
     issue: Issue,
     user: User,
 ) -> int:
-    reusable_plan_source = or_(
-        ShippingDetail.source_type.is_(None),
-        ShippingDetail.source_type.notin_((
-            ShippingDetailSourceType.complaint_makeup,
-            ShippingDetailSourceType.recurring_generated,
-        )),
-    )
-    db.query(Issue.id).filter(Issue.id == issue.id).with_for_update().first()
+    # The caller already holds the period lock. Fixed recipients alone do not
+    # constitute an initialized plan.
+    reusable_plan_source = ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.recurring_generated)
     locked_existing_ids = (
         db.query(ShippingDetail.id)
         .filter(
             ShippingDetail.issue_number == issue.issue_number,
+            valid_shipping_plan_row(),
             reusable_plan_source,
         )
         .with_for_update()
@@ -115,7 +117,12 @@ def _copy_previous_shipping_details_for_confirm(
         db.query(ShippingDetail)
         .filter(
             ShippingDetail.issue_number == previous_issue.issue_number,
+            valid_shipping_plan_row(),
             reusable_plan_source,
+            # Order rows must follow order fulfillment boundaries in the new
+            # period, never turn into unlinked manual copies.
+            ShippingDetail.order_id.is_(None),
+            ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.order_generated),
         )
         .order_by(ShippingDetail.id)
         .all()
@@ -168,7 +175,7 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
         select(func.coalesce(func.sum(ShippingDetail.quantity), 0))
         .where(
             ShippingDetail.issue_number == Issue.issue_number,
-            ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
+            valid_shipping_plan_row(),
         )
         .correlate(Issue)
         .scalar_subquery()
@@ -204,7 +211,7 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
         .all()
     )
     # Exclude sub-allocations and deprecated department extras from total
-    excluded = _REPORT_TOTAL_EXCLUDED_SUB_CATEGORIES
+    excluded = PRINT_TOTAL_EXCLUDED_SUBS
     total = sum(e.value for e in entries if e.sub_category not in excluded)
     destination_totals: dict[str, int] = {}
     for e in entries:
@@ -264,6 +271,7 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
             ShippingFulfillmentAdjustment.adjustment_type == "no_shipment_required",
             ShippingDetail.status == "停发",
             ShippingDetail.shipping_requirement == "tracking_required",
+            valid_shipping_plan_row(),
         )
         .scalar()
         or 0
@@ -326,14 +334,11 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
 
 @router.put("")
 def update_report(issue_id: int, data: ReportDataUpdate, db: Session = Depends(get_db)):
-    issue = db.query(Issue).filter(Issue.id == issue_id).first()
-    if not issue:
-        raise HTTPException(status_code=404, detail="刊期不存在")
-
-    if issue.status == IssueStatus.confirmed:
+    issue = _lock_report_issue(db, issue_id)
+    if issue.status != IssueStatus.draft:
         raise HTTPException(status_code=403, detail="报数已确认，如需修改请先作废")
 
-    entries = db.query(ReportEntry).filter(ReportEntry.issue_id == issue_id).all()
+    entries = _locked_report_entries(db, issue_id)
     _apply_report_updates(entries, data)
     if _normalize_zero_temp_print(entries):
         db.query(TempPrintDetail).filter(TempPrintDetail.issue_id == issue_id).delete(
@@ -352,52 +357,66 @@ def confirm_report(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    issue = db.query(Issue).filter(Issue.id == issue_id).with_for_update().first()
-    if not issue:
-        raise HTTPException(status_code=404, detail="刊期不存在")
+    """锁内校验草稿、印数与来源，通过后再写报数和快照。"""
+    issue = _lock_report_issue(db, issue_id)
+    if issue.status != IssueStatus.draft:
+        raise HTTPException(status_code=409, detail="报数已确认，如需修改请先作废重开")
 
-    # Validation
-    entries = db.query(ReportEntry).filter(ReportEntry.issue_id == issue_id).all()
-    if data is not None:
-        _apply_report_updates(entries, data)
-    if _normalize_zero_temp_print(entries):
-        db.query(TempPrintDetail).filter(TempPrintDetail.issue_id == issue_id).delete(
-            synchronize_session=False
-        )
-    errors = []
-    for e in entries:
-        if e.is_variable and e.value is None:
-            errors.append({"field": f"{e.category}/{e.sub_category}", "message": "必填变动项为空", "level": "error"})
-        if e.value is not None and e.value < 0:
-            errors.append({"field": f"{e.category}/{e.sub_category}", "message": "数值不能为负数", "level": "error"})
+    entries = _locked_report_entries(db, issue_id)
+    values = {(entry.category, entry.sub_category): entry.value for entry in entries}
+    errors: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for submitted in data.entries if data is not None else ():
+        key = (submitted.category, submitted.sub_category)
+        if key not in values or key in seen:
+            errors.append({"field": "/".join(key), "message": "报数分项不存在或重复", "level": "error"})
+            continue
+        seen.add(key)
+        values[key] = submitted.value
+    for entry in entries:
+        key = (entry.category, entry.sub_category)
+        value = values[key]
+        if entry.is_variable and value is None:
+            errors.append({"field": "/".join(key), "message": "必填变动项为空", "level": "error"})
+        if value is not None and value < 0:
+            errors.append({"field": "/".join(key), "message": "数值不能为负数", "level": "error"})
+    if sum(value or 0 for (_, sub), value in values.items() if sub not in PRINT_TOTAL_EXCLUDED_SUBS) <= 0:
+        errors.append({"field": "总印数", "message": "总印数必须大于 0", "level": "error"})
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
 
-    for mismatch in get_report_source_mismatches(
-        db,
-        issue_number=issue.issue_number,
-        entries=entries,
-    ):
-        category = str(mismatch["category"])
-        sub_category = str(mismatch["sub_category"])
+    temp_key = ("social_use", "临时加印")
+    temp_self_key = ("social_use", "临时加印_自留")
+    clear_temp_details = temp_key in values and not values[temp_key]
+    if clear_temp_details and temp_self_key in values:
+        values[temp_self_key] = 0
+
+    # Use a current read: a legacy source may have been confirmed while this
+    # transaction waited for the issue row, after authentication read the DB.
+    source_items = (db.query(ReportSourceItem).filter(ReportSourceItem.issue_number == issue.issue_number)
+        .with_for_update().populate_existing().all())
+    source_totals: dict[tuple[str, str], int] = {}
+    for source in source_items:
+        if source.effect_status != "active":
+            continue
+        if source.source_status != "confirmed":
+            label = source.source_label or f"{source.category}/{source.sub_category}"
+            message = "渠道数据仍待确认" if source.source_status == "channel_pending" else "来源识别仍待核对"
+            errors.append({"field": label, "message": message, "level": "error"})
+        elif source.source_action in PREPRESS_ACTIONS:
+            key = (source.category, source.sub_category)
+            source_totals[key] = source_totals.get(key, 0) + source.print_delta
+    for (category, sub_category), source_value in sorted(source_totals.items()):
+        report_value = values.get((category, sub_category))
+        if report_value == source_value:
+            continue
         channel_label = CHANNEL_LABELS.get(category, category)
-        report_value = mismatch["report_value"]
         report_value_label = f"{report_value} 份" if report_value is not None else "缺少对应项目"
         errors.append({
             "field": f"{channel_label}/{sub_category}",
-            "message": (
-                f"来源确认值为 {mismatch['source_value']} 份，"
-                f"当前印数为 {report_value_label}，请核对"
-            ),
+            "message": f"来源确认值为 {source_value} 份，当前印数为 {report_value_label}，请核对",
             "level": "error",
         })
-
-    pending_sources = (
-        db.query(ReportSourceItem)
-        .filter(
-            ReportSourceItem.issue_number == issue.issue_number,
-            ReportSourceItem.source_status != "confirmed",
-        )
-        .all()
-    )
     # A cross-issue document can stay globally "reviewed" while the current
     # issue is already confirmed. Only an upload anchored here with no mapping
     # for this issue is still an unresolved document-level blocker.
@@ -410,10 +429,6 @@ def confirm_report(
         )
         .all()
     )
-    for source in pending_sources:
-        label = source.source_label or f"{source.category}/{source.sub_category}"
-        message = "渠道数据仍待确认" if source.source_status == "channel_pending" else "来源识别仍待核对"
-        errors.append({"field": label, "message": message, "level": "error"})
     for document in unmapped_source_documents:
         errors.append({
             "field": document.display_name,
@@ -422,28 +437,23 @@ def confirm_report(
         })
 
     from app.services.channel_demand_service import print_confirmation_errors
-    errors.extend(print_confirmation_errors(db, issue))
+    errors.extend(print_confirmation_errors(db, issue, report_values=values))
     if errors:
         raise HTTPException(status_code=422, detail=errors)
 
+    for entry in entries:
+        entry.value = values[(entry.category, entry.sub_category)]
+    if clear_temp_details:
+        db.query(TempPrintDetail).filter(TempPrintDetail.issue_id == issue_id).delete(synchronize_session=False)
     shipping_details_copied = _copy_previous_shipping_details_for_confirm(db, issue, user)
     db.flush()
 
     zt_report_total = sum(
-        e.value for e in entries
-        if e.sub_category not in _REPORT_TOTAL_EXCLUDED_SUB_CATEGORIES
+        e.value or 0 for e in entries
+        if e.sub_category not in PRINT_TOTAL_EXCLUDED_SUBS
         and resolve_report_destination(e.category, e.sub_category, e.destination) == DESTINATION_ZTO
     )
-    # MySQL returns Decimal for SUM even though quantity is an integer column.
-    # Normalize before writing the value into the JSON operation log.
-    zt_shipping_total = int((
-        db.query(func.coalesce(func.sum(ShippingDetail.quantity), 0))
-        .filter(
-            ShippingDetail.issue_number == issue.issue_number,
-            ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
-        )
-        .scalar()
-    ) or 0)
+    zt_shipping_total = shipping_plan_total(db, issue.issue_number, lock=True)
 
     db.add(
         IssueAuditSnapshot(
@@ -471,10 +481,12 @@ def confirm_report(
             "delta": zt_report_total - zt_shipping_total,
         },
     )
+    issue_number = issue.issue_number
     db.commit()
+    invalidate_overview_cache()
     result = {
         "message": "Report confirmed",
-        "issue_number": issue.issue_number,
+        "issue_number": issue_number,
         "shipping_details_copied": shipping_details_copied,
         "zt_report_total": zt_report_total,
         "zt_shipping_total": zt_shipping_total,
@@ -495,15 +507,12 @@ def revoke_report(
     user: User = Depends(require_admin),
 ):
     """作废当前确认，记录快照，恢复为draft状态。仅管理员可操作。"""
-    issue = db.query(Issue).filter(Issue.id == issue_id).first()
-    if not issue:
-        raise HTTPException(status_code=404, detail="刊期不存在")
-
+    issue = _lock_report_issue(db, issue_id)
     if issue.status != IssueStatus.confirmed:
         raise HTTPException(status_code=400, detail="该期尚未确认，无需作废")
 
     # Get current entries as snapshot
-    entries = db.query(ReportEntry).filter(ReportEntry.issue_id == issue_id).all()
+    entries = _locked_report_entries(db, issue_id)
     snapshot = [
         {"category": e.category, "sub_category": e.sub_category, "value": e.value}
         for e in entries
@@ -514,7 +523,7 @@ def revoke_report(
         db.query(ReportRevision)
         .filter(ReportRevision.issue_id == issue_id)
         .order_by(desc(ReportRevision.revision_number))
-        .first()
+        .with_for_update().populate_existing().first()
     )
     rev_number = (last_rev.revision_number + 1) if last_rev else 1
 
@@ -542,6 +551,7 @@ def revoke_report(
         changes={"revision_number": rev_number, "reason": reason},
     )
     db.commit()
+    invalidate_overview_cache()
 
     return {"message": "报数已作废", "revision_number": rev_number}
 
@@ -592,11 +602,8 @@ def update_temp_print_details(
     db: Session = Depends(get_db),
 ):
     """替换临时加印归属明细，并同步更新临时加印_自留条目。"""
-    issue = db.query(Issue).filter(Issue.id == issue_id).first()
-    if not issue:
-        raise HTTPException(status_code=404, detail="刊期不存在")
-
-    if issue.status == IssueStatus.confirmed:
+    issue = _lock_report_issue(db, issue_id)
+    if issue.status != IssueStatus.draft:
         raise HTTPException(status_code=403, detail="报数已确认，如需修改请先作废")
 
     # Delete existing details

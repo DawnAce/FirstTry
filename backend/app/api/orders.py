@@ -352,7 +352,7 @@ def apply_shipping_sync(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Apply order-generated shipping detail changes for one issue."""
+    """Apply the locked synchronization plan for one issue and return the resulting preview."""
     return apply_order_shipping_sync(
         db,
         order_id,
@@ -462,7 +462,7 @@ def update_order(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Patch editable fields. Active orders are restricted to a whitelist."""
+    """Patch editable fields; an active order's paid amount can only change through the ledger."""
     order = order_service.update_order(db, order_id, data, operator_id=user.id)
     # update_order returns the bare Order; re-load with eager fields for the response.
     fresh = order_service.get_order_detail(db, order.id)
@@ -539,7 +539,7 @@ def cancel_order(
     user: User = Depends(require_admin),
 ):
     """Cancel the order: mark cancelled, record a full refund of the outstanding
-    paid amount, and stop all delivery."""
+    paid amount, stop unshipped delivery and retain actual shipment history."""
     order = order_service.cancel_order(
         db, order_id, reason=payload.reason, operator_id=user.id
     )
@@ -554,7 +554,7 @@ def record_order_payment(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """记一笔收款（到账）：建收款流水 + 累加实付金额。"""
+    """记一笔收款（到账）：建收款流水并累加实付金额；已取消或作废的订单不能收款。"""
     order = order_service.record_payment(
         db,
         order_id,

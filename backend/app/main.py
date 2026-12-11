@@ -112,8 +112,9 @@ app.add_middleware(
 app.include_router(schedule_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(issues_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(reports_router, dependencies=[Depends(require_mutation_permission)])
-app.include_router(recipients_router, dependencies=[Depends(require_mutation_permission)])
-app.include_router(shipping_router, dependencies=[Depends(require_mutation_permission)])
+# 已封存：只返回 410 迁移提示，无需鉴权或数据库查询。
+app.include_router(recipients_router)
+app.include_router(shipping_router)
 app.include_router(exports_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(templates_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(auth_router)

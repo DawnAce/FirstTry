@@ -94,7 +94,7 @@ def client():
         Base.metadata.drop_all(bind=engine)
 
 
-def _order(db, *, invoice_required=False, refunded=0, total=100, code=None, invoice_email=None):
+def _order(db, *, invoice_required=False, total=100, code=None, invoice_email=None):
     o = Order(
         order_date=date(2026, 6, 1),
         entry_method=OrderEntryMethod.excel_import,
@@ -102,7 +102,6 @@ def _order(db, *, invoice_required=False, refunded=0, total=100, code=None, invo
         status=OrderStatus.active,
         total_amount=Decimal(str(total)),
         paid_amount=Decimal(str(total)),
-        refunded_amount=Decimal(str(refunded)),
         invoice_required=invoice_required,
         invoice_recipient_email=invoice_email,
         order_code=code,
@@ -119,8 +118,8 @@ def test_invoice_workbench_states(client):
     db = client.session_factory()
     a = _order(db, invoice_required=True, code="A", invoice_email="billing@example.com")  # pending
     b = _order(db, invoice_required=True, code="B")              # 开正票 → issued
-    c = _order(db, invoice_required=True, refunded=50, code="C")  # 正票 + 退款 → 需冲红
-    d = _order(db, invoice_required=True, refunded=50, code="D")  # 正票 + 红冲 → issued
+    c = _order(db, invoice_required=True, code="C")  # 正票 + 退款 → 需冲红
+    d = _order(db, invoice_required=True, code="D")  # 正票 + 红冲 → issued
     e = _order(db, invoice_required=False, code="E")             # 不相关 → 不入工作台
     db.commit()
     a_id, b_id, c_id, d_id, e_id = a.id, b.id, c.id, d.id, e.id
@@ -129,6 +128,8 @@ def test_invoice_workbench_states(client):
     for oid, no in [(b_id, "B-001"), (c_id, "C-001"), (d_id, "D-001")]:
         r = client.post("/api/invoices", json={"order_id": oid, "invoice_type": "normal", "invoice_no": no, "amount": 100})
         assert r.status_code == 201, r.text
+    for order_id in (c_id, d_id):
+        assert client.post(f"/api/orders/{order_id}/refund", json={"amount": 50}).status_code == 200
     assert client.post("/api/invoices", json={"order_id": d_id, "invoice_type": "red_reversal", "invoice_no": "D-002"}).status_code == 201
 
     data = client.get("/api/invoices/orders").json()
@@ -211,7 +212,7 @@ def test_order_detail_uses_same_invoice_state_as_finance_workbench(client):
     pending = _order(db, invoice_required=True, total=240, code="PENDING")
     partial = _order(db, invoice_required=True, total=240, code="PARTIAL")
     issued = _order(db, invoice_required=True, total=240, code="ISSUED")
-    needs_red = _order(db, invoice_required=True, refunded=50, total=240, code="RED")
+    needs_red = _order(db, invoice_required=True, total=240, code="RED")
     db.commit()
     ids = {
         "none": no_invoice.id,
@@ -225,6 +226,7 @@ def test_order_detail_uses_same_invoice_state_as_finance_workbench(client):
     assert client.post("/api/invoices", json={"order_id": ids["partial"], "amount": 100}).status_code == 201
     assert client.post("/api/invoices", json={"order_id": ids["issued"], "amount": 240}).status_code == 201
     assert client.post("/api/invoices", json={"order_id": ids["red"], "amount": 240}).status_code == 201
+    assert client.post(f"/api/orders/{ids['red']}/refund", json={"amount": 50}).status_code == 200
 
     expected = {
         "none": ("not_required", "0.00", "0.00", False),
@@ -376,47 +378,47 @@ def test_delete_invoice_removes_attachment_file(client, monkeypatch, tmp_path):
 
 
 def test_needs_red_reversal_uses_amount_not_boolean(client):
-    """红冲按金额口径：覆盖额 ≥ 退款额才算冲完；追加退款后应重新需冲红。"""
+    """红冲覆盖超额已开金额后结清；追加退款降低上限可重新触发冲红。"""
     db = client.session_factory()
-    o = _order(db, invoice_required=True, refunded=100, code="R")
+    o = _order(db, invoice_required=True, code="R")
     db.commit()
     oid = o.id
     db.close()
 
-    client.post("/api/invoices", json={"order_id": oid, "invoice_type": "normal", "invoice_no": "R-N", "amount": 100})
-    client.post("/api/invoices", json={"order_id": oid, "invoice_type": "red_reversal", "invoice_no": "R-R", "amount": 100})
+    assert client.post("/api/invoices", json={"order_id": oid, "invoice_type": "normal", "invoice_no": "R-N", "amount": 70}).status_code == 201
+    assert client.post(f"/api/orders/{oid}/refund", json={"amount": 50}).status_code == 200
+    assert client.post("/api/invoices", json={"order_id": oid, "invoice_type": "red_reversal", "invoice_no": "R-R", "amount": 20}).status_code == 201
     by = {r["order_id"]: r for r in client.get("/api/invoices/orders").json()["rows"]}
-    assert by[oid]["invoice_state"] == "issued"  # 冲红 100 覆盖退款 100
+    assert by[oid]["invoice_state"] == "issued"  # 冲红 20 覆盖已开 70 超出有效上限 50 的部分
 
-    db = client.session_factory()
-    db.query(Order).filter(Order.id == oid).first().refunded_amount = Decimal("150")
-    db.commit()
-    db.close()
+    assert client.post(f"/api/orders/{oid}/refund", json={"amount": 15}).status_code == 200
     by = {r["order_id"]: r for r in client.get("/api/invoices/orders").json()["rows"]}
-    assert by[oid]["invoice_state"] == "needs_red_reversal"  # 追加退款 → 150 > 已冲红 100
+    assert by[oid]["invoice_state"] == "needs_red_reversal"  # 追加退款使冲红目标变为 35 > 已冲红 20
 
 
 def test_partial_red_reversal_still_needs_more(client):
     db = client.session_factory()
-    o = _order(db, invoice_required=True, refunded=100, code="P")
+    o = _order(db, invoice_required=True, code="P")
     db.commit()
     oid = o.id
     db.close()
-    client.post("/api/invoices", json={"order_id": oid, "invoice_type": "normal", "invoice_no": "P-N", "amount": 100})
-    client.post("/api/invoices", json={"order_id": oid, "invoice_type": "red_reversal", "invoice_no": "P-R", "amount": 50})
+    assert client.post("/api/invoices", json={"order_id": oid, "invoice_type": "normal", "invoice_no": "P-N", "amount": 100}).status_code == 201
+    assert client.post(f"/api/orders/{oid}/refund", json={"amount": 100}).status_code == 200
+    assert client.post("/api/invoices", json={"order_id": oid, "invoice_type": "red_reversal", "invoice_no": "P-R", "amount": 50}).status_code == 201
     by = {r["order_id"]: r for r in client.get("/api/invoices/orders").json()["rows"]}
-    assert by[oid]["invoice_state"] == "needs_red_reversal"  # 只冲了 50 < 退款 100
+    assert by[oid]["invoice_state"] == "needs_red_reversal"  # 只冲了 50 < 全退需冲的已开金额 100
 
 
 def test_voided_order_with_unreversed_invoice_stays_visible(client):
     """已作废但「已开正票 + 退款未冲红」的单仍须在工作台可见（合规待办）；作废的纯待开票单排除。"""
     db = client.session_factory()
-    o = _order(db, invoice_required=True, refunded=50, code="V")
+    o = _order(db, invoice_required=True, code="V")
     vp = _order(db, invoice_required=True, code="VP")
     db.commit()
     oid, vp_id = o.id, vp.id
     db.close()
-    client.post("/api/invoices", json={"order_id": oid, "invoice_type": "normal", "invoice_no": "V-N", "amount": 100})
+    assert client.post("/api/invoices", json={"order_id": oid, "invoice_type": "normal", "invoice_no": "V-N", "amount": 100}).status_code == 201
+    assert client.post(f"/api/orders/{oid}/refund", json={"amount": 50}).status_code == 200
 
     db = client.session_factory()
     for x in (oid, vp_id):

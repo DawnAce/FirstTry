@@ -9,7 +9,7 @@ from app.services.order_source_identity import canonical_platform
 
 from fastapi import HTTPException
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Query, Session, selectinload
 
 from app.models import (
     FulfillmentAllocation,
@@ -17,10 +17,13 @@ from app.models import (
     Order,
     OrderItem,
     PostalDelivery,
+    PublicationSchedule,
+    Refund,
 )
 from app.models.fulfillment_target import TargetStatus
 from app.services.order_delivery_progress import postal_target_clause
 from app.models.order import OrderStatus
+from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES
 from app.models.order_item import (
     DeliveryMethod,
     FulfillmentType,
@@ -353,11 +356,27 @@ def link_deliveries_for_order(db: Session, order: Order) -> dict:
     )
 
 
+def _prior_year_refund_stops(db: Session, target_month: date) -> Query:
+    """当年可由原订户收完；带停发刊期的退款不得跨年续投。"""
+    return (
+        db.query(Refund.order_id, Refund.order_item_id)
+        .join(PublicationSchedule, PublicationSchedule.issue_number == Refund.stop_from_issue)
+        .filter(
+            PublicationSchedule.is_suspended.is_(False),
+            PublicationSchedule.publish_date < date(target_month.year, 1, 1),
+        )
+    )
+
+
 def _renewal_candidates(
     db: Session,
     month_start: date,
     month_end: date,
 ) -> list[tuple[Order, OrderItem, FulfillmentTarget]]:
+    prior_year_stop = _prior_year_refund_stops(db, month_start).filter(
+        Refund.order_id == Order.id,
+        or_(Refund.order_item_id.is_(None), Refund.order_item_id == OrderItem.id),
+    ).exists()
     latest = (
         db.query(
             FulfillmentAllocation.order_item_id.label("item_id"),
@@ -380,6 +399,9 @@ def _renewal_candidates(
         .join(FulfillmentTarget, FulfillmentTarget.allocation_id == FulfillmentAllocation.id)
         .filter(
             Order.status == OrderStatus.active,
+            # 手工单可能没有商业状态；全退在数据库使用 refunded。
+            or_(Order.commercial_status.is_(None), Order.commercial_status.not_in(NON_SHIPPABLE_COMMERCIAL_STATUSES)),
+            ~prior_year_stop,
             OrderItem.status == OrderItemStatus.active,
             OrderItem.fulfillment_type == FulfillmentType.subscription,
             OrderItem.delivery_method == DeliveryMethod.post_office,
@@ -578,7 +600,27 @@ def generate_renewals(
     if not target_ids:
         raise HTTPException(status_code=400, detail="请至少选择一条待续投明细")
 
-    # 写操作开始时先把可唯一确认的历史名册补成正式关联，再锁定目标防止重复生成。
+    # 当前读加父订单锁，与退款/取消串行；后续查询即使使用了旧快照也不能续投终止订单。
+    selected_orders = (
+        db.query(Order.id, Order.status, Order.commercial_status)
+        .join(OrderItem, OrderItem.order_id == Order.id)
+        .join(FulfillmentTarget, FulfillmentTarget.order_item_id == OrderItem.id)
+        .filter(FulfillmentTarget.id.in_(target_ids))
+        .order_by(Order.id)
+        .with_for_update()
+        .all()
+    )
+    eligible_order_ids = {
+        row.id for row in selected_orders
+        if row.status == OrderStatus.active and row.commercial_status not in NON_SHIPPABLE_COMMERCIAL_STATUSES
+    }
+    prior_year_stops = set(
+        _prior_year_refund_stops(db, month_start)
+        .filter(Refund.order_id.in_(eligible_order_ids))
+        .with_for_update(read=True)
+        .all()
+    ) if eligible_order_ids else set()
+    # 把可唯一确认的历史名册补成正式关联，再锁定目标防止重复生成。
     link_result = link_exact_deliveries(db, commit=False)
     (
         db.query(FulfillmentTarget.id)
@@ -609,12 +651,15 @@ def generate_renewals(
         candidate = candidate_map.get(target_id)
         row = renewal_rows.get(target_id)
         if candidate is None or row is None:
-            skipped.append({"fulfillment_target_id": target_id, "reason": "已覆盖或不在目标月份权益内"})
+            skipped.append({"fulfillment_target_id": target_id, "reason": "已覆盖、已停发或不在目标月份权益内"})
+            continue
+        order, item, target = candidate
+        if order.id not in eligible_order_ids or (order.id, None) in prior_year_stops or (order.id, item.id) in prior_year_stops:
+            skipped.append({"fulfillment_target_id": target_id, "reason": "订单已取消、全退或对应订阅不再续投"})
             continue
         if row["status"] != "pending":
             skipped.append({"fulfillment_target_id": target_id, "reason": "存在未补链的同源投递记录，请先补齐关联"})
             continue
-        order, item, target = candidate
         duplicate = (
             db.query(PostalDelivery.id)
             .filter(

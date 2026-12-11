@@ -9,8 +9,8 @@
 设计要点：
 * 订单集合 = ``active`` + **非历史归档** + 有 active 纸刊明细「覆盖该期」（订阅按覆盖期、
   单期按 issue_number）。历史归档单按现有业务规则排除。
-* 批量先 ``preview`` 再 ``apply``：冲突单（人工改过的行）只报告、**不 apply、不中断**，
-  绝不自动覆盖人工修改。
+* 批量使用锁内同步计划：冲突单只报告、**不写入、不中断**，绝不自动覆盖人工修改；
+  汇总只累计实际提交成功的写入。
 * 每单独立提交（``apply`` 内部 commit）—— 已排的订单不会因后面某单失败而回滚。
 * 不建表、不加列：纯计算 + 复用现有 ``shipping_details`` 同步。
 """
@@ -46,12 +46,13 @@ from app.schemas.order import (
     ReconUnshippedRow,
     ShipBatchResult,
 )
+from app.services.order_delivery_policy import actual_shipment_quantity, has_actual_shipment
 from app.services.order_shipping_sync_service import (
     COVERAGE_BASED_FULFILLMENT_TYPES,
     _get_issue,
     _get_order,
     _is_suspended_issue,
-    apply_order_shipping_sync,
+    apply_order_shipping_sync_with_counts,
     preview_order_shipping_sync,
 )
 from app.services.operation_log_service import record_operation
@@ -165,7 +166,8 @@ def apply_all_for_issue(
     code_map = _order_code_map(db, order_ids)
 
     for oid in order_ids:
-        preview = preview_order_shipping_sync(db, oid, issue_number)
+        result = apply_order_shipping_sync_with_counts(db, oid, issue_number, operator_id, skip_conflicts=True)
+        preview = result.preview
         # 汇总跳过原因（item 级；已同步无变化的不算跳过）。
         for it in preview.items:
             if it.action == "skip" and it.shipping_detail_id is None and it.reason:
@@ -184,12 +186,11 @@ def apply_all_for_issue(
             )
             continue
 
-        if preview.summary.to_create or preview.summary.to_update:
-            apply_order_shipping_sync(db, oid, issue_number, operator_id)
-            summary.rows_created += preview.summary.to_create
-            summary.rows_updated += preview.summary.to_update
+        if result.created_count or result.updated_count:
+            summary.rows_created += result.created_count
+            summary.rows_updated += result.updated_count
             summary.orders_applied += 1
-        elif preview.summary.candidates == 0:
+        elif not any(item.shipping_detail_id is not None for item in preview.items):
             summary.orders_skipped += 1
         else:
             summary.orders_unchanged += 1
@@ -244,14 +245,13 @@ def apply_all_issues_for_order(
     summary.issues_total = len(target_issues)
 
     for n in target_issues:
-        preview = preview_order_shipping_sync(db, order_id, n)
-        if preview.summary.conflicts:
+        result = apply_order_shipping_sync_with_counts(db, order_id, n, operator_id, skip_conflicts=True)
+        if result.preview.summary.conflicts:
             summary.conflict_issues.append(n)
             continue
-        if preview.summary.to_create or preview.summary.to_update:
-            apply_order_shipping_sync(db, order_id, n, operator_id)
-            summary.rows_created += preview.summary.to_create
-            summary.rows_updated += preview.summary.to_update
+        if result.created_count or result.updated_count:
+            summary.rows_created += result.created_count
+            summary.rows_updated += result.updated_count
             summary.issues_synced += 1
 
     return summary
@@ -287,7 +287,7 @@ def ship_all_for_issue(
     rows = [
         r
         for r in _order_generated_rows_for_issue(db, issue_number)
-        if r.shipped_at is None
+        if not has_actual_shipment(r)
     ]
     for r in rows:
         r.shipped_at = when
@@ -331,11 +331,10 @@ def reconcile_issue(db: Session, issue_number: int) -> IssueReconciliation:
     unshipped = []
     for r in rows:
         planned_qty += r.quantity or 0
-        if r.shipped_at is not None:
+        actual_quantity = actual_shipment_quantity(r)
+        if r.shipped_at is not None or actual_quantity > 0:
             shipped_rows += 1
-            shipped_qty += (
-                r.shipped_quantity if r.shipped_quantity is not None else (r.quantity or 0)
-            )
+            shipped_qty += actual_quantity
         else:
             unshipped.append(r)
 
