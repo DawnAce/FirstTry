@@ -1,5 +1,6 @@
 import { SOURCE_PLATFORM_OPTIONS, canonicalPlatform, sourceOptions } from '../api/salesSources';
 import { useEffect, useState } from 'react';
+import type { ComponentProps } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -26,6 +27,7 @@ import {
   Table,
   Tag,
   Timeline,
+  Tooltip,
   Typography,
   Upload,
   message,
@@ -1163,6 +1165,16 @@ function DeliveryFormDrawer({ open, editing, unitOpts, onClose }: {
   );
 }
 
+function PostalDetailTitle({ status, ...props }: ComponentProps<typeof DrawerTitle>) {
+  return (
+    <Flex align="center" gap={8} wrap>
+      <div style={{ flex: '1 1 11rem', minWidth: 0 }}><DrawerTitle {...props} /></div>
+      {/* Keep the only status badge visible when DrawerTitle hides its status slot on small screens. */}
+      {status}
+    </Flex>
+  );
+}
+
 function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, markingGift, onClose, onEdit, onDelete, onRetryLink, onMarkGiftKept, onReplace, onOpenReplacementSource, onOpenAddressChange, onCreateTicket, onOpenTicket }: {
   record: PostalDelivery | null;
   isAdmin: boolean;
@@ -1212,7 +1224,7 @@ function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, markingGift,
       : statusKey === 'expiring' ? 'status-address' : 'status-completed';
   return (
     <Drawer title={(
-      <DrawerTitle
+      <PostalDetailTitle
         icon="📬"
         title="投递记录详情"
         description={record ? `投递编号 ${formatPostalNo(record.delivery_no, record.year)}` : '邮局投递台账'}
@@ -1220,7 +1232,8 @@ function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, markingGift,
       />
     )} open={record != null} onClose={onClose} size={720} destroyOnHidden
       rootClassName="app-drawer-root"
-      extra={record ? <Space>
+      styles={{ header: { columnGap: 8 }, extra: { maxWidth: '42%' } }}
+      extra={record ? <Space wrap style={{ maxWidth: '100%', justifyContent: 'flex-end' }}>
         {canEdit && !record.order_id && record.external_order_no && (
           <Button loading={linking} onClick={() => onRetryLink(record)}>尝试关联</Button>
         )}
@@ -1243,7 +1256,7 @@ function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, markingGift,
               <Button danger icon={<DeleteOutlined />} loading={deleting}>删除记录</Button>
             </Popconfirm>
           )}
-          <Button type="primary" onClick={onClose}>返回列表</Button>
+          <Button onClick={onClose}>返回列表</Button>
         </div>
       ) : null}>
       {record && (
@@ -1330,7 +1343,6 @@ function DeliveryDetailDrawer({ record, isAdmin, deleting, linking, markingGift,
             <div className="postal-detail-grid">
               <div className="postal-detail-field wide"><span>详细地址</span><strong>{[record.recipient_province, record.recipient_city, record.recipient_district, record.recipient_address].filter(Boolean).join(' ') || '—'}</strong></div>
               <div className="postal-detail-field"><span>邮政编码</span><strong>{record.recipient_postal_code || '未记录'}</strong></div>
-              <div className="postal-detail-field"><span>投递状态</span><strong>{deliveryStatusTag(record)}</strong></div>
               <div className="postal-detail-field"><span>订阅起止</span><strong>{record.coverage_start_date || '—'} — {record.coverage_end_date || '—'}</strong></div>
               <div className="postal-detail-field"><span>订阅份数</span><strong>{record.copies} 份</strong></div>
               <div className="postal-detail-field wide"><span>投递单位</span><strong className={!record.distribution_unit_name ? 'muted' : ''}>{record.distribution_unit_name || '待补投递单位'}</strong></div>
@@ -1635,10 +1647,10 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
       ? '未使用'
       : `${makeupTasks.length} 次 · ${Array.from(new Set(makeupTasks.map((task) => MAKEUP_STATUS_META[task.status].label))).join(' / ')}`;
   const detailTitle = (
-    <DrawerTitle
+    <PostalDetailTitle
       icon="📣"
       title="投诉详情"
-      description={c ? `${c.snap_name || '未记录收报人'} · 编号 ${formatPostalNo(c.external_order_no) || '未记录'}` : '邮局投诉工单'}
+      description={c ? `投诉工单 #${c.id}` : '邮局投诉工单'}
       tone="warning"
       status={c ? <StatusPill tone={c.status === 'resolved' ? 'success' : c.status === 'in_progress' ? 'info' : 'warning'}>{COMPLAINT_STATUS_META[c.status].label}</StatusPill> : undefined}
     />
@@ -1646,7 +1658,7 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
   const detailFooter = (
     <div className="app-drawer-footer">
       <span className="app-drawer-footer-tip"><b>✓</b>处理记录和回访按时间写入工单时间线</span>
-      <Button type="primary" onClick={closeDetail}>关闭</Button>
+      <Button onClick={closeDetail}>关闭</Button>
     </div>
   );
   const detailContent = !c
@@ -1656,7 +1668,6 @@ export function ComplaintHandlingDrawer({ complaintId, modal = false, onClose }:
           <section className="app-drawer-panel">
             <h3><span aria-hidden>📋</span>投诉信息</h3>
             <Descriptions size="small" column={1} bordered items={[
-            { key: 's', label: '状态', children: <Tag color={COMPLAINT_STATUS_META[c.status].color}>{COMPLAINT_STATUS_META[c.status].label}</Tag> },
             { key: 'date', label: '接诉日期', children: c.complaint_date || '—' },
             { key: 'source', label: '投诉来源', children: c.complaint_source || '—' },
             { key: 'platform', label: '来源平台', children: canonicalPlatform(c.source_platform) || '—' },
@@ -2229,6 +2240,8 @@ function formatTicketPhone(value: string | null) {
     : value;
 }
 
+const addressTextStyle = { overflow: 'visible', textOverflow: 'clip', whiteSpace: 'normal', wordBreak: 'break-word' } as const;
+
 /** 信息变更详情抽屉：新旧对比 + 应用变更（更新投递记录，挂单则同步履约订单）。 */
 export function AddressDetailDrawer({ addressId, readOnly = false, modal = false, onEdit, onClose }: {
   addressId: number | null; readOnly?: boolean; modal?: boolean; onEdit: (rec: PostalAddressChange) => void; onClose: () => void;
@@ -2312,8 +2325,8 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
     resolveForm.setFieldsValue({ kind: 'changed', copies: pendingCopies });
     setResolveOpen(true);
   };
-  const extra = a && (readOnly || a.applied_to_order
-    ? <Text type="secondary">{a.applied_to_order ? '已应用 · 只读' : '只读查看'}</Text>
+  const extra = a && !a.applied_to_order && (readOnly
+    ? <Text type="secondary">只读查看</Text>
     : isAdmin ? <Button icon={<EditOutlined />} onClick={() => onEdit(a)}>编辑</Button> : null);
   const content = !a ? <Empty description={q.isLoading ? '加载中…' : '无数据'} /> : (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
@@ -2325,7 +2338,13 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
         <div className="address-allocation-heading"><strong>份数去向</strong><span>每一份都有独立收件人与起投时间</span></div>
         <div className="address-allocation-source">
           <span className="address-allocation-avatar original">{a.old_name?.slice(0, 1) || '原'}</span>
-          <div><strong>变更前 · {a.old_name || '原收件人'}</strong><small>{a.old_phone || '无电话'} · {a.old_address || '无地址'}</small><small>原起投时间：{sourceStart || '—'}</small></div>
+          <div>
+            <strong>变更前 · {a.old_name || '原收件人'}</strong>
+            <Tooltip title={a.old_address}>
+              <small style={addressTextStyle}>{a.old_phone || '无电话'} · {a.old_address || '无地址'}</small>
+            </Tooltip>
+            <small>原起投时间：{sourceStart || '—'}</small>
+          </div>
           <b>共 {a.old_copies ?? '—'} 份</b>
         </div>
         <div className="address-allocation-arrow">↓</div>
@@ -2339,7 +2358,9 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
                     {row.kind === 'pending' ? '强提醒' : row.kind === 'retained' ? '保留原信息' : '已变更'}
                   </Tag>
                 </strong>
-                <small>{row.kind === 'pending' ? `当前暂按${a.old_name || '原收件人'}原姓名、电话和地址投递` : `${row.phone || '无电话'} · ${row.address || '无地址'}`}</small>
+                <Tooltip title={row.kind === 'pending' ? a.old_address : row.address}>
+                  <small style={addressTextStyle}>{row.kind === 'pending' ? `当前暂按${a.old_name || '原收件人'}原姓名、电话和地址投递` : `${row.phone || '无电话'} · ${row.address || '无地址'}`}</small>
+                </Tooltip>
                 <small className="start">起投时间：{row.kind === 'pending' ? `待确认；当前暂按 ${row.start_date || sourceStart || '原时间'} 投递` : row.start_date || '待补充'}</small>
                 {row.kind !== 'pending' && !row.start_date && a.applied_to_order && isAdmin && !readOnly && (
                   <Button size="small" aria-label={`${row.name || '收件人'}：补充起投日期`} onClick={() => {
@@ -2367,9 +2388,7 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
         { key: 'h', label: '处理情况', children: a.handling || a.routed_label || '—' },
         { key: 'r', label: '关联读者', children: readerTag(a.postal_delivery_id) },
         { key: 'no', label: '编号', children: formatPostalNo(a.external_order_no) || '—' },
-        { key: 'ap', label: '应用状态', children: a.applied_to_order
-            ? <Tag color={pendingCopies ? 'red' : 'green'}>{pendingCopies ? `已应用 · ${pendingCopies}份待确认` : `已应用${a.order_id ? '·已同步履约订单' : '·仅名册'}`}</Tag>
-            : (a.postal_delivery_id ? <Tag color="orange">待应用</Tag> : <Tag>未匹配（未关联读者）</Tag>) },
+        ...(a.applied_to_order ? [{ key: 'scope', label: '同步范围', children: a.order_id ? '投递名册、履约订单' : '仅投递名册' }] : []),
         { key: 'notes', label: '备注', children: a.notes || '—' },
       ]} />
       {isAdmin && !readOnly && !a.applied_to_order && (
@@ -2387,7 +2406,7 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
         <div className="address-source-link-grid">
           <div className="address-source-field">
             <span>关联读者</span>
-            <strong className="linked">{a.new_name || a.old_name || '读者'} · {formatPostalNo(a.external_order_no) || '编号未填'}</strong>
+            <strong className="linked">{a.new_name || a.old_name || '读者'}</strong>
           </div>
           <div className="address-source-field">
             <span>变更登记时间</span>
@@ -2416,7 +2435,10 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
               <div className="address-source-field"><span>电话</span><strong>{a.old_phone || '—'}</strong></div>
               <div className="address-source-field"><span>份数</span><strong>{a.old_copies ?? '—'}</strong></div>
             </div>
-            <div className="address-source-field address-form-address"><span>地址</span><strong>{a.old_address || '—'}</strong></div>
+            <div className="address-source-field address-form-address">
+              <span>地址</span>
+              <Tooltip title={a.old_address}><strong style={addressTextStyle}>{a.old_address || '—'}</strong></Tooltip>
+            </div>
           </div>
           <div className="address-form-card after">
             <div className="address-form-card-head"><strong>变更后</strong>已应用到当前名册</div>
@@ -2425,7 +2447,10 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
               <div className="address-source-field"><span>电话</span><strong className="changed">{a.new_phone || a.old_phone || '—'}</strong></div>
               <div className="address-source-field"><span>份数</span><strong className="changed">{a.new_copies ?? a.old_copies ?? '—'}</strong></div>
             </div>
-            <div className="address-source-field address-form-address"><span>地址</span><strong className="changed">{a.new_address || a.old_address || '—'}</strong></div>
+            <div className="address-source-field address-form-address">
+              <span>地址</span>
+              <Tooltip title={a.new_address || a.old_address}><strong className="changed" style={addressTextStyle}>{a.new_address || a.old_address || '—'}</strong></Tooltip>
+            </div>
           </div>
         </div>
 
@@ -2551,18 +2576,18 @@ export function AddressDetailDrawer({ addressId, readOnly = false, modal = false
   );
   return (
     <><Drawer title={(
-      <DrawerTitle
+      <PostalDetailTitle
         icon="📝"
         title="信息变更工单"
-        description={a ? `${a.old_name || a.new_name || '未记录收报人'} · 编号 ${formatPostalNo(a.external_order_no) || '未记录'}` : '查看修改前后信息'}
+        description={a ? `修改记录 #${a.id}` : '查看修改前后信息'}
         tone="purple"
-        status={a ? <StatusPill tone={pendingCopies ? 'danger' : a.applied_to_order ? 'success' : a.postal_delivery_id ? 'warning' : 'neutral'}>{pendingCopies ? `${pendingCopies}份未确认` : a.applied_to_order ? '已应用' : a.postal_delivery_id ? '待应用' : '未匹配'}</StatusPill> : undefined}
+        status={a ? <StatusPill tone={a.applied_to_order ? 'success' : a.postal_delivery_id ? 'warning' : 'neutral'}>{a.applied_to_order ? '已应用' : a.postal_delivery_id ? '待应用' : '未匹配'}</StatusPill> : undefined}
       />
     )} size={560} open={open} onClose={onClose} destroyOnHidden extra={extra} rootClassName="app-drawer-root"
       footer={(
         <div className="app-drawer-footer">
           <span className="app-drawer-footer-tip"><b>✓</b>已应用工单保持只读，修改记录可追溯</span>
-          <Button type="primary" onClick={onClose}>关闭</Button>
+          <Button onClick={onClose}>关闭</Button>
         </div>
       )}>
       {content}
@@ -2609,7 +2634,7 @@ function FollowDetailDrawer({ followId, modal = false, readOnly = false, onEdit,
     <div className="app-drawer-footer">
       <span className="app-drawer-footer-tip"><b>✓</b>沟通内容与结果独立留存</span>
       {!readOnly && isAdmin && f && <Button icon={<EditOutlined />} onClick={() => onEdit(f)}>编辑</Button>}
-      <Button type="primary" onClick={onClose}>关闭</Button>
+      <Button onClick={onClose}>关闭</Button>
     </div>
   );
   if (modal) return (
@@ -2636,7 +2661,6 @@ function FollowDetailDrawer({ followId, modal = false, readOnly = false, onEdit,
       onClose={onClose}
       destroyOnHidden
       rootClassName="app-drawer-root"
-      extra={!readOnly && isAdmin && f && <Button icon={<EditOutlined />} onClick={() => onEdit(f)}>编辑</Button>}
       footer={detailFooter}
     >
       {detailContent}

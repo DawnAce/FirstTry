@@ -196,6 +196,8 @@ export default function LogisticsIssueDetail() {
   const [actualRecipientRecord, setActualRecipientRecord] = useState<ShippingDetail | null>(null);
   const [actualRecipientSaving, setActualRecipientSaving] = useState(false);
   const [actualRecipientForm] = Form.useForm();
+  const drawerActualPhone = detailDrawerRecord?.actual_phone || detailDrawerRecord?.phone;
+  const drawerActualAddress = detailDrawerRecord?.actual_address || detailDrawerRecord?.address;
 
   const switchSection = (section: 'plan' | 'actual') => {
     setSelectedRowKeys([]);
@@ -1499,7 +1501,7 @@ export default function LogisticsIssueDetail() {
           <DrawerTitle
             icon="🚚"
             title={(activeSection === 'actual' ? detailDrawerRecord.actual_name : detailDrawerRecord.name) || detailDrawerRecord.name || (activeSection === 'plan' ? '计划明细' : '实际发货明细')}
-            description={`${detailDrawerRecord.channel || '未分类'} · ${activeSection === 'plan' ? '发货计划' : '实际发货'} #${detailDrawerRecord.id}`}
+            description={`${activeSection === 'plan' ? '发货计划' : '实际发货'} #${detailDrawerRecord.id}`}
             tone={activeSection === 'plan' ? 'neutral' : detailDrawerRecord.fulfillment_status === 'partial' ? 'warning' : detailDrawerRecord.fulfillment_status === 'pending' ? 'neutral' : 'success'}
             status={(
               <StatusPill tone={activeSection === 'plan' ? (detailDrawerRecord.status === '停发' ? 'warning' : 'success') : detailDrawerRecord.fulfillment_status === 'partial' ? 'warning' : detailDrawerRecord.fulfillment_status === 'pending' ? 'neutral' : 'success'}>
@@ -1561,7 +1563,7 @@ export default function LogisticsIssueDetail() {
               <h3>{activeSection === 'actual' ? '计划收件信息' : '收件与计划信息'}</h3>
               <div className="zto-detail-facts">
                 <div><span>联系电话</span><strong>{detailDrawerRecord.phone || '—'}</strong></div>
-                <div><span>渠道</span><strong><Tag color={channelColors[detailDrawerRecord.channel] || 'default'}>{detailDrawerRecord.channel || '—'}</Tag></strong></div>
+                <div><span>渠道</span><strong><Tag color={channelColors[detailDrawerRecord.channel] || 'default'}>{detailDrawerRecord.channel || '未分类'}</Tag></strong></div>
                 <div><span>子渠道</span><strong>{detailDrawerRecord.sub_channel || '—'}</strong></div>
                 <div className="is-wide"><span>收件地址</span><strong>{detailDrawerRecord.address || '—'}</strong></div>
                 <div><span>签约公司</span><strong>{detailDrawerRecord.company || '—'}</strong></div>
@@ -1575,8 +1577,8 @@ export default function LogisticsIssueDetail() {
               <h3>实际收件信息</h3>
               <div className="zto-detail-facts">
                 <div><span>实际收件人</span><strong>{detailDrawerRecord.actual_name || detailDrawerRecord.name || '—'}</strong></div>
-                <div><span>实际电话</span><strong>{detailDrawerRecord.actual_phone || detailDrawerRecord.phone || '—'}</strong></div>
-                <div className="is-wide"><span>实际地址</span><strong>{detailDrawerRecord.actual_address || detailDrawerRecord.address || '—'}</strong></div>
+                <div><span>实际电话</span><strong>{drawerActualPhone && drawerActualPhone === detailDrawerRecord.phone ? '与计划一致' : drawerActualPhone || '—'}</strong></div>
+                <div className="is-wide"><span>实际地址</span><strong>{drawerActualAddress && drawerActualAddress === detailDrawerRecord.address ? '与计划一致' : drawerActualAddress || '—'}</strong></div>
                 <div><span>信息来源</span><strong>{detailDrawerRecord.actual_name ? <Tag color="orange">实际发货已调整</Tag> : <Tag color="blue">沿用发货计划</Tag>}</strong></div>
                 {detailDrawerRecord.actual_adjustment_reason && <div><span>调整原因</span><strong>{detailDrawerRecord.actual_adjustment_reason}</strong></div>}
               </div>
@@ -1720,7 +1722,7 @@ export default function LogisticsIssueDetail() {
         footer={(
           <div className="app-drawer-footer">
             <span className="app-drawer-footer-tip"><b>✓</b>按发生时间展示新增、编辑与删除记录</span>
-            <Button type="primary" onClick={() => { setLogDrawerOpen(false); setLogRecordId(null); }}>关闭</Button>
+            <Button onClick={() => { setLogDrawerOpen(false); setLogRecordId(null); }}>关闭</Button>
           </div>
         )}
       >
@@ -1751,7 +1753,7 @@ export default function LogisticsIssueDetail() {
                         {Object.entries(log.changes).map(([field, val]) => {
                           const v = val as { old: any; new: any };
                           return (
-                            <div key={field} style={{ marginBottom: 2 }}>
+                            <div key={field} style={{ marginBottom: 2, wordBreak: 'break-word' }}>
                               <span style={{ color: 'var(--color-text-secondary)' }}>{fieldLabels[field] || field}：</span>
                               <span style={{ textDecoration: 'line-through', color: 'var(--color-text-secondary)' }}>{v.old ?? '空'}</span>
                               {' → '}
@@ -1766,7 +1768,7 @@ export default function LogisticsIssueDetail() {
                         {Object.entries(log.changes)
                           .filter(([, v]) => v != null && v !== '' && v !== 0)
                           .map(([field, v]) => (
-                            <div key={field} style={{ marginBottom: 2 }}>
+                            <div key={field} style={{ marginBottom: 2, wordBreak: 'break-word' }}>
                               <span style={{ color: 'var(--color-text-secondary)' }}>{fieldLabels[field] || field}：</span>
                               <span>{String(v)}</span>
                             </div>

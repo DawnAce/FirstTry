@@ -6,18 +6,25 @@ export function allocationDisplayTargets(item: OrderItemOut, allocation?: Fulfil
     || item.delivery_segments.some(segment => segment.target_id === target.id));
 }
 
+export function shippingChannelLabel(channel: string): string {
+  return channel === 'post_office' ? '邮局投递' : channel === 'zto_outsource' ? '中通快递' : '其他投递';
+}
+
 export function targetDeliveryLabel(item: OrderItemOut, target: FulfillmentTargetOut): string {
   const channel = target.resolved_shipping_channel ?? (target.source_delivery_managed ? target.shipping_channel : null);
-  return channel ? channel === 'post_office' ? '邮局投递' : channel === 'zto_outsource' ? '中通快递' : '其他投递'
-    : deliveryMethodLabel(item.delivery_method);
+  return channel ? shippingChannelLabel(channel) : deliveryMethodLabel(item.delivery_method);
 }
 
 export function itemDeliveryLabel(item: OrderItemOut): string {
   const segments = item.delivery_segments ?? [];
   if (!segments.length) return deliveryMethodLabel(item.delivery_method);
   const channels = [...new Set(segments.map(segment => segment.shipping_channel))];
-  if (channels.length === 1) return channels[0] === 'post_office' ? '邮局投递' : channels[0] === 'zto_outsource'
-    ? item.fulfillment_type === 'subscription' || item.fulfillment_type === 'extension' ? '中通快递 · 全订期' : '中通快递' : '其他投递';
+  if (channels.length === 1) {
+    const channel = channels[0];
+    const singleLabel = shippingChannelLabel(channel);
+    return channel === 'zto_outsource' && (item.fulfillment_type === 'subscription' || item.fulfillment_type === 'extension')
+      ? `${singleLabel} · 全订期` : singleLabel;
+  }
   const ordered = [...segments].sort((a, b) => a.from_issue - b.from_issue);
   const overlap = ordered.some((a, index) => ordered.slice(index + 1).some(b =>
     a.shipping_channel !== b.shipping_channel && a.from_issue <= b.until_issue && b.from_issue <= a.until_issue));

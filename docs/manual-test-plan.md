@@ -652,7 +652,7 @@
 - 前置：一张生效订单 O，实付 200，含 1 个当前分配版本有效履约目标（份数=4），invoice_required=True，已登记 1 张正票（200）；状态「已开票」，该收报人在客户列表、份数 4。
 - 步骤：
   1. 对 O 记一笔部分退款 50 元（经订单模块退款入口，scope 选纯退钱/不停发），使 `refunded_amount=50`、`commercial_status=partial_refund`。
-  2. 客户管理搜该收报人，读列表「在订份数」并点开抽屉看订单状态列。
+  2. 客户管理搜该收报人，读列表「在订份数」并点开抽屉看对应订单卡片的状态标签。
   3. 财务管理→订单发票，找 O，看状态与「需冲红」计数。
   4. 对 O 再退 150 使累计=200 成全额退款（注意累计>实付 200 会被 `order_service.py:778` 拦 422），观察两处变化。
 - 预期：partial_refund 不在客户聚合排除集——`_EXCLUDED_COMMERCIAL_STATUSES` 仅含 refunded/cancelled（`customer_service.py:35-38`），故列表该收报人份数仍 4（全额，不按退款比例缩减），抽屉订单状态显示「部分退款」；同时财务工作台 O 变「需冲红」（有正票+refunded 50>0+未冲红，`finance_service.py:72`）。累计退款达 200 后 `commercial_status=refunded`（`order_service.py:796-801`），该收报人从客户列表消失（被排除），但财务工作台 O 仍以「需冲红」保留（合规待办，void/refunded 不删正票不清退款）。验证两模块口径刻意不同步是符合设计的。
@@ -664,7 +664,7 @@
 - 步骤：
   1. 管理员进「客户管理」，搜「钱七」。
   2. 读该行「代表地址」列与是否有橙色「N 个地址」Tag。
-  3. 点开抽屉，查看在订明细的收件地址列与行数。
+  3. 点开抽屉，查看顶部「常用收件地址」及履约订单卡片数量（多地址时仅异地地址会在对应卡片标出）。
 - 预期：份数与明细只计当前版本 v2——`_eligible_target_query` 在 SQL 层过滤 `FulfillmentAllocation.effective_until_issue IS NULL`（`customer_service.py:84`），v1 目标不进结果集，故明细只有「新址」1 行；代表地址 `primary_address=max(addresses key=target_id)`（`:160-164`）只在当前版本行内取——因旧目标已被 SQL 过滤，即便 target_id 更大也不参与，代表地址仍应「新址」，address_count=1、不出现橙色多地址 Tag。若列表把「旧址」显示为代表地址则版本过滤失效（bug）。因 SQL 过滤已结构性保证旧目标不入集，本场景实为验证既有过滤器仍生效，属防回归。
 - 为何人工：代表地址=max(target_id) 依赖单调递增假设，乱序 id 下「是否真是最新地址」的业务语义只能人工判断；橙色 Tag 属 UI 层。
 

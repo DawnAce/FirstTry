@@ -678,7 +678,7 @@ export default function OrderImport() {
             title={drawerMode === 'quick' ? '新增商品' : '订单识别详情'}
             description={drawerMode === 'quick'
               ? '补齐商品后自动重新识别本次导入'
-              : `来源单号 ${detailRow?.external_order_no || '未记录'} · ${detailRow?.recipient_name || '未记录收件人'}`}
+              : `来源单号 ${detailRow?.external_order_no || '未记录'}`}
             tone={drawerMode === 'quick' ? 'purple' : 'info'}
             status={(
               <StatusPill tone={drawerMode === 'quick' ? 'warning' : detailRow?.decision === 'import' || detailRow?.decision === 'retain' ? 'success' : detailRow?.decision === 'unresolved' ? 'danger' : 'neutral'}>

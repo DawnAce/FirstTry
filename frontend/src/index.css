@@ -582,6 +582,234 @@ body {
   color: #2f80ed;
 }
 
+/* 收报人详情：摘要与履约卡片共用当前主题的表面和密度。 */
+.app-drawer-root.customer-detail-drawer :is(.ant-drawer-header, .ant-drawer-footer) {
+  flex: none;
+  min-height: auto;
+  padding: 16px var(--space-section);
+  border-color: var(--color-border);
+  background: var(--color-card);
+  box-shadow: none;
+}
+
+.app-drawer-root.customer-detail-drawer .ant-drawer-header-title {
+  min-width: 0;
+  align-items: center;
+}
+
+.app-drawer-root.customer-detail-drawer .ant-drawer-title {
+  overflow: visible;
+}
+
+.app-drawer-root.customer-detail-drawer .ant-drawer-body {
+  padding: var(--space-section);
+  background: var(--color-bg);
+  color: var(--color-text-primary);
+  font-size: 13px;
+}
+
+.customer-detail-drawer .ui-drawer-title {
+  gap: calc(var(--space-section) / 2);
+}
+
+.customer-detail-drawer .ui-drawer-title-icon {
+  display: grid;
+  flex-basis: calc(var(--space-section) * 2);
+  width: calc(var(--space-section) * 2);
+  height: calc(var(--space-section) * 2);
+  border-radius: var(--radius-card);
+  font-size: 18px;
+}
+
+.customer-detail-drawer .ui-drawer-title-copy > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.customer-detail-drawer .ui-drawer-title-status,
+.customer-detail-drawer .app-drawer-footer-tip {
+  display: block;
+}
+
+.customer-detail-drawer .app-drawer-footer-tip {
+  color: var(--color-text-secondary);
+}
+
+.customer-detail-drawer .app-drawer-footer-tip b {
+  color: var(--color-success-text);
+}
+
+.app-drawer-summary-card,
+.app-drawer-order-card {
+  --drawer-card-padding: calc(var(--space-section) * .65);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-card);
+  box-shadow: var(--shadow-card);
+}
+
+.app-drawer-summary-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.5fr);
+  gap: var(--drawer-card-padding);
+  margin: 0;
+  padding: var(--drawer-card-padding);
+}
+
+.app-drawer-summary-metrics > div + div {
+  padding-inline-start: var(--drawer-card-padding);
+  border-inline-start: 1px solid var(--color-divider);
+}
+
+.app-drawer-summary-metrics :is(dt, dd),
+.app-drawer-card-secondary {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.app-drawer-summary-metrics dd {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.app-drawer-summary-metrics dd > strong {
+  color: var(--color-text-primary);
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.app-drawer-address-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px calc(var(--space-section) / 2);
+  border-top: 1px solid var(--color-divider);
+}
+
+.app-drawer-summary-address {
+  padding: calc(var(--drawer-card-padding) * .75) var(--drawer-card-padding);
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  background: var(--color-bg-subtle);
+}
+
+.app-drawer-address-label,
+.app-drawer-order-heading,
+.app-drawer-order-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px calc(var(--space-section) / 2);
+}
+
+.app-drawer-address-value {
+  overflow-wrap: anywhere;
+}
+
+.app-drawer-order-heading {
+  margin-bottom: calc(var(--space-section) / 2);
+}
+
+.app-drawer-order-heading h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.app-drawer-order-hint {
+  margin-inline-start: auto;
+}
+
+.app-drawer-order-list {
+  display: grid;
+  gap: calc(var(--space-section) * .4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app-drawer-order-card {
+  display: grid;
+  gap: calc(var(--space-section) * .3);
+  padding: var(--drawer-card-padding);
+}
+
+.app-drawer-order-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: calc(var(--space-section) / 2);
+}
+
+.app-drawer-order-code {
+  min-width: 0;
+  color: var(--color-accent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.app-drawer-order-code:hover,
+.app-drawer-order-code:focus-visible {
+  color: var(--color-accent-hover);
+  text-decoration: underline;
+}
+
+.app-drawer-order-status {
+  display: flex;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.app-drawer-order-status .ui-status-pill {
+  padding: 0 6px;
+}
+
+.app-drawer-order-quantity {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.app-drawer-order-address {
+  padding-top: calc(var(--space-section) * .35);
+}
+
+:is(.app-drawer-summary-card, .app-drawer-order-heading, .app-drawer-order-card) .ant-tag {
+  margin-inline-end: 0;
+  padding: 0 7px !important;
+}
+
+.app-drawer-order-meta .ant-tag {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.app-drawer-order-loading {
+  display: grid;
+  place-items: center;
+  padding: var(--space-section);
+}
+
+@media (max-width: 520px) {
+  .app-drawer-summary-address {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .app-drawer-summary-address .app-drawer-address-label {
+    grid-column: 1 / -1;
+  }
+
+  .app-drawer-order-hint {
+    flex-basis: 100%;
+  }
+}
+
 /* 导入预览详情：字段名保留横排，长值在自己的区域换行。 */
 .order-import-detail-drawer .ant-drawer-header,
 .order-import-detail-drawer .ant-drawer-footer {

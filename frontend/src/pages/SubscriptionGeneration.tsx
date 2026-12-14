@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert, Button, Card, Collapse, DatePicker, Drawer, Empty, Flex, Form, InputNumber, List, Modal,
-  Popconfirm, Select, Space, Steps, Table, Tag, Typography, Upload, message,
+  Popconfirm, Select, Space, Steps, Table, Tag, Tooltip, Typography, Upload, message,
 } from 'antd';
 import {
   ArrowLeftOutlined, CheckCircleOutlined, DownloadOutlined, FileAddOutlined, InboxOutlined,
@@ -110,10 +110,15 @@ function IssuesDrawer({ versionId, open, onClose }: { versionId: number | null; 
   });
   const cols: TableColumnsType<ValidationIssue> = [
     { title: '级别', dataIndex: 'level', width: 80, render: (l: IssueLevel) => <Tag color={ISSUE_META[l].color}>{ISSUE_META[l].label}</Tag> },
-    { title: '来源', dataIndex: 'source', width: 60, render: (v) => v || '—' },
-    { title: '行号', dataIndex: 'row_no', width: 70, render: (v) => v ?? '—' },
-    { title: '字段', dataIndex: 'field', width: 120, render: (v) => v || '—' },
-    { title: '说明', dataIndex: 'message' },
+    {
+      title: '来源 / 行号', key: 'location', width: 132,
+      render: (_: unknown, issue) => [issue.source, issue.row_no != null ? `第 ${issue.row_no} 行` : null].filter(Boolean).join(' · ') || '—',
+    },
+    { title: '字段', dataIndex: 'field', width: 108, render: (v) => v || '—' },
+    {
+      title: '说明', dataIndex: 'message', width: 340,
+      onCell: () => ({ style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }),
+    },
   ];
   return (
     <Drawer title={(
@@ -128,11 +133,11 @@ function IssuesDrawer({ versionId, open, onClose }: { versionId: number | null; 
       footer={(
         <div className="app-drawer-footer">
           <span className="app-drawer-footer-tip"><b>✓</b>按来源、行号和字段核对原始文件</span>
-          <Button type="primary" onClick={onClose}>关闭</Button>
+          <Button onClick={onClose}>关闭</Button>
         </div>
       )}>
       <Table<ValidationIssue> rowKey="id" size="small" loading={q.isLoading}
-        columns={cols} dataSource={q.data ?? []} pagination={{ pageSize: 20 }} />
+        columns={cols} dataSource={q.data ?? []} tableLayout="fixed" scroll={{ x: 660 }} pagination={{ pageSize: 20 }} />
     </Drawer>
   );
 }
@@ -145,15 +150,26 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
     enabled: open && versionId != null,
   });
   const cols: TableColumnsType<SubRecord> = [
-    { title: '地区', dataIndex: 'region_name', width: 64, render: (v) => v || '—' },
-    { title: '姓名', dataIndex: 'name', width: 90 },
-    { title: '电话', dataIndex: 'phone', width: 120, render: (v) => v || '—' },
-    { title: '省/市/区', key: 'r', width: 150, render: (_: unknown, r) => [r.province, r.city, r.district].filter(Boolean).join(' ') || '—' },
-    { title: '详细地址', dataIndex: 'address', ellipsis: true },
-    { title: '份数', dataIndex: 'copies', width: 56, align: 'right' },
-    { title: '金额', dataIndex: 'amount', width: 80, align: 'right', render: (v) => (v != null ? `¥${v}` : '—') },
-    { title: '渠道', dataIndex: 'source_channel', width: 110, render: (v) => v || '—' },
-    { title: '来源', dataIndex: 'source_file_role', width: 56, render: (v) => (v ? <Tag>{v}</Tag> : '—') },
+    { title: '地区', dataIndex: 'region_name', width: 88, render: (v) => v || '—' },
+    { title: '姓名', dataIndex: 'name', width: 104 },
+    { title: '电话', dataIndex: 'phone', width: 128, render: (v) => v || '—' },
+    {
+      title: '地址', key: 'address', width: 300, ellipsis: { showTitle: false },
+      render: (_: unknown, record) => {
+        const address = [record.province, record.city, record.district, record.address].filter(Boolean).join(' ');
+        return address ? (
+          <Tooltip title={address} trigger={['hover', 'focus']}>
+            <span tabIndex={0} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis' }}>{address}</span>
+          </Tooltip>
+        ) : '—';
+      },
+    },
+    { title: '份数', dataIndex: 'copies', width: 64, align: 'right' },
+    { title: '金额', dataIndex: 'amount', width: 100, align: 'right', render: (v) => (v != null ? `¥${v}` : '—') },
+    {
+      title: '渠道 / 来源', key: 'source', width: 132,
+      render: (_: unknown, record) => [record.source_channel, record.source_file_role && `来源 ${record.source_file_role}`].filter(Boolean).join(' · ') || '—',
+    },
   ];
   return (
     <Drawer title={(
@@ -167,11 +183,11 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
       footer={(
         <div className="app-drawer-footer">
           <span className="app-drawer-footer-tip"><b>✓</b>展示当前版本解析出的全部投递记录</span>
-          <Button type="primary" onClick={onClose}>关闭</Button>
+          <Button onClick={onClose}>关闭</Button>
         </div>
       )}>
       <Table<SubRecord> rowKey="id" size="small" loading={q.isLoading}
-        columns={cols} dataSource={q.data ?? []}
+        columns={cols} dataSource={q.data ?? []} scroll={{ x: 916 }}
         pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }} />
     </Drawer>
   );

@@ -20,6 +20,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   Upload,
   message,
@@ -886,6 +887,9 @@ function SettlementInvoicePill({ status }: { status: SettlementInvoiceStatus }) 
   return status === 'issued' ? <StatusPill tone={issued.tone}>{issued.label}</StatusPill> : <StatusPill>未开票</StatusPill>;
 }
 
+// 覆盖更宽断点的默认列数，始终保持小屏一列、其余屏宽两列。
+const SETTLEMENT_DETAIL_COLUMNS = { xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2, xxxl: 2 };
+
 function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
   const queryClient = useQueryClient();
   const [form] = Form.useForm<SettlementFormValues>();
@@ -1543,24 +1547,28 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
         title={detail ? `结算详情 · ${detail.system_no}` : '结算详情'}
         open={!!detail}
         onClose={() => setDetail(null)}
-        width={760}
+        size={760}
         extra={detail && isAdmin ? <Button onClick={() => openEdit(detail)}>编辑基础信息</Button> : null}
       >
         {detail && <Space orientation="vertical" size="large" style={{ width: '100%' }}>
           <section>
             <Divider titlePlacement="start" plain>结算信息</Divider>
-            <Descriptions column={2} size="small" bordered>
-              <Descriptions.Item label="结算对象">{detail.partner_name}</Descriptions.Item>
-              <Descriptions.Item label="收付方向">{SETTLEMENT_DIRECTION_LABELS[detail.direction]}</Descriptions.Item>
-              <Descriptions.Item label="销售模式">{detail.settlement_type ? SETTLEMENT_TYPE_LABELS[detail.settlement_type] : '不适用'}</Descriptions.Item>
-              <Descriptions.Item label="外部单号">{detail.external_no || '—'}</Descriptions.Item>
-              <Descriptions.Item label="结算周期">{formatPeriod(detail.settlement_start_date, detail.settlement_end_date, detail.period)}</Descriptions.Item>
-              <Descriptions.Item label="退报周期">{detail.return_start_date ? formatPeriod(detail.return_start_date, detail.return_end_date) : '无退报'}</Descriptions.Item>
-              <Descriptions.Item label="结算总额">{money(detail.gross_amount)}</Descriptions.Item>
-              <Descriptions.Item label="退报扣款">{money(detail.return_deduction_amount)}</Descriptions.Item>
-              <Descriptions.Item label="应结金额">{money(detail.amount_due)}</Descriptions.Item>
-              <Descriptions.Item label="备注">{detail.notes || '—'}</Descriptions.Item>
-            </Descriptions>
+            <Descriptions
+              column={SETTLEMENT_DETAIL_COLUMNS} size="small" bordered
+              styles={{ content: { wordBreak: 'break-word', overflowWrap: 'anywhere' } }}
+              items={[
+                { key: 'partner', label: '结算对象', children: detail.partner_name },
+                { key: 'direction', label: '收付方向', children: SETTLEMENT_DIRECTION_LABELS[detail.direction] },
+                { key: 'type', label: '销售模式', children: detail.settlement_type ? SETTLEMENT_TYPE_LABELS[detail.settlement_type] : '不适用' },
+                { key: 'due', label: '应结金额', children: money(detail.amount_due) },
+                { key: 'settlement-period', label: '结算周期', children: formatPeriod(detail.settlement_start_date, detail.settlement_end_date, detail.period) },
+                { key: 'return-period', label: '退报周期', children: detail.return_start_date ? formatPeriod(detail.return_start_date, detail.return_end_date) : '无退报' },
+                { key: 'gross', label: '结算总额', children: money(detail.gross_amount) },
+                { key: 'deduction', label: '退报扣款', children: money(detail.return_deduction_amount) },
+                { key: 'external-no', label: '外部单号', span: { xs: 1, sm: 2 }, children: detail.external_no || '—' },
+                { key: 'notes', label: '备注', span: { xs: 1, sm: 2 }, children: detail.notes || '—' },
+              ]}
+            />
           </section>
 
           <section>
@@ -1569,7 +1577,13 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
               {detail.attachments.length ? detail.attachments.map((attachment) => (
                 <Space key={attachment.id} wrap>
                   <Select disabled={!isAdmin} value={attachment.category} options={ATTACHMENT_CATEGORY_OPTIONS} onChange={(category) => updateAttachMutation.mutate({ id: detail.id, attachmentId: attachment.id, category })} style={{ width: 130 }} />
-                  <Button type="link" icon={<DownloadOutlined />} onClick={() => downloadSettlementAttachment(detail, attachment)}>{attachment.filename}</Button>
+                  <Tooltip title={attachment.filename} trigger={['hover', 'focus']} styles={{ container: { overflowWrap: 'anywhere' } }}>
+                    <Button type="link" icon={<DownloadOutlined />} onClick={() => downloadSettlementAttachment(detail, attachment)}>
+                      <span style={{ maxWidth: 'min(240px, 60vw)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {attachment.filename}
+                      </span>
+                    </Button>
+                  </Tooltip>
                   {attachment.is_primary ? <Tag color="blue">主结算单</Tag> : isAdmin && attachment.category === 'settlement_sheet' && <Button type="link" size="small" onClick={() => updateAttachMutation.mutate({ id: detail.id, attachmentId: attachment.id, isPrimary: true })}>设为主结算单</Button>}
                   {attachment.recognized === true && <Tag color="green">已识别</Tag>}
                   {attachment.recognized === false && <Tag color="orange">未识别</Tag>}
