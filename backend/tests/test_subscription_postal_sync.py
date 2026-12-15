@@ -1,6 +1,7 @@
 """订报转投 → 投递明细 汇入 + 历史导入「新值优先」单元测试。"""
 
 import io
+from datetime import date
 
 import pytest
 from openpyxl import Workbook
@@ -15,6 +16,7 @@ from app.models import (
     PostalAddressChange,
     PostalDelivery,
     PostalDeliverySourceType,
+    PublicationSchedule,
 )
 from app.services import attachment_service as att
 from app.services import postal_delivery_service as delivery_svc
@@ -174,6 +176,62 @@ def test_reactivate_archives_removed_delivery_and_preserves_ticket_link(db):
     active, total = delivery_svc.list_deliveries(db)
     assert total == 1
     assert [row.recipient_name for row in active] == ["赵六"]
+
+
+@pytest.mark.parametrize("scope,from_issue", [("full_period", None), ("from_issue", 9812), ("manual_stop", None)])
+def test_activated_list_does_not_restore_stopped_ledger_and_new_batch_is_independent(db, scope, from_issue):
+    from app.schemas.order_source import DeliveryArrangementIn
+    from app.services.order_source_arrangement_service import preview_links, save_links
+    from app.services.order_source_service import candidates
+    from test_order_sources import fee_source, link_request, subscription
+
+    year = date.today().year + 1
+    order, item, target = subscription(db, start=date(year, 1, 1), end=date(year, 12, 31))
+    name, phone = target.recipient_name, target.recipient_phone
+    batch, _ = _activate_batch(db, [
+        (name, phone, "北京市朝阳区合成路1号"),
+        ("合成正常订户", "00000000001", "北京市朝阳区合成路2号"),
+    ], year=year, month=1)
+    protected = db.query(PostalDelivery).filter_by(subscription_batch_id=batch.id, recipient_name=name).one()
+    protected.order_id = order.id
+    protected.order_item_id = item.id
+    protected.fulfillment_target_id = target.id
+    db.commit()
+    if scope == "manual_stop":
+        protected.coverage_end_date = date(year, 3, 10)
+        db.commit()
+    else:
+        db.add_all([
+            PublicationSchedule(year=year, issue_number=9811, publish_date=date(year, 1, 1)),
+            PublicationSchedule(year=year, issue_number=9812, publish_date=date(year, 1, 12)),
+        ])
+        db.commit()
+        source = fee_source(db)
+        request = link_request(source, candidates(db, source.id)["rows"])
+        request.allocations[0].delivery = DeliveryArrangementIn(
+            scope=scope, effective_from_issue=from_issue, postal_confirmed=True,
+        )
+        request.allocations = preview_links(db, source.id, request)["allocations"]
+        save_links(db, source.id, request, None)
+        db.commit()
+        assert protected.is_archived is (scope == "full_period")
+        assert protected.coverage_end_date == (date(year, 12, 31) if scope == "full_period" else date(year, 1, 11))
+    protected_state = (protected.id, protected.is_archived, protected.coverage_end_date, protected.recipient_address, protected.order_id)
+
+    records = [(name, phone, "北京市朝阳区重传合成地址91号"), ("合成正常订户", "00000000001", "北京市朝阳区合成路22号")]
+    new_version = imp.create_version(db, batch, [("A", "synthetic-reupload.xlsx", _source_a(records))], operator_id=None)
+    result = bs.activate_version(db, new_version.id, operator_id=1).postal_sync
+    assert result["updated"] == 1 and result["created"] == 0
+    assert result["skipped_protected"] == 1 and "停投" in result["warnings"][0]
+    assert (protected.id, protected.is_archived, protected.coverage_end_date, protected.recipient_address, protected.order_id) == protected_state
+    normal = db.query(PostalDelivery).filter_by(subscription_batch_id=batch.id, recipient_name="合成正常订户").one()
+    assert normal.recipient_address == "北京市朝阳区合成路22号"
+
+    new_batch, _ = _activate_batch(db, [(name, phone, "北京市朝阳区复购合成地址3号")], year=year, month=2)
+    independent = db.query(PostalDelivery).filter_by(subscription_batch_id=new_batch.id, recipient_name=name).one()
+    assert independent.id != protected.id and independent.order_id is None and not independent.is_archived
+    assert independent.coverage_end_date == date(year, 12, 31)
+    assert (protected.id, protected.is_archived, protected.coverage_end_date, protected.recipient_address, protected.order_id) == protected_state
 
 
 # --- 历史导入「新值优先」 ---------------------------------------------------

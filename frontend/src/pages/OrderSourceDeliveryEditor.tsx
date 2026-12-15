@@ -44,7 +44,10 @@ export default function OrderSourceDeliveryEditor({ source, linkId, changeId, on
       }}>{changeId ? '预览撤回' : '预览投递变更'}</Button>
       {review && <>
         <Alert type="warning" title={`${review.value.recipient_name}：${review.value.effective_date} 起${channel === 'zto_outsource' ? '改用中通，邮局截止 ' + review.value.postal_until_date : '恢复邮局投递'}`}
-          description={review.value.warnings.join(' ')} />
+          description={<>
+            {review.value.recipient_address && <div>生效日收件信息 · {review.value.recipient_address} {review.value.recipient_phone}</div>}
+            {review.value.warnings.join(' ')}
+          </>} />
         {!!review.value.postal_records.length && <Table size="small" rowKey="id" pagination={false} dataSource={review.value.postal_records}
           rowSelection={{ selectedRowKeys: review.value.postal_records.filter(row => row.required || selected.includes(row.id)).map(row => row.id),
             getCheckboxProps: row => ({ disabled: busy || row.required }), onChange: ids => { setSelected(ids.map(Number)); setReview(null); setConfirmed(false); } }}

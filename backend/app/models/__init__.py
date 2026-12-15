@@ -1,4 +1,10 @@
 from app.models.publication_schedule import PublicationSchedule
+from app.models.zto_billing import ZtoBillBatch, ZtoBillDocument, ZtoBillLine, ZtoIssueWeight
+from app.models.channel_billing import ChannelBillingBatch, ChannelBillingLine
+from app.models.settlement_ledger import SettlementLedgerEntry
+from app.models.channel_delivery import ChannelDeliveryEvent
+from app.models.circulation import CirculationRecord
+from app.models.issue_inventory import IssueInventoryMovement
 from app.models.channel_demand import ChannelDemandProfile, ChannelDemand, ChannelDemandLine, ChannelDemandAttachment, ChannelDemandAdoption
 from app.models.issue import Issue, IssueStatus
 from app.models.report_item_template import ReportItemTemplate
@@ -31,6 +37,7 @@ from app.models.publication_schedule_upload import (
     PublicationScheduleUpload,
     PublicationScheduleUploadStatus,
 )
+from app.models.financial_entity import FinancialEntity
 from app.models.order import (
     Order,
     OrderCommercialStatus,
@@ -58,6 +65,7 @@ from app.models.order_event import OrderEvent, OrderEventType
 from app.models.refund import Refund
 from app.models.order_source import OrderSourceDeliveryChange, OrderSource, OrderSourceVersion, OrderSourceLink, OrderSourceEvent
 from app.models.payment import Payment
+from app.models.order_cash_adjustment import OrderCashAdjustment
 from app.models.product import CoverageRule, Product
 from app.models.bs_issue import BsIssue
 from app.models.partner import Partner, PartnerType, SalesModePolicy
@@ -74,6 +82,7 @@ from app.models.channel_settlement import (
     SettlementStatus,
     SettlementType,
 )
+from app.models.channel_return_receipt import ChannelReturnReceipt
 from app.models.postal_delivery import (
     PostalDelivery,
     PostalDeliverySourceType,
@@ -110,6 +119,9 @@ from app.models.subscription_batch import (
 )
 
 __all__ = [
+    "ZtoBillBatch", "ZtoBillDocument", "ZtoBillLine", "ZtoIssueWeight",
+    "ChannelBillingBatch", "ChannelBillingLine", "SettlementLedgerEntry", "OrderCashAdjustment",
+    "ChannelDeliveryEvent", "IssueInventoryMovement", "CirculationRecord",
     "ChannelDemandProfile", "ChannelDemand", "ChannelDemandLine", "ChannelDemandAttachment", "ChannelDemandAdoption",
     "PublicationSchedule",
     "Issue", "IssueStatus",
@@ -150,7 +162,7 @@ __all__ = [
     "Partner", "PartnerType", "SalesModePolicy",
     "Contract", "ContractStatus",
     # 财务管理（订单发票 + 渠道结算）
-    "Invoice", "InvoiceType",
+    "FinancialEntity", "Invoice", "InvoiceType", "ChannelReturnReceipt",
     "ChannelSettlement", "SettlementAttachment", "SettlementAttachmentCategory",
     "SettlementDirection", "SettlementInvoiceStatus", "SettlementPartyType",
     "SettlementPaymentStatus", "SettlementStatus", "SettlementType",

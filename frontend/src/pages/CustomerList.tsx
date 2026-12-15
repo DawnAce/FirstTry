@@ -1,19 +1,25 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { CopyOutlined, UserOutlined } from '@ant-design/icons';
 import { useQuery } from '@tanstack/react-query';
-import { Button, Card, Drawer, Input, Space, Table, Tag, Typography } from 'antd';
+import { Alert, App, Button, Card, Drawer, Empty, Input, Space, Spin, Table, Tag, Typography } from 'antd';
 import type { TableColumnsType } from 'antd';
+import { Link } from 'react-router-dom';
 import {
   customerQueryKeys,
   getCustomerDetail,
   listCustomers,
 } from '../api/customers';
 import type { CustomerOrderLine, CustomerRow } from '../api/customers';
+import { getApiErrorMessage } from '../api/errorMessage';
 import type {
   FulfillmentType,
   OrderCommercialStatus,
   OrderStatus,
   Publication,
 } from '../api/orders';
+import { DrawerTitle, PageHeader, StatusPill } from '../components/UiPrimitives';
+import { orderCommercialStatusMeta, orderStatusMeta } from '../utils/displayDictionary';
+import { shippingChannelLabel } from './orderDeliveryDisplay';
 import {
   commercialStatusLabel,
   formatCoverage,
@@ -21,7 +27,6 @@ import {
   publicationLabel,
   statusLabel,
 } from './orderUtils';
-import { DrawerTitle, PageHeader, StatusPill } from '../components/UiPrimitives';
 
 const { Text } = Typography;
 const PAGE_SIZE = 20;
@@ -33,6 +38,102 @@ function PublicationTags({ pubs }: { pubs: string[] }) {
         <Tag key={p}>{publicationLabel(p as Publication)}</Tag>
       ))}
     </Space>
+  );
+}
+
+function CopyButton({ value, label }: { value: string; label: string }) {
+  const { message } = App.useApp();
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      void message.success(`已复制${label}`);
+    } catch {
+      void message.error(`无法复制${label}，请手动选择复制`);
+    }
+  }
+
+  return (
+    <Button
+      type="text"
+      size="small"
+      icon={<CopyOutlined />}
+      aria-label={`复制${label}`}
+      title={`复制${label}`}
+      onClick={() => void copy()}
+    />
+  );
+}
+
+function summarizeAddresses(lines: readonly CustomerOrderLine[], listedAddress: string | null | undefined) {
+  const counts = new Map<string, number>();
+  let addressedLines = 0;
+  for (const line of lines) {
+    const address = line.recipient_address.trim();
+    if (!address) continue;
+    counts.set(address, (counts.get(address) ?? 0) + 1);
+    addressedLines += 1;
+  }
+
+  // 详情查询不受列表搜索词限制。优先采用详情中最常用的地址，同频时保留列表代表地址。
+  let primary = listedAddress?.trim() ?? '';
+  let highestCount = counts.get(primary) ?? 0;
+  for (const [address, count] of counts) {
+    if (count > highestCount) {
+      primary = address;
+      highestCount = count;
+    }
+  }
+
+  return { primary, count: counts.size, allShared: counts.size === 1 && addressedLines === lines.length };
+}
+
+function CustomerOrderCard({ line, alternateAddress, onClose }: {
+  line: CustomerOrderLine;
+  alternateAddress: string;
+  onClose: () => void;
+}) {
+  const orderStatus = line.order_status as OrderStatus;
+  const commercialStatus = line.commercial_status as OrderCommercialStatus | null;
+  const coverage = line.issue_label || (line.issue_number != null
+    ? `第 ${line.issue_number} 期`
+    : formatCoverage(line.coverage_start_date, line.coverage_end_date));
+
+  return (
+    <li className="app-drawer-order-card">
+      <div className="app-drawer-order-row">
+        <div className="app-drawer-order-meta">
+          <Link className="app-drawer-order-code" to={`/orders/${line.order_id}`} onClick={onClose}>
+            {line.order_code || `#${line.order_id}`}
+          </Link>
+          <time className="app-drawer-card-secondary" dateTime={line.order_date}>{line.order_date}</time>
+        </div>
+        <div className="app-drawer-order-status">
+          <StatusPill tone={orderStatusMeta[orderStatus]?.tone} dot={false}>{statusLabel(orderStatus)}</StatusPill>
+          {commercialStatus && (
+            <StatusPill tone={orderCommercialStatusMeta[commercialStatus]?.tone} dot={false}>
+              {commercialStatusLabel(commercialStatus)}
+            </StatusPill>
+          )}
+        </div>
+      </div>
+      <div className="app-drawer-order-row">
+        <div className="app-drawer-order-meta">
+          <strong>{publicationLabel(line.publication as Publication)}</strong>
+          {coverage !== '-' && <Tag>{coverage}</Tag>}
+          <span className="app-drawer-card-secondary">{fulfillmentTypeLabel(line.fulfillment_type as FulfillmentType)}</span>
+          <span className="app-drawer-card-secondary">{shippingChannelLabel(line.shipping_channel)}</span>
+        </div>
+        <strong className="app-drawer-order-quantity">{line.quantity} 份</strong>
+      </div>
+      {alternateAddress && (
+        <div className="app-drawer-address-line app-drawer-order-address">
+          <Tag color="orange">异地地址</Tag>
+          <span className="app-drawer-address-value">{alternateAddress}</span>
+          <CopyButton value={alternateAddress} label="异地地址" />
+        </div>
+      )}
+    </li>
   );
 }
 
@@ -59,6 +160,14 @@ export default function CustomerList() {
       ).then((r) => r.data),
     enabled: selected !== null,
   });
+
+  const detail = detailQuery.isSuccess ? detailQuery.data : undefined;
+  const listedAddress = selected?.primary_address;
+  const addresses = useMemo(() => summarizeAddresses(detail?.lines ?? [], listedAddress), [detail, listedAddress]);
+  const hasMultipleAddresses = addresses.count > 1;
+  const publications = detail?.publications ?? selected?.publications ?? [];
+  const phone = selected?.recipient_phone?.trim();
+  const closeDrawer = () => setSelected(null);
 
   const columns: TableColumnsType<CustomerRow> = [
     {
@@ -115,63 +224,6 @@ export default function CustomerList() {
     },
   ];
 
-  const lineColumns: TableColumnsType<CustomerOrderLine> = [
-    {
-      title: '订单',
-      dataIndex: 'order_code',
-      key: 'order_code',
-      render: (v) => v || <Text type="secondary">—</Text>,
-    },
-    { title: '下单日期', dataIndex: 'order_date', key: 'order_date' },
-    {
-      title: '刊物',
-      dataIndex: 'publication',
-      key: 'publication',
-      render: (v) => publicationLabel(v as Publication),
-    },
-    {
-      title: '履约类型',
-      dataIndex: 'fulfillment_type',
-      key: 'fulfillment_type',
-      render: (v) => fulfillmentTypeLabel(v as FulfillmentType),
-    },
-    { title: '份数', dataIndex: 'quantity', key: 'quantity', align: 'right' },
-    {
-      title: '覆盖期 / 期次',
-      key: 'coverage',
-      render: (_v, r) =>
-        r.issue_label ? (
-          <Tag>{r.issue_label}</Tag>
-        ) : r.issue_number != null ? (
-          <Tag>第 {r.issue_number} 期</Tag>
-        ) : (
-          formatCoverage(r.coverage_start_date, r.coverage_end_date)
-        ),
-    },
-    {
-      title: '收件地址',
-      dataIndex: 'recipient_address',
-      key: 'recipient_address',
-    },
-    {
-      title: '订单状态',
-      dataIndex: 'order_status',
-      key: 'order_status',
-      render: (v, r) => (
-        <Space size={4}>
-          <Tag>{statusLabel(v as OrderStatus)}</Tag>
-          {r.commercial_status && (
-            <Text type="secondary">
-              {commercialStatusLabel(
-                r.commercial_status as OrderCommercialStatus,
-              )}
-            </Text>
-          )}
-        </Space>
-      ),
-    },
-  ];
-
   return (
     <div>
       <PageHeader
@@ -214,57 +266,88 @@ export default function CustomerList() {
       <Drawer
         size={820}
         open={selected !== null}
-        onClose={() => setSelected(null)}
-        rootClassName="app-drawer-root"
+        onClose={closeDrawer}
+        rootClassName="app-drawer-root customer-detail-drawer"
         title={
           <DrawerTitle
-            icon="👤"
+            icon={<UserOutlined />}
             title={selected?.recipient_name ?? '收报人详情'}
-            description={selected?.recipient_phone || '未记录联系电话'}
+            description={phone ? <><span>{phone}</span><CopyButton value={phone} label="联系电话" /></> : '未记录联系电话'}
             status={<StatusPill tone="success">在订收报人</StatusPill>}
           />
         }
         footer={(
           <div className="app-drawer-footer">
-            <span className="app-drawer-footer-tip"><b>✓</b>订单明细按当前有效履约目标汇总</span>
-            <Button type="primary" onClick={() => setSelected(null)}>返回列表</Button>
+            <span className="app-drawer-footer-tip"><b aria-hidden="true">✓</b>订单明细按当前有效履约目标汇总</span>
+            <Button onClick={closeDrawer}>返回列表</Button>
           </div>
         )}
       >
         {selected && (
           <div className="app-drawer-stack">
-            <div className="app-drawer-hero">
-              <span className="app-drawer-avatar">{selected.recipient_name.slice(0, 1)}</span>
-              <Space size="large" wrap>
-              <Text>
-                在订份数：
-                <Text strong>
-                  {detailQuery.data?.total_quantity ?? selected.total_quantity}
-                </Text>
-              </Text>
-              <Text>
-                关联订单：
-                <Text strong>
-                  {detailQuery.data?.order_count ?? selected.order_count}
-                </Text>
-              </Text>
-              <Text>
-                涉及刊物：
-                <PublicationTags
-                  pubs={detailQuery.data?.publications ?? selected.publications}
+            <section className="app-drawer-summary-card" aria-label="收报人摘要">
+              <dl className="app-drawer-summary-metrics">
+                <div>
+                  <dt>在订份数</dt>
+                  <dd><strong>{detail?.total_quantity ?? selected.total_quantity}</strong> 份</dd>
+                </div>
+                <div>
+                  <dt>关联订单</dt>
+                  <dd><strong>{detail?.order_count ?? selected.order_count}</strong> 笔</dd>
+                </div>
+                <div>
+                  <dt>涉及刊物</dt>
+                  <dd>{publications.length ? <PublicationTags pubs={publications} /> : '—'}</dd>
+                </div>
+              </dl>
+              <div className="app-drawer-address-line app-drawer-summary-address">
+                <div className="app-drawer-address-label">
+                  <strong>常用收件地址</strong>
+                  {hasMultipleAddresses && <Tag color="orange">共 {addresses.count} 个地址</Tag>}
+                </div>
+                <span className="app-drawer-address-value">{addresses.primary || '未记录收件地址'}</span>
+                {addresses.primary && <CopyButton value={addresses.primary} label="常用收件地址" />}
+              </div>
+            </section>
+
+            <section aria-labelledby="customer-order-heading">
+              <div className="app-drawer-order-heading">
+                <h2 id="customer-order-heading">履约订单明细</h2>
+                {detail && <Tag>{detail.lines.length} 条</Tag>}
+                {(hasMultipleAddresses || addresses.allShared) && (
+                  <span className="app-drawer-order-hint app-drawer-card-secondary">
+                    {hasMultipleAddresses ? '异地地址已在对应订单卡片中标出' : '全部订单使用同一收件地址，已合并展示于上方'}
+                  </span>
+                )}
+              </div>
+              {detailQuery.isError ? (
+                <Alert
+                  type="error"
+                  showIcon
+                  title="加载履约订单明细失败"
+                  description={getApiErrorMessage(detailQuery.error, '未能取得收报人履约订单明细')}
+                  action={<Button size="small" loading={detailQuery.isFetching} onClick={() => void detailQuery.refetch()}>重试</Button>}
                 />
-              </Text>
-              </Space>
-            </div>
-            <Table<CustomerOrderLine>
-              rowKey={(r) => String(r.target_id)}
-              size="small"
-              loading={detailQuery.isLoading}
-              columns={lineColumns}
-              dataSource={detailQuery.data?.lines ?? []}
-              pagination={false}
-              locale={{ emptyText: '暂无在订履约明细' }}
-            />
+              ) : !detail ? (
+                <div className="app-drawer-order-loading" role="status" aria-label="正在加载履约订单明细"><Spin /></div>
+              ) : detail.lines.length === 0 ? (
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无在订履约明细" />
+              ) : (
+                <ul className="app-drawer-order-list" role="list">
+                  {detail.lines.map((line) => {
+                    const address = line.recipient_address.trim();
+                    return (
+                      <CustomerOrderCard
+                        key={line.target_id}
+                        line={line}
+                        alternateAddress={hasMultipleAddresses && address !== addresses.primary ? address : ''}
+                        onClose={closeDrawer}
+                      />
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
           </div>
         )}
       </Drawer>

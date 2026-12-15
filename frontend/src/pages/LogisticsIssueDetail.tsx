@@ -48,7 +48,7 @@ import type {
   ShippingPlanImportPreview,
 } from '../api/shippingDetails';
 import {
-  getShippingDetails,
+  getIssueShippingDetails,
   createShippingDetail,
   updateShippingDetail,
   deleteShippingDetail,
@@ -61,6 +61,7 @@ import {
   updateActualShippingRecipient,
 } from '../api/shippingDetails';
 import { getIssue } from '../api/issues';
+import { invalidateLogisticsSyncDomain } from '../api/invalidation';
 import { getOperationLogs, getRecentOperationLogs } from '../api/operationLogs';
 import type { OperationLog } from '../api/operationLogs';
 import { getReport } from '../api/reports';
@@ -80,7 +81,9 @@ import {
   setNoTrackingRequired,
 } from '../api/shippingWaybills';
 import {
+  inShippingPlan,
   logisticsApiErrorMessage,
+  planTotals,
   resolveFulfillmentPanelState,
   resolvePlanReconciliationState,
 } from './logisticsIssueState';
@@ -152,6 +155,7 @@ const fulfillmentMeta: Record<string, { label: string; color: string }> = {
 
 const matchesFulfillmentView = (detail: ShippingDetail, filter?: string) => {
   if (!filter || filter === 'all') return true;
+  if (!inShippingPlan(detail) && detail.source_type !== 'complaint_makeup') return filter === 'issue';
   if (filter === 'completed') {
     return ['shipped', 'no_tracking_required', 'no_shipment_required', 'warehouse_stock_in'].includes(detail.fulfillment_status);
   }
@@ -166,7 +170,7 @@ export default function LogisticsIssueDetail() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { isAdmin, canMutate } = useAuth();
+  const { isAdmin, canMutate, canExportSensitive } = useAuth();
   const requestedSection = searchParams.get('section') === 'actual' ? 'actual' : 'plan';
   const activeSection = requestedSection;
   const [shippingFilters, setShippingFilters] = useState<ShippingFilters>({});
@@ -179,7 +183,8 @@ export default function LogisticsIssueDetail() {
   const [issueLogDrawerOpen, setIssueLogDrawerOpen] = useState(false);
   const [actionMenuRecordId, setActionMenuRecordId] = useState<number | null>(null);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
-  const [detailDrawerRecord, setDetailDrawerRecord] = useState<ShippingDetail | null>(null);
+  const [drawerId, setDrawerId] = useState(() => Number(searchParams.get('detailId')) || null);
+  const setDetailDrawerRecord = (row: ShippingDetail | null) => setDrawerId(row?.id ?? null);
   const [batchDeadline, setBatchDeadline] = useState<dayjs.Dayjs | null>(null);
   const [exporting, setExporting] = useState(false);
   const [clearingIssue, setClearingIssue] = useState(false);
@@ -234,8 +239,7 @@ export default function LogisticsIssueDetail() {
     }
   };
 
-  // Load the per-issue list once. Filters are cheap to apply locally and this
-  // avoids requesting the same up-to-10k rows twice on every page entry.
+  // 计划与实际发货共用本期完整明细，筛选在本地执行。
   const {
     data: allDetails = [],
     isLoading: allDetailsLoading,
@@ -247,11 +251,14 @@ export default function LogisticsIssueDetail() {
     queryKey: ['shippingDetailsAll', currentIssueNumber],
     queryFn: async () => {
       if (currentIssueNumber == null) return [];
-      const res = await getShippingDetails({ issue_number: currentIssueNumber, limit: 10000 });
-      return res.data;
+      return getIssueShippingDetails(currentIssueNumber);
     },
     enabled: currentIssueNumber != null,
   });
+
+  const detailDrawerRecord = drawerId ? allDetails.find(row => row.id === drawerId) : undefined;
+  const drawerActualPhone = detailDrawerRecord?.actual_phone || detailDrawerRecord?.phone;
+  const drawerActualAddress = detailDrawerRecord?.actual_address || detailDrawerRecord?.address;
 
   const details = useMemo(() => allDetails.filter((detail) => {
     if (shippingFilters.channel && detail.channel !== shippingFilters.channel) return false;
@@ -348,9 +355,7 @@ export default function LogisticsIssueDetail() {
   };
 
   const handleReverify = () => {
-    queryClient.invalidateQueries({ queryKey: ['report', issueId] });
-    queryClient.invalidateQueries({ queryKey: ['shippingDetails'] });
-    queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] });
+    void invalidateLogisticsSyncDomain(queryClient, { issueId });
     message.success('已重新校验');
   };
 
@@ -422,12 +427,8 @@ export default function LogisticsIssueDetail() {
   };
 
   const refreshShippingDetails = () => {
-    queryClient.invalidateQueries({ queryKey: ['shippingDetails'] });
-    queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] });
-    queryClient.invalidateQueries({ queryKey: ['shippingCompanies'] });
+    void invalidateLogisticsSyncDomain(queryClient, { issueId });
     queryClient.invalidateQueries({ queryKey: ['operationLogs'] });
-    queryClient.invalidateQueries({ queryKey: ['report', issueId] });
-    queryClient.invalidateQueries({ queryKey: ['shippingFulfillment', issueId] });
   };
 
   const handleOpenPackage = (record: ShippingDetail) => {
@@ -639,21 +640,20 @@ export default function LogisticsIssueDetail() {
   };
 
   const confirmationSummary = report?.confirmation_summary;
-  const allShippingTotal = allDetails.filter((detail) => detail.source_type !== 'complaint_makeup').reduce((sum, detail) => sum + (detail.quantity ?? 0), 0);
-  const allStoppedTotal = allDetails
-    .filter((detail) => detail.source_type !== 'complaint_makeup' && detail.status === '停发')
-    .reduce((sum, detail) => sum + (detail.quantity ?? 0), 0);
-  const allExpectedShippingTotal = allShippingTotal - allStoppedTotal;
+  const canEditDetail = canMutate && detailDrawerRecord && (
+    inShippingPlan(detailDrawerRecord) || detailDrawerRecord.source_type === 'complaint_makeup'
+  );
+  const plan = planTotals(allDetails);
   const check = report?.shipping_check;
   const advancedFilterCount = [shippingFilters.frequency, shippingFilters.transport, shippingFilters.sub_channel].filter(Boolean).length;
-  const currentIsMatch = confirmationSummary?.plan_is_reconciled ?? confirmationSummary?.plan_is_match ?? null;
+  const currentIsMatch = confirmationSummary?.plan_is_reconciled ?? check?.is_match ?? null;
   const planState = resolvePlanReconciliationState({
     detailsLoading: allDetailsLoading,
     detailsError: allDetailsIsError,
     detailsLoaded: allDetailsLoaded,
     reportLoading,
     reportError: reportIsError,
-    detailCount: allDetails.length,
+    detailCount: plan.count,
     isMatch: currentIsMatch,
   });
   const planMetricsReady = allDetailsLoaded && !allDetailsIsError && !!report && !reportIsError;
@@ -661,10 +661,10 @@ export default function LogisticsIssueDetail() {
     ? confirmationSummary?.confirmed_report_total ?? check?.report_zt_total ?? null
     : null;
   const displayedShippingTotal = planMetricsReady
-    ? check?.shipping_total ?? confirmationSummary?.current_shipping_total ?? allShippingTotal
+    ? check?.shipping_total ?? plan.planned
     : null;
   const displayedDelta = planMetricsReady
-    ? confirmationSummary?.plan_unexplained_delta ?? confirmationSummary?.plan_delta ?? null
+    ? confirmationSummary?.plan_unexplained_delta ?? check?.delta ?? null
     : null;
   const hasDrift = planMetricsReady && !!confirmationSummary?.has_shipping_drift;
   const hasAttributedChanges = !!fulfillment?.adjustments.length;
@@ -674,7 +674,7 @@ export default function LogisticsIssueDetail() {
     status: fulfillment?.status,
   });
   const snapshotDelta = confirmationSummary
-    ? confirmationSummary.current_shipping_total - confirmationSummary.confirmed_shipping_total
+    ? (displayedShippingTotal ?? plan.planned) - confirmationSummary.confirmed_shipping_total
     : 0;
   const hasShippingFilters = !!(
     shippingFilters.channel
@@ -689,13 +689,7 @@ export default function LogisticsIssueDetail() {
   const visibleDetails = activeSection === 'actual'
     ? details.filter((detail) => matchesFulfillmentView(detail, shippingFilters.fulfillment_status))
     : details;
-  const visibleShippingTotal = visibleDetails
-    .filter((detail) => detail.source_type !== 'complaint_makeup')
-    .reduce((sum, detail) => sum + (detail.quantity ?? 0), 0);
-  const visibleStoppedTotal = visibleDetails
-    .filter((detail) => detail.source_type !== 'complaint_makeup' && detail.status === '停发')
-    .reduce((sum, detail) => sum + (detail.quantity ?? 0), 0);
-  const visibleExpectedShippingTotal = visibleShippingTotal - visibleStoppedTotal;
+  const visiblePlan = planTotals(visibleDetails);
   const visibleActualTotal = visibleDetails
     .filter((detail) => detail.source_type !== 'complaint_makeup')
     .reduce((sum, detail) => sum + detail.physical_shipped_quantity, 0);
@@ -742,7 +736,8 @@ export default function LogisticsIssueDetail() {
           )}
         </div>
         <div className="zto-head-actions">
-          <Button icon={<DownloadOutlined />} onClick={handleExportShipping} disabled={currentIssue?.id == null} loading={exporting}>导出本期</Button>
+          {canExportSensitive && <Button icon={<DownloadOutlined />} onClick={handleExportShipping} disabled={currentIssue?.id == null} loading={exporting}>导出本期</Button>}
+          <Button onClick={() => navigate(`/circulation/${issueId}`)}>发行核对</Button>
           <Button icon={<HistoryOutlined />} onClick={() => setIssueLogDrawerOpen(true)}>操作记录</Button>
         </div>
       </div>
@@ -840,19 +835,19 @@ export default function LogisticsIssueDetail() {
             </div>
           </div>
           <div className="zto-reconcile-metric">
-            <span>确认报数</span>
+            <span>{confirmationSummary ? '确认报数' : '中通报数'}</span>
             <strong>{displayedReportTotal == null ? '—' : displayedReportTotal.toLocaleString()}</strong>
             <small>{displayedReportTotal == null ? '暂无数据' : '份'}</small>
           </div>
           <div className="zto-reconcile-metric">
-            <span>当前计划</span>
+            <span>计划总数</span>
             <strong>{displayedShippingTotal == null ? '—' : displayedShippingTotal.toLocaleString()}</strong>
-            <small>{displayedShippingTotal == null ? '等待数据' : '份'}</small>
+            <small>{displayedShippingTotal == null ? '等待数据' : `应发 ${plan.expected.toLocaleString()} 份`}</small>
           </div>
           <div className="zto-reconcile-metric">
             <span>已归因停发</span>
             <strong className={confirmationSummary?.plan_attributed_quantity ? 'is-success' : ''}>
-              {confirmationSummary?.plan_attributed_quantity?.toLocaleString() ?? '0'}
+              {planMetricsReady ? (confirmationSummary?.plan_attributed_quantity ?? plan.stopped).toLocaleString() : '—'}
             </strong>
             <small>份</small>
           </div>
@@ -876,7 +871,7 @@ export default function LogisticsIssueDetail() {
               </span>
             </div>
             <span className="zto-change-snapshot">
-              确认时 {confirmationSummary.confirmed_shipping_total.toLocaleString()} → 当前 {confirmationSummary.current_shipping_total.toLocaleString()}，
+              确认时 {confirmationSummary.confirmed_shipping_total.toLocaleString()} → 当前 {displayedShippingTotal?.toLocaleString() ?? '—'}，
               <b>{snapshotDelta > 0 ? '+' : ''}{snapshotDelta.toLocaleString()} 份</b>
             </span>
             <div className="zto-change-actions">
@@ -923,7 +918,7 @@ export default function LogisticsIssueDetail() {
           <div className="zto-reconcile-metric">
             <span>计划总数</span>
             <strong>{fulfillment?.planned_quantity?.toLocaleString() ?? '—'}</strong>
-            <small>份 · 含停发归因</small>
+            <small>{fulfillment ? `核销基准 ${fulfillment.expected_quantity.toLocaleString()} 份` : '等待数据'}</small>
           </div>
           <div className="zto-reconcile-metric">
             <span>实际发出</span>
@@ -959,7 +954,7 @@ export default function LogisticsIssueDetail() {
                 ? `${fulfillment.latest_import.unmatched_rows}个未匹配运单、${fulfillment.latest_import.unresolved_quantity.toLocaleString()}份仍可继续人工关联。`
                 : '可补录运单，或对停刊、取消寄送份数登记无需发货原因。'}</span>
             </div>
-            <Button size="small" onClick={() => navigate(`/logistics/issues/${issueId}/waybills/import`)}>继续处理</Button>
+            {canMutate && <Button size="small" onClick={() => navigate(`/logistics/issues/${issueId}/waybills/import`)}>继续处理</Button>}
           </div>
         )}
       </Card>}
@@ -999,14 +994,14 @@ export default function LogisticsIssueDetail() {
             </div>
             <div className="zto-list-head-actions">
               <span>
-                <b>{allDetails.length.toLocaleString()}</b> 条 ·{' '}
                 {activeSection === 'plan' ? <>
-                  计划总数 <b>{allShippingTotal.toLocaleString()}</b> 份 · 应发 <b>{allExpectedShippingTotal.toLocaleString()}</b> 份 · 停发 <b>{allStoppedTotal.toLocaleString()}</b> 份
-                </> : <>实际寄出 <b>{(fulfillment?.actual_shipped_quantity ?? 0).toLocaleString()}</b> 份</>}
+                  有效计划 <b>{plan.count.toLocaleString()}</b> 条 · 计划总数 <b>{plan.planned.toLocaleString()}</b> 份 · 应发 <b>{plan.expected.toLocaleString()}</b> 份 · 停发 <b>{plan.stopped.toLocaleString()}</b> 份
+                </> : <>实际寄出 <b>{fulfillment?.actual_shipped_quantity.toLocaleString() ?? '—'}</b> 份</>}
               </span>
               {activeSection === 'actual' && !!fulfillment?.latest_import?.unmatched_rows && (
                 <Button
                   className="zto-import-exception-button"
+                  disabled={!canMutate}
                   onClick={() => navigate(`/logistics/issues/${issueId}/waybills/import`)}
                 >
                   导入异常 {fulfillment.latest_import.unmatched_rows.toLocaleString()} 行
@@ -1091,7 +1086,7 @@ export default function LogisticsIssueDetail() {
               <Button type="link" disabled={!hasShippingFilters} onClick={() => setShippingFilters({})}>清除筛选</Button>
               <span className="zto-toolbar-count">
                 共 <b>{detailsIsError ? '—' : visibleDetails.length}</b> 条 · {activeSection === 'plan' ? <>
-                  应发 <b>{detailsIsError ? '—' : visibleExpectedShippingTotal.toLocaleString()}</b> 份 · 停发 <b>{detailsIsError ? '—' : visibleStoppedTotal.toLocaleString()}</b> 份
+                  有效计划 <b>{visiblePlan.count}</b> 条 · 应发 <b>{visiblePlan.expected.toLocaleString()}</b> 份 · 停发 <b>{visiblePlan.stopped.toLocaleString()}</b> 份
                 </> : <>实际寄出 <b>{detailsIsError ? '—' : visibleActualTotal.toLocaleString()}</b> 份</>}
               </span>
             </div>
@@ -1451,7 +1446,7 @@ export default function LogisticsIssueDetail() {
         width={720}
       >
         {(() => {
-          const changed = allDetails.filter((d) => d.sync_status !== 'synced');
+          const changed = allDetails.filter((d) => d.sync_status !== 'synced' || (!inShippingPlan(d) && d.source_type !== 'complaint_makeup'));
           const adjustments = fulfillment?.adjustments ?? [];
           return <div className="zto-change-modal-sections">
             <section>
@@ -1470,7 +1465,8 @@ export default function LogisticsIssueDetail() {
                   { title: '份数', dataIndex: 'quantity', width: 70, align: 'right' },
                   { title: '状态', key: 'state', width: 110, render: (_: unknown, item) => item.is_attributed
                     ? <Tag color="green">已归因</Tag>
-                    : <Button type="link" size="small" onClick={() => navigate(`/logistics/issues/${issueId}/waybills/import`)}>补充归属</Button> },
+                    : canMutate ? <Button type="link" size="small" onClick={() => navigate(`/logistics/issues/${issueId}/waybills/import`)}>补充归属</Button>
+                    : <Tag color="orange">待补充归属</Tag> },
                 ]}
               /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无非运单核销记录" />}
             </section>
@@ -1486,7 +1482,7 @@ export default function LogisticsIssueDetail() {
                   { title: '渠道', dataIndex: 'channel', render: (v: string) => v || '—' },
                   { title: '签约公司', dataIndex: 'company', render: (v: string | null) => v || '—' },
                   { title: '份数', dataIndex: 'quantity', width: 70, align: 'right' },
-                  { title: '同步状态', dataIndex: 'sync_status', width: 100, render: (v: string) => <Tag color={v === 'orphaned' ? 'red' : 'orange'}>{v === 'orphaned' ? '孤立' : '人工修改'}</Tag> },
+                  { title: '同步状态', dataIndex: 'sync_status', width: 100, render: (_, row) => inShippingPlan(row) ? <Tag color="orange">人工修改</Tag> : <Tag color="red">来源失效</Tag> },
                 ]}
               /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本期无人工修改 / 孤立明细" />}
             </section>
@@ -1499,7 +1495,7 @@ export default function LogisticsIssueDetail() {
           <DrawerTitle
             icon="🚚"
             title={(activeSection === 'actual' ? detailDrawerRecord.actual_name : detailDrawerRecord.name) || detailDrawerRecord.name || (activeSection === 'plan' ? '计划明细' : '实际发货明细')}
-            description={`${detailDrawerRecord.channel || '未分类'} · ${activeSection === 'plan' ? '发货计划' : '实际发货'} #${detailDrawerRecord.id}`}
+            description={`${activeSection === 'plan' ? '发货计划' : '实际发货'} #${detailDrawerRecord.id}`}
             tone={activeSection === 'plan' ? 'neutral' : detailDrawerRecord.fulfillment_status === 'partial' ? 'warning' : detailDrawerRecord.fulfillment_status === 'pending' ? 'neutral' : 'success'}
             status={(
               <StatusPill tone={activeSection === 'plan' ? (detailDrawerRecord.status === '停发' ? 'warning' : 'success') : detailDrawerRecord.fulfillment_status === 'partial' ? 'warning' : detailDrawerRecord.fulfillment_status === 'pending' ? 'neutral' : 'success'}>
@@ -1515,13 +1511,13 @@ export default function LogisticsIssueDetail() {
         footer={detailDrawerRecord ? (
           <div className="app-drawer-footer zto-detail-drawer-footer">
             <Button icon={<HistoryOutlined />} onClick={() => handleShowLogs(detailDrawerRecord)}>操作日志</Button>
-            {activeSection === 'actual' && canMutate && (
+            {activeSection === 'actual' && canEditDetail && (
               <Button onClick={() => handleOpenActualRecipient(detailDrawerRecord)}>调整实发信息</Button>
             )}
-            {activeSection === 'actual' && canMutate && detailDrawerRecord.shipping_requirement !== 'no_tracking_required' && detailDrawerRecord.handled_quantity < detailDrawerRecord.quantity && (
+            {activeSection === 'actual' && canEditDetail && detailDrawerRecord.shipping_requirement !== 'no_tracking_required' && detailDrawerRecord.handled_quantity < detailDrawerRecord.quantity && (
               <Button onClick={() => handleOpenPackage(detailDrawerRecord)}>补录运单</Button>
             )}
-            {canMutate && (activeSection === 'plan' || detailDrawerRecord.shipping_requirement === 'no_tracking_required' || !detailDrawerRecord.package_count) && (
+            {canEditDetail && (activeSection === 'plan' || detailDrawerRecord.shipping_requirement === 'no_tracking_required' || !detailDrawerRecord.package_count) && (
               <Popover
                 trigger="click"
                 placement="topRight"
@@ -1545,7 +1541,7 @@ export default function LogisticsIssueDetail() {
                 <Button icon={<MoreOutlined />}>更多</Button>
               </Popover>
             )}
-            {activeSection === 'plan' && canMutate && <Button type="primary" onClick={() => handleEdit(detailDrawerRecord)}>编辑计划</Button>}
+            {activeSection === 'plan' && canEditDetail && <Button type="primary" onClick={() => handleEdit(detailDrawerRecord)}>编辑计划</Button>}
           </div>
         ) : null}
       >
@@ -1561,7 +1557,7 @@ export default function LogisticsIssueDetail() {
               <h3>{activeSection === 'actual' ? '计划收件信息' : '收件与计划信息'}</h3>
               <div className="zto-detail-facts">
                 <div><span>联系电话</span><strong>{detailDrawerRecord.phone || '—'}</strong></div>
-                <div><span>渠道</span><strong><Tag color={channelColors[detailDrawerRecord.channel] || 'default'}>{detailDrawerRecord.channel || '—'}</Tag></strong></div>
+                <div><span>渠道</span><strong><Tag color={channelColors[detailDrawerRecord.channel] || 'default'}>{detailDrawerRecord.channel || '未分类'}</Tag></strong></div>
                 <div><span>子渠道</span><strong>{detailDrawerRecord.sub_channel || '—'}</strong></div>
                 <div className="is-wide"><span>收件地址</span><strong>{detailDrawerRecord.address || '—'}</strong></div>
                 <div><span>签约公司</span><strong>{detailDrawerRecord.company || '—'}</strong></div>
@@ -1575,8 +1571,8 @@ export default function LogisticsIssueDetail() {
               <h3>实际收件信息</h3>
               <div className="zto-detail-facts">
                 <div><span>实际收件人</span><strong>{detailDrawerRecord.actual_name || detailDrawerRecord.name || '—'}</strong></div>
-                <div><span>实际电话</span><strong>{detailDrawerRecord.actual_phone || detailDrawerRecord.phone || '—'}</strong></div>
-                <div className="is-wide"><span>实际地址</span><strong>{detailDrawerRecord.actual_address || detailDrawerRecord.address || '—'}</strong></div>
+                <div><span>实际电话</span><strong>{drawerActualPhone && drawerActualPhone === detailDrawerRecord.phone ? '与计划一致' : drawerActualPhone || '—'}</strong></div>
+                <div className="is-wide"><span>实际地址</span><strong>{drawerActualAddress && drawerActualAddress === detailDrawerRecord.address ? '与计划一致' : drawerActualAddress || '—'}</strong></div>
                 <div><span>信息来源</span><strong>{detailDrawerRecord.actual_name ? <Tag color="orange">实际发货已调整</Tag> : <Tag color="blue">沿用发货计划</Tag>}</strong></div>
                 {detailDrawerRecord.actual_adjustment_reason && <div><span>调整原因</span><strong>{detailDrawerRecord.actual_adjustment_reason}</strong></div>}
               </div>
@@ -1720,7 +1716,7 @@ export default function LogisticsIssueDetail() {
         footer={(
           <div className="app-drawer-footer">
             <span className="app-drawer-footer-tip"><b>✓</b>按发生时间展示新增、编辑与删除记录</span>
-            <Button type="primary" onClick={() => { setLogDrawerOpen(false); setLogRecordId(null); }}>关闭</Button>
+            <Button onClick={() => { setLogDrawerOpen(false); setLogRecordId(null); }}>关闭</Button>
           </div>
         )}
       >
@@ -1751,7 +1747,7 @@ export default function LogisticsIssueDetail() {
                         {Object.entries(log.changes).map(([field, val]) => {
                           const v = val as { old: any; new: any };
                           return (
-                            <div key={field} style={{ marginBottom: 2 }}>
+                            <div key={field} style={{ marginBottom: 2, wordBreak: 'break-word' }}>
                               <span style={{ color: 'var(--color-text-secondary)' }}>{fieldLabels[field] || field}：</span>
                               <span style={{ textDecoration: 'line-through', color: 'var(--color-text-secondary)' }}>{v.old ?? '空'}</span>
                               {' → '}
@@ -1766,7 +1762,7 @@ export default function LogisticsIssueDetail() {
                         {Object.entries(log.changes)
                           .filter(([, v]) => v != null && v !== '' && v !== 0)
                           .map(([field, v]) => (
-                            <div key={field} style={{ marginBottom: 2 }}>
+                            <div key={field} style={{ marginBottom: 2, wordBreak: 'break-word' }}>
                               <span style={{ color: 'var(--color-text-secondary)' }}>{fieldLabels[field] || field}：</span>
                               <span>{String(v)}</span>
                             </div>

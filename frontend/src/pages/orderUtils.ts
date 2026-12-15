@@ -12,7 +12,7 @@ import type {
   SubscriptionTerm,
   TargetStatus,
 } from '../api/orders';
-import type { AddressAllocation, PostalAddressChange } from '../api/postal';
+import type { AddressAllocation, PostalAddressChange, PostalSlotStatus } from '../api/postal';
 import dayjs from 'dayjs';
 
 // =============================================================================
@@ -158,6 +158,13 @@ export function orderItemStatusLabel(value: OrderItemStatus): string {
   return ORDER_ITEM_STATUS_LABELS[value] ?? String(value);
 }
 
+export const SLOT_STATUS_META = {
+  normal: { label: '正常履约', tone: 'success' },
+  pending_replacement: { label: '待顶替', tone: 'warning' },
+  gift_kept: { label: '原读者收完', tone: 'info' },
+  replaced: { label: '已换人顶替', tone: 'neutral' },
+} as const satisfies Record<PostalSlotStatus, { label: string; tone: string }>;
+
 const TARGET_STATUS_LABELS: Record<TargetStatus, string> = {
   active: '有效',
   suspended: '暂停',
@@ -197,6 +204,11 @@ const EVENT_TYPE_LABELS: Record<OrderEventType, string> = {
   refunded: '退款',
   cancelled: '取消订单',
   payment_recorded: '记录收款',
+  invoice_registered: '登记正票',
+  invoice_reversed: '登记冲红',
+  shipment_dispatched: '中通已寄出',
+  makeup_dispatched: '库存补发已寄出',
+  postal_delivery_registered: '登记邮局投递段',
   postal_complaint_created: '新增投诉工单',
   postal_complaint_handled: '处理投诉',
   postal_complaint_followed_up: '投诉回访',

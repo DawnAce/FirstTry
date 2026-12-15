@@ -18,6 +18,8 @@ export interface PeriodRow {
   actual_shipped_total: number; // 实际寄出，含无需运单
   handled_total: number; // 已核销，含无需发货
   pending_quantity: number;
+  expected_quantity?: number;
+  reconciliation_pending_quantity?: number;
   delta: number; // 报数 − 发货（正=少发）
   is_match: boolean;
   detail_count: number;

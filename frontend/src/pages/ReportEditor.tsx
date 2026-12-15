@@ -1,5 +1,6 @@
 import ChannelDemandPrint from '../components/ChannelDemandPrint';
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useLayoutEffect, useRef } from 'react';
+import { isAxiosError } from 'axios';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -29,6 +30,9 @@ import {
   FileSearchOutlined,
 } from '@ant-design/icons';
 import { getIssue, updateIssue, deleteIssue } from '../api/issues';
+import type { Issue } from '../api/issues';
+import { getApiErrorMessage } from '../api/errorMessage';
+import { appQueryKeys, invalidateReportDomain } from '../api/invalidation';
 import {
   downloadIssueReportExport,
   getIssueReportExportFallbackFilename,
@@ -39,7 +43,7 @@ import { getReport, updateReport, confirmReport, revokeReport, getRevisions, get
 import type { RevisionRecord } from '../api/reports';
 import { useAuth } from '../contexts/AuthContext';
 import { IssueDeleteConfirmButton } from '../components/IssueDeleteConfirmButton';
-import { DrawerTitle, StatusPill } from '../components/UiPrimitives';
+import { DrawerTitle, PageHeader, StatusPill } from '../components/UiPrimitives';
 import {
   confirmReportSource,
   correctReportSource,
@@ -147,24 +151,123 @@ const DEPARTMENT_OPTIONS = [
   { label: '其他', value: '其他' },
 ];
 
+type IssueSnapshot<T> = { issueId: number; data: T };
+type SaveKind = 'report' | 'temp';
+type ReportEdits = Map<number, ReportEntry>;
+
+// Keep the save queue beside its editor so its timing and lifetime can be regression-tested in Node.
+// eslint-disable-next-line react-refresh/only-export-components
+export function createReportSaveQueue(activeIssueIdRef: { current: number | null }) {
+  const timers = new Map<SaveKind, ReturnType<typeof setTimeout>>();
+  let generation = 0;
+  let tail = Promise.resolve();
+  const isCurrent = (issueId: number, version: number) => (
+    activeIssueIdRef.current === issueId && generation === version
+  );
+  const clearTimer = (kind: SaveKind) => {
+    clearTimeout(timers.get(kind));
+    timers.delete(kind);
+  };
+  const clearTimers = () => {
+    timers.forEach(timer => clearTimeout(timer));
+    timers.clear();
+  };
+  const run = <T, R>(
+    snapshot: IssueSnapshot<T>,
+    write: (snapshot: IssueSnapshot<T>) => Promise<R>,
+    onSaved?: (result: R) => void,
+  ) => {
+    const version = generation;
+    if (!isCurrent(snapshot.issueId, version)) return Promise.resolve(false);
+    const request = tail.then(async () => {
+      if (!isCurrent(snapshot.issueId, version)) return false;
+      try {
+        const result = await write(snapshot);
+        if (!isCurrent(snapshot.issueId, version)) return false;
+        onSaved?.(result);
+        return true;
+      } catch (error) {
+        if (!isCurrent(snapshot.issueId, version)) return false;
+        throw error;
+      }
+    });
+    // A failed request must not block later saves.
+    tail = request.then(() => undefined, () => undefined);
+    return request;
+  };
+  return {
+    run,
+    clearTimer,
+    clearTimers,
+    reset() {
+      generation += 1;
+      clearTimers();
+      tail = Promise.resolve();
+    },
+    schedule<T>(
+      kind: SaveKind,
+      snapshot: IssueSnapshot<T>,
+      save: (snapshot: IssueSnapshot<T>) => Promise<unknown>,
+      onError?: (error: unknown) => void,
+    ) {
+      const version = generation;
+      if (!isCurrent(snapshot.issueId, version)) return;
+      clearTimer(kind);
+      timers.set(kind, setTimeout(() => {
+        timers.delete(kind);
+        if (!isCurrent(snapshot.issueId, version)) return;
+        void save(snapshot).catch(error => {
+          if (isCurrent(snapshot.issueId, version)) onError?.(error);
+        });
+      }, 1500));
+    },
+  };
+}
+
+const reportRevisionsKey = (issueId: number) => [...appQueryKeys.report(issueId), 'revisions'] as const;
+const tempPrintDetailsKey = (issueId: number) => [...appQueryKeys.report(issueId), 'tempDetails'] as const;
+const reportPayload = (entries: Iterable<ReportEntry>) => Array.from(entries, ({ category, sub_category, value }) => ({ category, sub_category, value }));
+
+function reportConfirmationError(error: unknown): string {
+  const fallback = '本次报数没有确认成功，请核对当前状态后重试';
+  if (isAxiosError<{ detail?: unknown }>(error) && error.response?.status === 422) {
+    const detail = error.response.data?.detail;
+    if (Array.isArray(detail)) {
+      // 报数业务校验返回 field/message，转换为共享错误处理所识别的 msg。
+      const validation = (detail as unknown[]).map(item => {
+        if (!item || typeof item !== 'object') return item;
+        const { field, message } = item as { field?: unknown; message?: unknown };
+        return typeof message === 'string'
+          ? { msg: typeof field === 'string' ? `${field}：${message}` : message }
+          : item;
+      });
+      return getApiErrorMessage({ response: { status: 422, data: { detail: validation } } }, fallback);
+    }
+  }
+  return getApiErrorMessage(error, fallback);
+}
+
 export default function ReportEditor() {
   const { issueId } = useParams<{ issueId: string }>();
+  const parsedIssueId = Number(issueId);
+  const numericIssueId = /^\d+$/.test(issueId ?? '') && Number.isSafeInteger(parsedIssueId) && parsedIssueId > 0
+    ? parsedIssueId : 0;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { isAdmin, canMutate } = useAuth();
+  const { isAdmin, canMutate, canExportSensitive } = useAuth();
   const [saving, setSaving] = useState(false);
-  const [entries, setEntries] = useState<ReportEntry[]>([]);
+  const [flushingDraft, setFlushingDraft] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const entriesRef = useRef<ReportEntry[]>([]);
-  const confirmedRef = useRef<boolean | null>(null);
+  const activeIssueIdRef = useRef<number | null>(null);
+  const saveQueueRef = useRef<ReturnType<typeof createReportSaveQueue> | null>(null);
+  const issueDialogRef = useRef<ReturnType<typeof Modal.confirm> | null>(null);
+  const [reportDraft, setReportDraft] = useState<IssueSnapshot<ReportEdits> | null>(null);
+  const reportDraftRef = useRef<IssueSnapshot<ReportEdits> | null>(null);
+  const [tempDraft, setTempDraft] = useState<IssueSnapshot<TempPrintDetail[]> | null>(null);
+  const tempDraftRef = useRef<IssueSnapshot<TempPrintDetail[]> | null>(null);
   const [revokeModalVisible, setRevokeModalVisible] = useState(false);
   const [revokeReason, setRevokeReason] = useState('');
   const [revoking, setRevoking] = useState(false);
-  const [tempDetails, setTempDetails] = useState<TempPrintDetail[]>([]);
-  const [tempDetailsLoaded, setTempDetailsLoaded] = useState(false);
-  const tempDetailsRef = useRef<TempPrintDetail[]>([]);
-  const tempDetailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [sourceChannel, setSourceChannel] = useState<ReportSourceChannel>('postal');
   const [sourceDocumentType, setSourceDocumentType] = useState<ReportSourceDocumentType>('weekly');
@@ -180,196 +283,219 @@ export default function ReportEditor() {
   const [shippingTracking, setShippingTracking] = useState('');
   const [shippingSaving, setShippingSaving] = useState(false);
 
-  const { data: issue, isLoading: issueLoading } = useQuery({
-    queryKey: ['issue', issueId],
-    queryFn: async () => {
-      const res = await getIssue(Number(issueId));
-      return res.data;
-    },
-    enabled: !!issueId,
+  const issueQuery = useQuery({
+    queryKey: appQueryKeys.issue(numericIssueId),
+    queryFn: async () => (await getIssue(numericIssueId)).data,
+    enabled: numericIssueId > 0,
   });
-
-  const { data: report, isLoading: reportLoading } = useQuery({
-    queryKey: ['report', issueId],
-    queryFn: async () => {
-      const res = await getReport(Number(issueId));
-      return res.data;
-    },
-    enabled: !!issueId,
+  const reportQuery = useQuery({
+    queryKey: appQueryKeys.report(numericIssueId),
+    queryFn: async () => (await getReport(numericIssueId)).data,
+    enabled: numericIssueId > 0,
   });
-
-  const { data: sourceSummary, isLoading: sourceLoading } = useQuery({
-    queryKey: ['reportSources', issueId],
-    queryFn: async () => {
-      const res = await getIssueReportSources(Number(issueId));
-      return res.data;
-    },
-    enabled: !!issueId,
+  const sourceQuery = useQuery({
+    queryKey: appQueryKeys.reportSources(numericIssueId),
+    queryFn: async () => (await getIssueReportSources(numericIssueId)).data,
+    enabled: numericIssueId > 0,
   });
-
-  const loading = issueLoading || reportLoading;
+  const revisionQuery = useQuery({
+    queryKey: reportRevisionsKey(numericIssueId),
+    queryFn: async () => (await getRevisions(numericIssueId)).data,
+    enabled: numericIssueId > 0,
+  });
+  const tempQuery = useQuery({
+    queryKey: tempPrintDetailsKey(numericIssueId),
+    queryFn: async () => (await getTempPrintDetails(numericIssueId)).data,
+    enabled: numericIssueId > 0,
+  });
+  const { data: issue } = issueQuery;
+  const { data: report } = reportQuery;
+  const { data: sourceSummary } = sourceQuery;
+  const { data: revisions } = revisionQuery;
   const isConfirmed = issue?.status === 'confirmed';
+  const isDraft = issue?.status === 'draft';
+  const localReport = isDraft && reportDraft?.issueId === numericIssueId ? reportDraft : null;
+  const localTemp = isDraft && tempDraft?.issueId === numericIssueId ? tempDraft : null;
+  const entries = report?.entries.map(entry => localReport?.data.get(entry.id) ?? entry) ?? [];
+  const tempDetails = localTemp?.data ?? tempQuery.data ?? [];
 
-  // Sync entries from server data on initial load or after revoke
-  useEffect(() => {
-    if (!report) return;
-    if (entries.length === 0) {
-      setEntries(report.entries);
-      entriesRef.current = report.entries;
-    }
-  }, [report]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // After revoke (confirmed → draft), refresh entries from server
-  useEffect(() => {
-    if (isConfirmed === false && confirmedRef.current === true && report) {
-      setEntries(report.entries);
-      entriesRef.current = report.entries;
-      setSaveStatus('idle');
-    }
-    confirmedRef.current = isConfirmed ?? null;
-  }, [isConfirmed]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Fetch revision history
-  const { data: revisions } = useQuery({
-    queryKey: ['revisions', issueId],
-    queryFn: async () => {
-      const res = await getRevisions(Number(issueId));
-      return res.data;
-    },
-    enabled: !!issueId,
-  });
-
-  // Fetch temp print details
-  const { data: tempDetailsData } = useQuery({
-    queryKey: ['tempDetails', issueId],
-    queryFn: async () => {
-      const res = await getTempPrintDetails(Number(issueId));
-      return res.data;
-    },
-    enabled: !!issueId,
-  });
-
-  useEffect(() => {
-    if (tempDetailsData && !tempDetailsLoaded) {
-      setTempDetails(tempDetailsData);
-      tempDetailsRef.current = tempDetailsData;
-      setTempDetailsLoaded(true);
-    }
-  }, [tempDetailsData]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const saveTempDetails = useCallback(async () => {
-    if (!issueId || tempDetailsRef.current.length === 0) return;
-    try {
-      await updateTempPrintDetails(Number(issueId), tempDetailsRef.current);
-      queryClient.invalidateQueries({ queryKey: ['tempDetails', issueId] });
-      queryClient.invalidateQueries({ queryKey: ['report', issueId] });
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '保存明细失败');
-    }
-  }, [issueId, queryClient]);
-
-  const handleAddTempDetail = () => {
-    const newDetail: TempPrintDetail = {
-      department: '营报传媒',
-      quantity: 0,
-      self_quantity: 0,
+  // App also remounts this editor per route key. Invalidate callbacks at commit time, before timers can run.
+  useLayoutEffect(() => {
+    activeIssueIdRef.current = numericIssueId > 0 ? numericIssueId : null;
+    const queue = createReportSaveQueue(activeIssueIdRef);
+    saveQueueRef.current = queue;
+    return () => {
+      activeIssueIdRef.current = null;
+      queue.reset();
+      saveQueueRef.current = null;
+      reportDraftRef.current = null;
+      tempDraftRef.current = null;
+      issueDialogRef.current?.destroy();
+      issueDialogRef.current = null;
     };
-    const updated = [...tempDetails, newDetail];
-    setTempDetails(updated);
-    tempDetailsRef.current = updated;
-    saveTempDetails();
+  }, [numericIssueId]);
+
+  if (reportDraft && reportDraft.issueId !== numericIssueId) setReportDraft(null);
+  if (tempDraft && tempDraft.issueId !== numericIssueId) setTempDraft(null);
+
+  const isActiveIssue = (boundIssueId: number) => activeIssueIdRef.current === boundIssueId;
+  const assertWritableDraft = (boundIssueId: number) => {
+    if (!isActiveIssue(boundIssueId) || !canMutate
+      || queryClient.getQueryData<Issue>(appQueryKeys.issue(boundIssueId))?.status !== 'draft') {
+      throw new Error('刊期已切换或报数已锁定');
+    }
   };
 
-  const handleRemoveTempDetail = (index: number) => {
-    const updated = tempDetails.filter((_, i) => i !== index);
-    setTempDetails(updated);
-    tempDetailsRef.current = updated;
-    saveTempDetails();
+  const saveReportDraft = async (snapshot: IssueSnapshot<ReportEdits>) => saveQueueRef.current?.run(snapshot, async current => {
+    if (reportDraftRef.current !== current) return false;
+    assertWritableDraft(current.issueId);
+    const reportEdits = [...current.data.values()];
+    const hasAllocations = tempDraftRef.current?.issueId === current.issueId
+      || (queryClient.getQueryData<TempPrintDetail[]>(tempPrintDetailsKey(current.issueId))?.length ?? 0) > 0;
+    const payload = reportPayload(hasAllocations ? reportEdits.filter(edit => (
+      edit.category !== 'social_use' || edit.sub_category !== '临时加印_自留'
+    )) : reportEdits);
+    if (payload.length > 0) {
+      setSaveStatus('saving');
+      await updateReport(current.issueId, payload);
+      await invalidateReportDomain(queryClient, { issueId: current.issueId });
+    }
+    return true;
+  }, wroteReport => {
+    if (!wroteReport || reportDraftRef.current !== snapshot) return;
+    reportDraftRef.current = null;
+    setReportDraft(null);
+    setSaveStatus('saved');
+  });
+
+  const saveTempDraft = async (snapshot: IssueSnapshot<TempPrintDetail[]>) => saveQueueRef.current?.run(snapshot, async current => {
+    if (tempDraftRef.current !== current) return false;
+    assertWritableDraft(current.issueId);
+    // An empty snapshot removes the last allocation rather than leaving it on the server.
+    await updateTempPrintDetails(current.issueId, current.data);
+    await invalidateReportDomain(queryClient, { issueId: current.issueId });
+    return true;
+  }, wroteDetails => {
+    if (!wroteDetails || tempDraftRef.current !== snapshot) return;
+    tempDraftRef.current = null;
+    setTempDraft(null);
+  });
+
+  const handleTempDetailsChange = (next: TempPrintDetail[], immediate = false) => {
+    if (!isDraft || !canMutate || !isActiveIssue(numericIssueId) || !tempQuery.isSuccess) return;
+    const queue = saveQueueRef.current;
+    if (!queue) return;
+    const snapshot = { issueId: numericIssueId, data: next };
+    tempDraftRef.current = snapshot;
+    setTempDraft(snapshot);
+    const onError = (error: unknown) => {
+      if (tempDraftRef.current !== snapshot) return;
+      setSaveStatus('error');
+      message.error(getApiErrorMessage(error, '保存临时加印明细失败'));
+    };
+    if (immediate) {
+      queue.clearTimer('temp');
+      void saveTempDraft(snapshot).catch(onError);
+    } else {
+      queue.schedule('temp', snapshot, saveTempDraft, onError);
+    }
   };
 
-  const handleTempDetailChange = (index: number, field: keyof TempPrintDetail, value: any) => {
-    const updated = tempDetails.map((d, i) => {
-      if (i !== index) return d;
-      const newD = { ...d, [field]: value };
-      // If department changes away from '其他', clear custom_name
-      if (field === 'department' && value !== '其他') {
-        newD.custom_name = null;
-      }
-      // Ensure self_quantity doesn't exceed quantity
-      if (field === 'quantity' && newD.self_quantity > (value as number)) {
-        newD.self_quantity = value as number;
-      }
-      return newD;
+  const handleAddTempDetail = () => handleTempDetailsChange([
+    ...tempDetails, { department: '营报传媒', quantity: 0, self_quantity: 0 },
+  ], true);
+  const handleRemoveTempDetail = (index: number) => handleTempDetailsChange(tempDetails.filter((_, i) => i !== index), true);
+
+  const handleTempDetailChange = <K extends keyof TempPrintDetail>(index: number, field: K, value: TempPrintDetail[K]) => {
+    handleTempDetailsChange(tempDetails.map((detail, i) => {
+      if (i !== index) return detail;
+      const updated = { ...detail, [field]: value };
+      if (field === 'department' && updated.department !== '其他') updated.custom_name = null;
+      updated.self_quantity = Math.min(updated.self_quantity, updated.quantity);
+      return updated;
+    }));
+  };
+
+  const handleValueChange = (entryId: number, value: number | null | undefined) => {
+    if (!isDraft || !canMutate || !isActiveIssue(numericIssueId)) return;
+    const entry = entries.find(item => item.id === entryId);
+    if (!entry || entry.value === (value ?? 0)) return;
+    const previousDraft = reportDraftRef.current;
+    const data = new Map(previousDraft?.issueId === numericIssueId ? previousDraft.data : undefined);
+    data.set(entryId, { ...entry, value: value ?? 0 });
+    const snapshot = { issueId: numericIssueId, data };
+    if (entry.category === 'social_use' && entry.sub_category === '临时加印' && !value) {
+      // Saving a zero total removes the allocations on the server. Do not replay an older allocation afterwards.
+      saveQueueRef.current?.clearTimer('temp');
+      tempDraftRef.current = null;
+      setTempDraft(null);
+    }
+    reportDraftRef.current = snapshot;
+    setReportDraft(snapshot);
+    setSaveStatus('idle');
+    saveQueueRef.current?.schedule('report', snapshot, saveReportDraft, error => {
+      if (reportDraftRef.current !== snapshot) return;
+      setSaveStatus('error');
+      message.error(getApiErrorMessage(error, '自动保存报数失败'));
     });
-    setTempDetails(updated);
-    tempDetailsRef.current = updated;
+  };
 
-    // Debounced save to avoid race conditions with rapid keystrokes
-    if (tempDetailTimerRef.current) clearTimeout(tempDetailTimerRef.current);
-    tempDetailTimerRef.current = setTimeout(() => saveTempDetails(), 1500);
+  const flushDrafts = async () => {
+    const boundIssueId = numericIssueId;
+    assertWritableDraft(boundIssueId);
+    const currentReport = reportDraftRef.current;
+    const currentTemp = tempDraftRef.current;
+    const queue = saveQueueRef.current;
+    queue?.clearTimers();
+    setFlushingDraft(true);
+    try {
+      const saves = [];
+      if (currentReport?.issueId === boundIssueId) saves.push(saveReportDraft(currentReport));
+      if (currentTemp?.issueId === boundIssueId) saves.push(saveTempDraft(currentTemp));
+      await Promise.all(saves);
+      // Prevent the caller from requesting a channel-demand preview for an abandoned editor.
+      if (queue !== saveQueueRef.current) throw new Error('刊期已切换');
+      assertWritableDraft(boundIssueId);
+      if (!reportDraftRef.current) setSaveStatus('saved');
+    } catch (error) {
+      if (isActiveIssue(boundIssueId) && queue === saveQueueRef.current) setSaveStatus('error');
+      throw error;
+    } finally {
+      if (isActiveIssue(boundIssueId) && queue === saveQueueRef.current) setFlushingDraft(false);
+    }
+  };
+
+  const handleSaveDraft = async () => {
+    try {
+      await flushDrafts();
+    } catch (error) {
+      if (isActiveIssue(numericIssueId)) message.error(getApiErrorMessage(error, '保存草稿失败'));
+    }
   };
 
   const handleRevoke = async () => {
-    if (!issueId) return;
+    const boundIssueId = numericIssueId;
+    if (!isActiveIssue(boundIssueId)) return;
+    saveQueueRef.current?.reset();
     setRevoking(true);
     try {
-      await revokeReport(Number(issueId), revokeReason || undefined);
+      await revokeReport(boundIssueId, revokeReason || undefined);
+      await invalidateReportDomain(queryClient, { issueId: boundIssueId });
+      if (!isActiveIssue(boundIssueId)) return;
+      reportDraftRef.current = null;
+      tempDraftRef.current = null;
+      setReportDraft(null);
+      setTempDraft(null);
       message.success('已作废，可重新编辑');
       setRevokeModalVisible(false);
       setRevokeReason('');
       setSaveStatus('idle');
-      queryClient.invalidateQueries({ queryKey: ['issue', issueId] });
-      queryClient.invalidateQueries({ queryKey: ['revisions', issueId] });
-      queryClient.invalidateQueries({ queryKey: ['report', issueId] });
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '作废失败');
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '作废失败'));
     } finally {
-      setRevoking(false);
+      if (isActiveIssue(boundIssueId)) setRevoking(false);
     }
   };
-
-  // Auto-save: persist to server after 1.5s of no edits
-  const doSave = useCallback(async () => {
-    if (!issueId || entriesRef.current.length === 0) return;
-    // Skip auto-save if issue is already confirmed (race condition guard)
-    if (confirmedRef.current) return;
-    setSaveStatus('saving');
-    try {
-      const payload = entriesRef.current.map(entry => ({
-        category: entry.category,
-        sub_category: entry.sub_category,
-        value: entry.value,
-      }));
-      await updateReport(Number(issueId), payload);
-      queryClient.invalidateQueries({ queryKey: ['report', issueId] });
-      setSaveStatus('saved');
-    } catch (err) {
-      console.error('Auto-save failed:', err);
-      setSaveStatus('error');
-    }
-  }, [issueId, queryClient]);
-
-  const handleValueChange = (entryId: number, value: number | null | undefined) => {
-    if (isConfirmed) return;
-    const updated = entries.map(entry =>
-      entry.id === entryId ? { ...entry, value: value ?? 0 } : entry
-    );
-    setEntries(updated);
-    entriesRef.current = updated;
-
-    // Debounced auto-save
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    setSaveStatus('idle');
-    saveTimerRef.current = setTimeout(() => doSave(), 1500);
-  };
-
-  // Cleanup timers on unmount
-  useEffect(() => {
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      if (tempDetailTimerRef.current) clearTimeout(tempDetailTimerRef.current);
-    };
-  }, []);
 
   const calculateTotal = () => {
     // Exclude sub-allocations and deprecated extras
@@ -397,73 +523,86 @@ export default function ReportEditor() {
       .reduce((sum, entry) => sum + entry.value, 0);
   };
 
-  const handleConfirm = async () => {
-    if (!issueId) return;
-    // Flush any pending auto-save
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    setSaving(true);
-    setSaveStatus('idle');
-    try {
-      const payload = entriesRef.current.length > 0
-        ? entriesRef.current.map(entry => ({
-            category: entry.category,
-            sub_category: entry.sub_category,
-            value: entry.value,
-          }))
-        : entries.map(entry => ({
-            category: entry.category,
-            sub_category: entry.sub_category,
-            value: entry.value,
-          }));
-      // Confirm accepts the latest values and persists them in the same DB
-      // transaction, avoiding a separate full save round-trip.
-      const confirmRes = await confirmReport(Number(issueId), payload);
-      const confirmData = confirmRes.data;
-      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      queryClient.invalidateQueries({ queryKey: ['issues'] });
-      queryClient.invalidateQueries({ queryKey: ['issue', issueId] });
-      message.success('确认成功');
-      if ((confirmData.shipping_details_copied ?? 0) > 0) {
-        message.info(`已从上一期复制 ${confirmData.shipping_details_copied} 条 ZTO-MF`);
-      }
-      if (confirmData.warning) {
-        Modal.warning({
-          title: '中通发货份数不一致',
-          content: confirmData.warning,
-          okText: '确定',
-          onOk: () => navigate('/print'),
-        });
-      } else {
-        navigate('/print');
-      }
-    } catch (err: any) {
-      const msg = err.response?.data?.detail;
-      if (msg) {
-        if (Array.isArray(msg)) {
-          msg.forEach((e: any) => {
-            const reason = e.message || e.msg || '存在未处理的数据问题';
-            message.error(e.field ? `${e.field}：${reason}` : reason);
+  const openReportConfirmation = (issueNumber: number, total: number) => {
+    const boundIssueId = numericIssueId;
+    const queue = saveQueueRef.current;
+    if (!queue || !isActiveIssue(boundIssueId) || !isDraft || !canMutate) return;
+    const snapshot = {
+      issueId: boundIssueId,
+      data: reportPayload(entries.map(entry => (
+        entry.category === 'social_use' && entry.sub_category === '临时加印_自留' && (localTemp || tempDetails.length > 0)
+          ? { ...entry, value: tempDetails.reduce((sum, detail) => sum + detail.self_quantity, 0) }
+          : entry
+      ))),
+    };
+    issueDialogRef.current = Modal.confirm({
+      title: `确认第 ${issueNumber} 期报数？`,
+      content: (
+        <>
+          <p>本期总印数：<strong>{total.toLocaleString('zh-CN')} 份</strong></p>
+          <p>确认后本期印数将锁定，不能直接修改；如需更改，必须先作废重开。</p>
+        </>
+      ),
+      okText: '确认并锁定',
+      cancelText: '取消',
+      onOk: async () => {
+        if (!isActiveIssue(boundIssueId) || saveQueueRef.current !== queue) return;
+        queue.clearTimers();
+        setSaving(true);
+        try {
+          const pendingTemp = tempDraftRef.current;
+          if (pendingTemp?.issueId === boundIssueId && !(await saveTempDraft(pendingTemp))) return;
+          if (saveQueueRef.current !== queue) return;
+          // Confirm accepts the latest values and persists them in the same DB transaction.
+          await queue.run(snapshot, async current => {
+            assertWritableDraft(current.issueId);
+            const { data } = await confirmReport(current.issueId, current.data);
+            void invalidateReportDomain(queryClient, { issueId: current.issueId });
+            return data;
+          }, data => {
+            reportDraftRef.current = null;
+            setReportDraft(null);
+            message.success('确认成功');
+            if ((data.shipping_details_copied ?? 0) > 0) {
+              message.info(`已从上一期复制 ${data.shipping_details_copied} 条 ZTO-MF`);
+            }
+            if (data.warning) {
+              issueDialogRef.current = Modal.warning({
+                title: '中通发货份数不一致',
+                content: data.warning,
+                okText: '确定',
+                onOk: () => { if (isActiveIssue(boundIssueId)) navigate('/print'); },
+              });
+            } else {
+              navigate('/print');
+            }
           });
-        } else {
-          message.error(`本次报数没有确认成功：${String(msg)}`);
+        } catch (error) {
+          if (isActiveIssue(boundIssueId) && saveQueueRef.current === queue) message.error(reportConfirmationError(error));
+        } finally {
+          if (isActiveIssue(boundIssueId) && saveQueueRef.current === queue) setSaving(false);
         }
-      } else if (err.response?.status >= 500) {
-        message.error('本次报数没有确认成功，数据仍是草稿。请刷新页面后重试；如果仍然失败，请联系管理员。');
-      } else if (!err.response) {
-        message.error('无法连接服务器，本次报数没有确认成功。请检查网络后重试。');
-      } else {
-        message.error('本次报数没有确认成功，请刷新页面后重试。');
-      }
-      console.error('Confirm failed:', err);
-    } finally {
-      setSaving(false);
+      },
+    });
+  };
+
+  const handlePageCountChange = async (value: number | null) => {
+    const boundIssueId = numericIssueId;
+    if (!value || value === issue?.page_count || !isActiveIssue(boundIssueId)) return;
+    try {
+      await updateIssue(boundIssueId, { page_count: value });
+      void invalidateReportDomain(queryClient, { issueId: boundIssueId });
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '保存实际版数失败'));
     }
   };
 
   const handleExport = async () => {
-    if (!issueId || !issue) return;
+    const boundIssueId = numericIssueId;
+    if (!issue || !isActiveIssue(boundIssueId)) return;
     try {
-      const res = await downloadIssueReportExport(Number(issueId));
+      const res = await downloadIssueReportExport(boundIssueId);
+      if (!isActiveIssue(boundIssueId)) return;
       const contentDisposition = res.headers['content-disposition'];
       const filename = resolveDownloadFilename(
         typeof contentDisposition === 'string' ? contentDisposition : undefined,
@@ -475,21 +614,22 @@ export default function ReportEditor() {
       link.download = filename;
       link.click();
       URL.revokeObjectURL(url);
-    } catch {
-      message.error('导出失败');
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '导出失败'));
     }
   };
 
   const handleDeleteIssue = async () => {
-    if (!issueId) return;
+    const boundIssueId = numericIssueId;
+    if (!isActiveIssue(boundIssueId)) return;
     try {
-      await deleteIssue(Number(issueId));
+      await deleteIssue(boundIssueId);
+      void invalidateReportDomain(queryClient, { issueId: boundIssueId });
+      if (!isActiveIssue(boundIssueId)) return;
       message.success(`第 ${issue?.issue_number} 期已删除`);
-      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      queryClient.invalidateQueries({ queryKey: ['issues'] });
       navigate('/print');
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '删除失败');
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '删除失败'));
     }
   };
 
@@ -574,7 +714,8 @@ export default function ReportEditor() {
   };
 
   const handleSourceUpload = async () => {
-    if (!sourceFile || !issue) return;
+    const boundIssueId = numericIssueId;
+    if (!sourceFile || !issue || !isActiveIssue(boundIssueId)) return;
     setSourceUploading(true);
     try {
       const response = await uploadReportSource(
@@ -583,13 +724,14 @@ export default function ReportEditor() {
         issue.issue_number,
         sourceDocumentType,
       );
+      void invalidateReportDomain(queryClient, { issueId: boundIssueId });
+      if (!isActiveIssue(boundIssueId)) return;
       if (response.data.duplicate && response.data.extraction_status === 'confirmed') {
         message.info(sourceOperation === 'replacement'
           ? '文件内容与原归档一致；如只需修改人工核对数字，请使用“更正核对数字”'
           : '这份文件已经归档并确认，无需重复上传');
         setSourceDrawerOpen(false);
         resetSourceDrawer();
-        queryClient.invalidateQueries({ queryKey: ['reportSources', issueId] });
         return;
       }
       setSourcePreview(response.data);
@@ -597,27 +739,27 @@ export default function ReportEditor() {
         ...suggestion,
         issue_number: suggestion.issue_number ?? issue.issue_number,
       })));
-      queryClient.invalidateQueries({ queryKey: ['reportSources', issueId] });
       message.success(response.data.duplicate ? '已找到同一来源文件，请继续完成核对' : '来源文件已归档，识别结果待核对');
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '来源文件上传失败');
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '来源文件上传失败'));
     } finally {
-      setSourceUploading(false);
+      if (isActiveIssue(boundIssueId)) setSourceUploading(false);
     }
   };
 
   const handleSourceReupload = async () => {
-    if (!sourcePreview) return;
+    const boundIssueId = numericIssueId;
+    if (!sourcePreview || !isActiveIssue(boundIssueId)) return;
     try {
       await deleteReportSource(sourcePreview.id);
+      void invalidateReportDomain(queryClient, { issueId: boundIssueId });
+      if (!isActiveIssue(boundIssueId)) return;
       setSourceFile(null);
       setSourcePreview(null);
       setSourceSuggestions([]);
-      await queryClient.invalidateQueries({ queryKey: ['reportSources', issueId] });
       message.success('错误文件已移除，请重新选择正确文件');
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '撤销来源文件失败');
-      throw err;
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '撤销来源文件失败'));
     }
   };
 
@@ -667,7 +809,8 @@ export default function ReportEditor() {
   };
 
   const handleSourceConfirm = async () => {
-    if (!sourcePreview) return;
+    const boundIssueId = numericIssueId;
+    if (!sourcePreview || !isActiveIssue(boundIssueId)) return;
     if (sourceSuggestions.length === 0) {
       message.warning('请至少添加一条来源明细');
       return;
@@ -729,36 +872,33 @@ export default function ReportEditor() {
               : null,
         notes: suggestion.notes,
       }));
+      if (isDraft) await flushDrafts();
+      if (!isActiveIssue(boundIssueId)) return;
       if (sourceOperation === 'correction') {
         if (!sourceReplacementTarget) throw new Error('更正来源不存在');
         await correctReportSource(sourceReplacementTarget.id, confirmedItems);
       } else {
         await confirmReportSource(sourcePreview.id, confirmedItems);
       }
-      const updatedReport = await getReport(Number(issueId));
-      setEntries(updatedReport.data.entries);
-      entriesRef.current = updatedReport.data.entries;
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['reportSources', issueId] }),
-        queryClient.invalidateQueries({ queryKey: ['report', issueId] }),
-      ]);
+      await invalidateReportDomain(queryClient, { issueId: boundIssueId });
+      if (!isActiveIssue(boundIssueId)) return;
       message.success(sourceOperation === 'correction'
         ? '来源核对数字已更正，旧记录已保留为“已替换”'
         : '来源识别与刊期映射已确认');
       setSourceDrawerOpen(false);
       resetSourceDrawer();
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '确认来源失败');
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '确认来源失败'));
     } finally {
-      setSourceConfirming(false);
+      if (isActiveIssue(boundIssueId)) setSourceConfirming(false);
     }
   };
 
   const handleSourceDownload = async (documentId: number, filename: string) => {
     try {
       await downloadReportSource(documentId, filename);
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '下载来源文件失败');
+    } catch (error) {
+      if (isActiveIssue(numericIssueId)) message.error(getApiErrorMessage(error, '下载来源文件失败'));
     }
   };
 
@@ -769,7 +909,8 @@ export default function ReportEditor() {
   };
 
   const handleShippingSave = async () => {
-    if (!shippingItem) return;
+    const boundIssueId = numericIssueId;
+    if (!shippingItem || !isActiveIssue(boundIssueId)) return;
     setShippingSaving(true);
     try {
       await updateReportSourceShipping(shippingItem.id, {
@@ -777,26 +918,43 @@ export default function ReportEditor() {
         tracking_no: shippingTracking.trim() || null,
         shipped_at: shippingQuantity > 0 ? new Date().toISOString() : null,
       });
-      queryClient.invalidateQueries({ queryKey: ['reportSources', issueId] });
+      void invalidateReportDomain(queryClient, { issueId: boundIssueId });
+      if (!isActiveIssue(boundIssueId)) return;
       message.success('补发登记已保存');
       setShippingItem(null);
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '补发登记失败');
+    } catch (error) {
+      if (isActiveIssue(boundIssueId)) message.error(getApiErrorMessage(error, '补发登记失败'));
     } finally {
-      setShippingSaving(false);
+      if (isActiveIssue(boundIssueId)) setShippingSaving(false);
     }
   };
 
-  if (loading) {
+  if (numericIssueId <= 0 || issueQuery.isError || reportQuery.isError
+    || (!issueQuery.isLoading && !reportQuery.isLoading && (issue?.id !== numericIssueId || report?.issue_id !== numericIssueId))) {
+    const retry = () => {
+      if (issueQuery.isError || issue?.id !== numericIssueId) void issueQuery.refetch();
+      if (reportQuery.isError || !report || report.issue_id !== numericIssueId) void reportQuery.refetch();
+    };
+    const loadErrors = [
+      issueQuery.isError && getApiErrorMessage(issueQuery.error, '期数加载失败'),
+      reportQuery.isError && getApiErrorMessage(reportQuery.error, '报数加载失败'),
+    ].filter(Boolean).join('；');
     return (
-      <div style={{ textAlign: 'center', padding: '100px 0' }}>
-        <Spin size="large" />
+      <div className="report-editor-page">
+        <PageHeader title="报数编辑" actions={<Button onClick={() => navigate('/print')}>返回印数管理</Button>} />
+        <Alert
+          type="error"
+          showIcon
+          title={numericIssueId <= 0 ? '期数链接无效' : '未能加载本期报数'}
+          description={numericIssueId <= 0 ? '请从印数管理重新选择期数。' : loadErrors || '未取得本期报数数据，请重试。'}
+          action={numericIssueId > 0 && <Button loading={issueQuery.isFetching || reportQuery.isFetching} onClick={retry}>重试</Button>}
+        />
       </div>
     );
   }
 
-  if (!issue || entries.length === 0) {
-    return <div style={{ padding: 24 }}>数据加载失败</div>;
+  if (!issue || !report || issueQuery.isLoading || reportQuery.isLoading) {
+    return <div className="report-editor-loading" role="status" aria-label="正在加载本期报数"><Spin size="large" /></div>;
   }
 
   const groupedEntries = groupEntriesByCategory();
@@ -818,10 +976,10 @@ export default function ReportEditor() {
     ? Math.round(entries.filter(entry => Number.isFinite(entry.value) && entry.value >= 0).length / entries.length * 100)
     : 0;
   const updatedAt = issue.updated_at?.replace('T', ' ').slice(5, 16) || '—';
-  const tempSelfValue = tempDetails.length > 0
+  const tempSelfValue = localTemp || tempDetails.length > 0
     ? tempDetails.reduce((sum, detail) => sum + detail.self_quantity, 0)
     : (tempSelfEntry?.value ?? 0);
-  const tempExpressDisplayValue = tempDetails.length > 0
+  const tempExpressDisplayValue = localTemp || tempDetails.length > 0
     ? Math.max(tempDetails.reduce((sum, detail) => sum + detail.quantity - detail.self_quantity, 0), 0)
     : tempExpressValue;
   const socialEntries = groupedEntries.social_use ?? [];
@@ -923,7 +1081,7 @@ export default function ReportEditor() {
         ? currentSourceTotal + previewContribution
         : previewContribution;
 
-  const renderEntryControl = (entry: ReportEntry) => isConfirmed || !canMutate ? (
+  const renderEntryControl = (entry: ReportEntry) => !isDraft || !canMutate ? (
     <span className="report-editor-static-count">{formatCount(entry.value)}</span>
   ) : (
     <InputNumber
@@ -1001,7 +1159,7 @@ export default function ReportEditor() {
               )}
               <label className="report-editor-page-count">
                 实际
-                {isConfirmed || !canMutate ? (
+                {!isDraft || !canMutate ? (
                   <b>{issue.page_count ?? 24}</b>
                 ) : (
                   <InputNumber
@@ -1012,13 +1170,7 @@ export default function ReportEditor() {
                     min={4}
                     step={4}
                     precision={0}
-                    onChange={(value) => {
-                      if (value && value !== issue.page_count) {
-                        updateIssue(Number(issueId), { page_count: value }).then(() => {
-                          queryClient.invalidateQueries({ queryKey: ['issue', issueId] });
-                        });
-                      }
-                    }}
+                    onChange={value => { void handlePageCountChange(value); }}
                   />
                 )}
                 版
@@ -1030,15 +1182,16 @@ export default function ReportEditor() {
             </div>
           </div>
           <div className="report-editor-title-actions">
-            <span className={`report-editor-status ${isConfirmed ? 'is-confirmed' : ''}`}>
-              {isConfirmed ? '已确认' : '待确认'}
-            </span>
+            <StatusPill tone={isConfirmed ? 'success' : isDraft ? 'warning' : 'neutral'}>
+              {isConfirmed ? '已确认' : isDraft ? '待确认' : '已导出'}
+            </StatusPill>
             {isConfirmed && (
-              <Button type="primary" icon={<SendOutlined />} onClick={() => navigate(`/shipping/${issueId}`)}>发货</Button>
+              <Button type="primary" icon={<SendOutlined />} onClick={() => navigate(`/shipping/${numericIssueId}`)}>发货</Button>
             )}
             {isConfirmed && isAdmin && (
               <Button danger icon={<UndoOutlined />} onClick={() => setRevokeModalVisible(true)}>作废</Button>
             )}
+            {!isDraft && <Button onClick={() => navigate(`/circulation/${numericIssueId}`)}>发行核对</Button>}
             <Button icon={<DownloadOutlined />} onClick={handleExport}>导出</Button>
             {canMutate && isConfirmed && (
               <IssueDeleteConfirmButton
@@ -1078,7 +1231,7 @@ export default function ReportEditor() {
                   <div className="report-editor-field-grid">
                     <div className="report-editor-field">
                       <label>临时加印总数</label>
-                      {isConfirmed || !canMutate ? renderReadOnlyField(tempEntry.value, '临时加印总数') : (
+                      {!isDraft || !canMutate ? renderReadOnlyField(tempEntry.value, '临时加印总数') : (
                         <div className="report-editor-editable-count">
                           <InputNumber
                             aria-label="临时加印总数"
@@ -1095,7 +1248,7 @@ export default function ReportEditor() {
                     </div>
                     <div className="report-editor-field">
                       <label>自留分发</label>
-                      {tempDetails.length > 0 || isConfirmed || !canMutate || !tempSelfEntry
+                      {tempDetails.length > 0 || localTemp || !tempQuery.isSuccess || !isDraft || !canMutate || !tempSelfEntry
                         ? renderReadOnlyField(tempSelfValue, '自留分发')
                         : (
                           <div className="report-editor-editable-count">
@@ -1121,49 +1274,59 @@ export default function ReportEditor() {
 
                   {tempEntry.value > 0 && (
                     <div className="report-editor-temp-details">
-                      <div className="report-editor-temp-details-head">
-                        <span><b>＋</b>{tempDetails.length > 0 ? '归属明细' : '尚无归属明细；需要按部门归属时，点击“添加”。'}</span>
-                        {!isConfirmed && canMutate && <Button size="small" icon={<PlusOutlined />} onClick={handleAddTempDetail}>添加</Button>}
-                      </div>
-                      {tempDetails.length > 0 && (
-                        <div className="report-editor-table-scroll">
-                          <table className="report-editor-temp-table">
-                            <thead><tr><th>部门</th><th>份数</th><th>自留</th><th>快递</th>{!isConfirmed && canMutate && <th>操作</th>}</tr></thead>
-                            <tbody>
-                              {tempDetails.map((detail, index) => (
-                                <tr key={detail.id ?? index}>
-                                  <td>
-                                    {isConfirmed || !canMutate ? (
-                                      detail.department === '其他' ? (detail.custom_name || '其他') : detail.department
-                                    ) : (
-                                      <div className="report-editor-department-control">
-                                        <Select
-                                          size="small"
-                                          value={detail.department}
-                                          options={DEPARTMENT_OPTIONS}
-                                          onChange={(value) => handleTempDetailChange(index, 'department', value)}
-                                        />
-                                        {detail.department === '其他' && (
-                                          <Input
-                                            size="small"
-                                            aria-label={`第${index + 1}条自定义部门名称`}
-                                            placeholder="名称"
-                                            value={detail.custom_name || ''}
-                                            onChange={(event) => handleTempDetailChange(index, 'custom_name', event.target.value)}
-                                          />
+                      {tempQuery.isError ? (
+                        <Alert
+                          type="error"
+                          title={getApiErrorMessage(tempQuery.error, '临时加印明细加载失败')}
+                          action={<Button loading={tempQuery.isFetching} onClick={() => { void tempQuery.refetch(); }}>重试</Button>}
+                        />
+                      ) : tempQuery.isPending ? <Spin size="small" /> : (
+                        <>
+                          <div className="report-editor-temp-details-head">
+                            <span><b>＋</b>{tempDetails.length > 0 ? '归属明细' : '尚无归属明细；需要按部门归属时，点击“添加”。'}</span>
+                            {isDraft && canMutate && <Button size="small" icon={<PlusOutlined />} onClick={handleAddTempDetail}>添加</Button>}
+                          </div>
+                          {tempDetails.length > 0 && (
+                            <div className="report-editor-table-scroll">
+                              <table className="report-editor-temp-table">
+                                <thead><tr><th>部门</th><th>份数</th><th>自留</th><th>快递</th>{isDraft && canMutate && <th>操作</th>}</tr></thead>
+                                <tbody>
+                                  {tempDetails.map((detail, index) => (
+                                    <tr key={index}>
+                                      <td>
+                                        {!isDraft || !canMutate ? (
+                                          detail.department === '其他' ? (detail.custom_name || '其他') : detail.department
+                                        ) : (
+                                          <div className="report-editor-department-control">
+                                            <Select
+                                              size="small"
+                                              value={detail.department}
+                                              options={DEPARTMENT_OPTIONS}
+                                              onChange={(value) => handleTempDetailChange(index, 'department', value)}
+                                            />
+                                            {detail.department === '其他' && (
+                                              <Input
+                                                size="small"
+                                                aria-label={`第${index + 1}条自定义部门名称`}
+                                                placeholder="名称"
+                                                value={detail.custom_name || ''}
+                                                onChange={(event) => handleTempDetailChange(index, 'custom_name', event.target.value)}
+                                              />
+                                            )}
+                                          </div>
                                         )}
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td>{isConfirmed || !canMutate ? detail.quantity : <InputNumber size="small" aria-label={`第${index + 1}条份数`} controls={false} value={detail.quantity} min={0} precision={0} onChange={(value) => handleTempDetailChange(index, 'quantity', value ?? 0)} />}</td>
-                                  <td>{isConfirmed || !canMutate ? detail.self_quantity : <InputNumber size="small" aria-label={`第${index + 1}条自留`} controls={false} value={detail.self_quantity} min={0} max={detail.quantity} precision={0} onChange={(value) => handleTempDetailChange(index, 'self_quantity', value ?? 0)} />}</td>
-                                  <td>{formatCount(detail.quantity - detail.self_quantity)}</td>
-                                  {!isConfirmed && canMutate && <td><Button size="small" type="text" danger aria-label={`删除第${index + 1}条归属明细`} icon={<DeleteOutlined />} onClick={() => handleRemoveTempDetail(index)} /></td>}
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
+                                      </td>
+                                      <td>{!isDraft || !canMutate ? detail.quantity : <InputNumber size="small" aria-label={`第${index + 1}条份数`} controls={false} value={detail.quantity} min={0} precision={0} onChange={(value) => handleTempDetailChange(index, 'quantity', value ?? 0)} />}</td>
+                                      <td>{!isDraft || !canMutate ? detail.self_quantity : <InputNumber size="small" aria-label={`第${index + 1}条自留`} controls={false} value={detail.self_quantity} min={0} max={detail.quantity} precision={0} onChange={(value) => handleTempDetailChange(index, 'self_quantity', value ?? 0)} />}</td>
+                                      <td>{formatCount(detail.quantity - detail.self_quantity)}</td>
+                                      {isDraft && canMutate && <td><Button size="small" type="text" danger aria-label={`删除第${index + 1}条归属明细`} icon={<DeleteOutlined />} onClick={() => handleRemoveTempDetail(index)} /></td>}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
@@ -1294,21 +1457,14 @@ export default function ReportEditor() {
 
             <div className="report-editor-side-column">
               <ChannelDemandPrint
-                issueId={Number(issueId)}
-                disabled={!canMutate || issue?.status !== 'draft' || saving || saveStatus === 'saving'}
-                beforePreview={async () => {
-                  if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-                  // 与自动保存串行，先持久化当前编辑再取得可核对预览。
-                  await updateReport(Number(issueId), entriesRef.current.map(entry => ({ category: entry.category, sub_category: entry.sub_category, value: entry.value })));
-                  setSaveStatus('saved');
-                }}
+                key={numericIssueId}
+                issueId={numericIssueId}
+                disabled={!canMutate || !isDraft || saving || saveStatus === 'saving' || flushingDraft}
+                beforePreview={flushDrafts}
                 onApplied={async () => {
-                  if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-                  const result = await getReport(Number(issueId));
-                  setEntries(result.data.entries);
-                  entriesRef.current = result.data.entries;
-                  queryClient.setQueryData(['report', issueId], result.data);
-                  setSaveStatus('saved');
+                  if (!isActiveIssue(numericIssueId)) return;
+                  // ChannelDemandPrint 已通过 invalidateChannelDemandDomain 刷新报数域；这里不覆盖新编辑。
+                  if (!reportDraftRef.current && !tempDraftRef.current) setSaveStatus('saved');
                 }}
               />
               <aside className="report-editor-section report-editor-summary">
@@ -1346,13 +1502,19 @@ export default function ReportEditor() {
                 <div className="report-editor-section-head">
                   <span className="report-editor-section-icon" aria-hidden="true"><PaperClipOutlined /></span>
                   <h2>数据来源与调整</h2>
-                  {sourcePendingCount > 0
+                  {sourceQuery.isError || sourceQuery.isPending ? null : sourcePendingCount > 0
                     ? <span className="report-editor-pill is-orange">{sourcePendingCount} 项待处理</span>
                     : sourceEntryComparison.mismatches.length > 0
                       ? <span className="report-editor-pill is-orange">{sourceEntryComparison.mismatches.length} 项数字不一致</span>
                     : <span className="report-editor-pill">已关联 {sourceSummary?.document_count ?? 0} 份</span>}
                 </div>
-                {sourceLoading ? (
+                {sourceQuery.isError ? (
+                  <Alert
+                    type="error"
+                    title={getApiErrorMessage(sourceQuery.error, '原始来源加载失败')}
+                    action={<Button loading={sourceQuery.isFetching} onClick={() => { void sourceQuery.refetch(); }}>重试</Button>}
+                  />
+                ) : sourceQuery.isPending ? (
                   <div className="report-editor-source-loading"><Spin size="small" /></div>
                 ) : (
                   <div className="report-editor-source-groups">
@@ -1420,9 +1582,9 @@ export default function ReportEditor() {
                                   <div className="report-editor-source-card-head">
                                     <button
                                       type="button"
-                                      disabled={!document.file_available}
+                                      disabled={!canExportSensitive || !document.file_available}
                                       onClick={() => { void handleSourceDownload(document.id, document.original_filename); }}
-                                      title={document.file_available ? `下载 ${document.original_filename}` : '归档文件不存在，请联系管理员'}
+                                      title={!canExportSensitive ? '原件由管理员下载' : document.file_available ? `下载 ${document.original_filename}` : '归档文件不存在，请联系管理员'}
                                     >
                                       <FileSearchOutlined />
                                       <span>
@@ -1490,7 +1652,7 @@ export default function ReportEditor() {
                     })}
                   </div>
                 )}
-                {canMutate && <Button
+                {canMutate && sourceQuery.isSuccess && <Button
                   block
                   className="report-editor-source-primary"
                   icon={<PaperClipOutlined />}
@@ -1513,11 +1675,23 @@ export default function ReportEditor() {
               </div>
               <div className="report-editor-trace-grid">
                 <div><small>确认时快照</small><span>报数中通：{formatCount(confirmationSummary.confirmed_report_total)} 份</span><span>发货明细：{formatCount(confirmationSummary.confirmed_shipping_total)} 份</span><span>差值：{formatCount(confirmationSummary.confirmed_delta)} 份</span></div>
-                <div><small>当前中通明细</small><span>当前发货明细：{formatCount(confirmationSummary.current_shipping_total)} 份</span><span>相对报数差值：{formatCount(confirmationSummary.current_delta)} 份</span><span>{confirmationSummary.has_shipping_drift ? '当前数量已偏离确认快照' : '当前数量与确认快照一致'}</span></div>
+                <div>
+                  <small>当前中通明细</small>
+                  <span>计划总数：{shippingCheck ? formatCount(shippingCheck.shipping_total) : '—'} 份</span>
+                  <span>停发后应发：{formatCount(confirmationSummary.current_shipping_total)} 份</span>
+                  <span>{confirmationSummary.has_shipping_drift ? '计划总数已偏离确认快照' : '计划总数与确认快照一致'}</span>
+                </div>
               </div>
             </section>
           )}
 
+          {revisionQuery.isError && (
+            <Alert
+              type="error"
+              title={getApiErrorMessage(revisionQuery.error, '变更历史加载失败')}
+              action={<Button loading={revisionQuery.isFetching} onClick={() => { void revisionQuery.refetch(); }}>重试</Button>}
+            />
+          )}
           {revisions && revisions.length > 0 && (
             <section className="report-editor-section report-editor-revisions">
               <div className="report-editor-section-head">
@@ -1549,16 +1723,15 @@ export default function ReportEditor() {
             {!isConfirmed && saveStatus === 'error' && '保存失败，请重试'}
             {!isConfirmed && saveStatus === 'idle' && '修改自动暂存；确认后将锁定报数数据'}
           </span>
-          {!isConfirmed && canMutate && (
+          {isDraft && canMutate && (
             <>
-              <Button className="report-editor-save-button" loading={saveStatus === 'saving'} onClick={() => { void doSave(); }}>保存草稿</Button>
+              <Button className="report-editor-save-button" loading={saveStatus === 'saving' || flushingDraft} disabled={saving} onClick={() => { void handleSaveDraft(); }}>保存草稿</Button>
               <Button
                 type="primary"
                 icon={<CheckOutlined />}
                 loading={saving}
-                onClick={() => {
-                  if (window.confirm('确认后，本期印数会被锁定，不能直接修改；如需更改，必须先作废本次确认。确定继续吗？')) handleConfirm();
-                }}
+                disabled={flushingDraft}
+                onClick={() => openReportConfirmation(issue.issue_number, total)}
               >
                 确认报数
               </Button>
@@ -1733,7 +1906,7 @@ export default function ReportEditor() {
                       danger
                       icon={<UndoOutlined />}
                       onClick={() => {
-                        Modal.confirm({
+                        issueDialogRef.current = Modal.confirm({
                           title: '重新上传来源文件？',
                           content: '当前错误文件和识别结果将从本期归档中移除。',
                           okText: '移除并重新选择',

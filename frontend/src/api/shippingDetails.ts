@@ -1,13 +1,71 @@
 import type { AxiosResponse } from 'axios';
 import api from './client';
+import { appQueryKeys } from './invalidation';
 
 export type ShippingDetailSourceType = 'manual' | 'order_generated' | 'historical_import' | 'complaint_makeup' | 'recurring_generated';
 
 export type ShippingDetailSyncStatus = 'synced' | 'manually_modified' | 'orphaned';
 
+export type MakeupResponsibility = 'zto' | 'non_zto';
+
+export interface MakeupFreightRow {
+  id: number;
+  issue_number: number;
+  order_id: number | null;
+  order_no: string | null;
+  order_code: string | null;
+  external_order_no: string | null;
+  recipient_name: string;
+  recipient_phone: string | null;
+  recipient_address: string | null;
+  copies: number;
+  shipped_quantity: number | null;
+  tracking_no: string | null;
+  status: string;
+  responsibility: MakeupResponsibility;
+  freight_exempt: boolean;
+  settlement_label: string;
+  shipped_at: string | null;
+  created_at: string | null;
+}
+
+export interface MakeupFreightSummary {
+  total_rows: number;
+  total_copies: number;
+  freight_exempt_rows: number;
+  freight_exempt_copies: number;
+  billable_rows: number;
+  billable_copies: number;
+}
+
+export interface MakeupFreightReconciliationOut {
+  rows: MakeupFreightRow[];
+  total: number;
+  summary: MakeupFreightSummary;
+}
+
+export interface MakeupFreightReconciliationParams {
+  start_date?: string;
+  end_date?: string;
+  responsibility?: MakeupResponsibility;
+  page?: number;
+  page_size?: number;
+}
+
+// 订单退款、发货和运单登记沿用物流域的刷新链路。
+export const makeupFreightQueryKeys = {
+  all: [...appQueryKeys.logisticsOverview, 'makeup-freight-reconciliation'] as const,
+  list: (params?: MakeupFreightReconciliationParams) => [...makeupFreightQueryKeys.all, params ?? {}] as const,
+};
+
+export function getMakeupFreightReconciliation(params?: MakeupFreightReconciliationParams): Promise<AxiosResponse<MakeupFreightReconciliationOut>> {
+  return api.get('/shipping/makeup-freight-reconciliation', { params });
+}
+
 export interface ShippingDetail {
   id: number;
   issue_number: number;
+  in_shipping_plan?: boolean;
   sheet_name: string;
   channel: string;
   sub_channel: string | null;
@@ -220,6 +278,16 @@ export interface ShippingPlanImportCommitResult {
 
 export const getShippingDetails= (params?: Record<string, any>): Promise<AxiosResponse<ShippingDetail[]>> =>
   api.get<ShippingDetail[]>('/shipping-details', { params });
+
+export async function getIssueShippingDetails(issueNumber: number): Promise<ShippingDetail[]> {
+  const limit = 5000;
+  const details: ShippingDetail[] = [];
+  while (true) {
+    const { data } = await getShippingDetails({ issue_number: issueNumber, skip: details.length, limit });
+    details.push(...data);
+    if (data.length < limit) return details;
+  }
+}
 
 export const createShippingDetail = (data: ShippingDetailCreate): Promise<AxiosResponse<ShippingDetail>> =>
   api.post<ShippingDetail>('/shipping-details', data);

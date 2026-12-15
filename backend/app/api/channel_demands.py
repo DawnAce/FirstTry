@@ -6,10 +6,13 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 
-from app.auth import get_current_user, require_mutation_permission
+from app.auth import get_current_user, require_admin, require_mutation_permission
 from app.database import get_db
 from app.models import ChannelDemand, ChannelDemandAttachment, User
-from app.schemas.channel_demand import AnnualPricingOut, DemandOptionsOut, DemandTraceOut, DemandIn, DemandListOut, DemandOut, DemandVersionIn, PrintApplyIn, PrintPreviewOut
+from app.schemas.channel_demand import (
+    AnnualPricingOut, DemandIn, DemandListOut, DemandOptionsOut, DemandOut,
+    DemandTraceOut, DemandVersionIn, DemandWithdrawIn, PrintApplyIn, PrintPreviewOut,
+)
 from app.services import attachment_service
 from app.services import channel_demand_service as service
 from app.services.operation_log_service import record_operation
@@ -81,6 +84,12 @@ def confirm(demand_id: int, body: DemandVersionIn, db: Session = Depends(get_db)
     return service.output(service.confirm_demand(db, demand_id, body.version, body.reviewed, user))
 
 
+@router.post('/{demand_id}/withdraw', response_model=DemandOut)
+def withdraw(demand_id: int, body: DemandWithdrawIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """撤回未被锁定报数采用的需求，保留原单、凭证和操作审计。"""
+    return service.output(service.withdraw_demand(db, demand_id, body.version, body.reason, user))
+
+
 @router.post('/{demand_id}/revise', response_model=DemandOut, status_code=201)
 def revise(demand_id: int, body: DemandVersionIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return service.output(service.revise_demand(db, demand_id, body.version, user))
@@ -124,8 +133,9 @@ async def upload_attachment(demand_id: int, version: int = Form(...), file: Uplo
     return service.output(service.get_demand(db, demand_id))
 
 
-@router.get('/{demand_id}/attachments/{attachment_id}/download')
+@router.get('/{demand_id}/attachments/{attachment_id}/download', dependencies=[Depends(require_admin)])
 def download(demand_id: int, attachment_id: int, db: Session = Depends(get_db)):
+    """管理员下载渠道需求原件。"""
     doc = service.get_demand(db, demand_id)
     attachment = next((a for a in doc.attachments if a.id == attachment_id), None)
     if attachment is None:

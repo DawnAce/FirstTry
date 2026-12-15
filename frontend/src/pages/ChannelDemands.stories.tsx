@@ -38,7 +38,7 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 export const List: Story = {
   name: '需求列表与待定状态',
-  play: async ({ canvasElement }) => { const canvas = within(canvasElement); expect(await canvas.findByText('需求 #101')).toBeVisible(); expect(await canvas.findByText('1项待确认')).toBeVisible(); },
+  play: async ({ canvasElement }) => { const canvas = within(canvasElement); expect(await canvas.findByText('需求 #101')).toBeVisible(); expect(await canvas.findByText('1 项待确认')).toBeVisible(); },
 };
 export const Empty: Story = {
   name: '无需求空态', parameters: { msw: { handlers: [http.get('/api/channel-demands', () => HttpResponse.json({ total: 0, items: [] })), ...handlers.slice(0, 1)] } },
@@ -92,6 +92,7 @@ export const LockedPastFuturePending: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await canvas.findByText('#100');
+    expect(canvas.getByRole('link', { name: '核对交付' })).toHaveAttribute('href', '/circulation/1?tab=channels');
     expect(canvas.getByLabelText('第2680期成都杂志铺数量')).toBeDisabled();
     expect(canvas.getByLabelText('第2681期成都杂志铺数量')).toBeEnabled();
   },

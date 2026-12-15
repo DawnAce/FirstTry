@@ -125,9 +125,9 @@ class ShippingPackage(Base):
         unique=True,
     )
     carrier = Column(String(50), nullable=False)
-    tracking_no = Column(String(100), nullable=False)
+    tracking_no = Column(String(100), nullable=False, index=True)
     quantity = Column(Integer, nullable=False, default=0)
-    shipped_at = Column(DateTime, nullable=False)
+    shipped_at = Column(DateTime, nullable=False, index=True)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
     shipping_detail = relationship("ShippingDetail", back_populates="packages")

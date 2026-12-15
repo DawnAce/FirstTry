@@ -223,6 +223,10 @@ def test_refund_and_cancel_endpoints_round_trip(client):
     assert cbody["commercial_status"] == "cancelled"
     assert float(cbody["refunded_amount"]) == 180.0
     assert len(cbody["refunds"]) == 2
+    payment = client.post(f"/api/orders/{oid}/payments", json={"amount": "1"})
+    assert payment.status_code == 409
+    assert "取消" in payment.json()["detail"]
+    assert client.get(f"/api/orders/{oid}").json()["payments"] == []
 
 
 def test_batch_shipping_sync_endpoints_round_trip(client):
@@ -317,6 +321,11 @@ def test_payment_collection_outstanding_and_unpaid_filter(client):
     rows = client.get("/api/orders", params={"unpaid": "true"}).json()["rows"]
     assert any(row["id"] == oid for row in rows)
 
+    # 对公流水须显式确认主体，即使原订单为普通销售。
+    assert client.post(f"/api/orders/{oid}/payments", json={"amount": "100", "method": "对公转账"}).status_code == 422
+    assert client.put(f"/api/orders/{oid}/entity", json={
+        "entity_code": "media", "expected_code": d["entity_code"], "expected_confirmed": False,
+    }).status_code == 200
     # 记一笔收款 100 → 欠款 80
     p1 = client.post(f"/api/orders/{oid}/payments", json={"amount": "100", "method": "对公转账"})
     assert p1.status_code == 200, p1.text
@@ -341,6 +350,66 @@ def test_payment_collection_outstanding_and_unpaid_filter(client):
     summ = client.get("/api/analytics/outstanding").json()
     assert float(summ["total_outstanding"]) == 0.0
     assert summ["unpaid_orders"] == 0
+
+
+@pytest.mark.parametrize("action,body", [
+    ("refund", {"amount": "30"}), ("cancel", {"reason": "取消"}), ("void", {"reason": "误建"}),
+])
+def test_closed_order_no_longer_appears_in_unpaid_views(client, action, body):
+    oid = client.post("/api/orders", json={**_make_create_payload(), "paid_amount": "30"}).json()["id"]
+    base = f"/api/orders/{oid}"
+    client.post(f"{base}/confirm")
+    assert float(client.get(base).json()["outstanding_amount"]) == 150
+    closed = client.post(f"{base}/{action}", json=body)
+    assert closed.status_code == 200
+    assert float(closed.json()["outstanding_amount"]) == 0
+    assert client.get("/api/orders?unpaid=true").json()["total"] == 0
+    assert client.get("/api/analytics/outstanding").json()["unpaid_orders"] == 0
+    assert float(client.get("/api/orders").json()["rows"][0]["outstanding_amount"]) == 0
+
+
+def test_order_cash_adjustment_audit_and_invoice_balance(client):
+    payload = {**_make_create_payload(), "paid_amount": "30", "invoice_required": True}
+    oid = client.post("/api/orders", json=payload).json()["id"]
+    base = f"/api/orders/{oid}"
+    assert client.post(f"{base}/confirm").status_code == 200
+    payment = {"amount": "150", "request_id": "synthetic-cash-A"}
+    paid = client.post(f"{base}/payments", json=payment).json()
+    pid = paid["payments"][0]["id"]
+    assert client.post(f"{base}/payments", json=payment).json()["paid_amount"] == "180.00"
+    assert client.post(f"{base}/payments", json={**payment, "amount": "10"}).status_code == 409
+    assert client.post("/api/invoices", json={"order_id": oid, "amount": "180"}).status_code == 201
+    refunded = client.post(f"{base}/refund", json={"amount": "40"}).json()
+    rid = refunded["refunds"][0]["id"]
+    path = f"{base}/cash-adjustments"
+    correction = {"kind": "payment", "entry_id": pid, "expected_version": 0, "amount": "100", "reason": "核对回单"}
+    assert client.post(path, json={**correction, "amount": 0}).status_code == 409
+    assert client.post(path, json={**correction, "amount": 10}).status_code == 409
+    assert client.post(path, json={**correction, "reason": " "}).status_code == 422
+    assert client.post(path, json={**correction, "entry_id": pid + 1}).status_code == 404
+    user = app.dependency_overrides[get_current_user]()
+    user.role = UserRole.operator
+    assert client.post(path, json=correction).status_code == 403
+    user.role = UserRole.admin
+    result = client.post(path, json=correction).json()
+    assert result["paid_amount"] == "130.00"
+    assert result["payments"][0]["amount"] == "150.00"
+    assert result["payments"][0]["adjustments"][0]["amount_after"] == "100.00"
+    assert client.post(path, json=correction).status_code == 409
+    adjust_refund = {**correction, "entry_id": rid, "kind": "refund", "amount": "25"}
+    assert client.post(path, json={**adjust_refund, "amount": "130"}).status_code == 409
+    changed = client.post(path, json=adjust_refund).json()
+    assert changed["refunded_amount"] == "25.00"
+    assert changed["required_red_reversal_amount"] == "25.00"
+    voided = client.post(path, json={**adjust_refund, "amount": 0, "expected_version": 1}).json()
+    assert voided["commercial_status"] is None and not voided["needs_red_reversal"]
+    assert voided["refunds"][0]["adjustments"][-1]["amount_before"] == "25.00"
+    assert client.post(path, json={**adjust_refund, "expected_version": 2}).status_code == 409
+    assert client.post(path, json={**correction, "amount": 0, "expected_version": 1}).json()["paid_amount"] == "30.00"
+    assert client.post(f"{base}/cancel", json={"reason": "终止"}).status_code == 200
+    assert client.post(path, json=correction).status_code == 409
+    assert client.post(f"{base}/void", json={"reason": "终止"}).status_code == 200
+    assert client.delete(base).status_code == 409
 
 
 def test_list_search_and_sort(client):
@@ -402,10 +471,13 @@ def test_sensitive_endpoints_require_admin(client):
     app.dependency_overrides[get_current_user] = lambda: operator
 
     # 敏感操作 → operator 403
+    assert client.post("/api/orders", json=dict(_make_create_payload(), entity_code="press")).status_code == 403
+    assert client.put(f"/api/orders/{oid}/entity", json={
+        "entity_code": "media", "expected_code": "media", "expected_confirmed": False,
+    }).status_code == 403
     assert client.post(f"/api/orders/{oid}/void", json={"reason": "xx"}).status_code == 403
     assert client.post(f"/api/orders/{oid}/refund", json={"amount": "1"}).status_code == 403
     assert client.post(f"/api/orders/{oid}/cancel", json={"reason": "xx"}).status_code == 403
-    assert client.post("/api/orders/bulk-confirm", json={"order_ids": [oid]}).status_code == 403
     assert (
         client.post("/api/orders/bulk-void", json={"order_ids": [oid], "reason": "xx"}).status_code
         == 403
@@ -414,10 +486,72 @@ def test_sensitive_endpoints_require_admin(client):
     assert client.post("/api/orders/bulk-delete", json={"order_ids": [oid]}).status_code == 403
     assert client.get("/api/orders/export").status_code == 403
 
-    # 运营日常 → 放行（非 403）
+    assert client.post(f"/api/orders/{oid}/payments", json={"amount": "1"}).status_code == 403
+    assert client.post(f"/api/orders/{oid}/shipping-sync/apply", json={"issue_number": 2625}).status_code == 403
+    assert client.post(f"/api/orders/{oid}/shipping-sync/apply-all-issues").status_code == 403
+    assert client.post("/api/orders/shipping-sync/issues/2625/apply-all").status_code == 403
+    assert client.post("/api/orders/shipping-sync/issues/2625/ship-all", json={}).status_code == 403
+
+    # 运营可录入、修改、确认，手工草稿也不能作为登记收款入口。
     assert client.get("/api/orders").status_code == 200
-    assert client.post("/api/orders", json=_make_create_payload()).status_code == 201
-    assert client.post(f"/api/orders/{oid}/payments", json={"amount": "1"}).status_code == 200
+    assert client.post("/api/orders", json={**_make_create_payload(), "paid_amount": 100}).status_code == 403
+    assert client.put(f"/api/orders/{oid}", json={"notes": "未保存", "paid_amount": 20}).status_code == 403
+    original = client.get(f"/api/orders/{oid}").json()
+    assert original["notes"] is None and not original["payments"]
+    assert client.put(f"/api/orders/{oid}", json={"notes": "已核对"}).status_code == 200
+    created = client.post("/api/orders", json=_make_create_payload())
+    assert created.status_code == 201
+    assert client.post(f"/api/orders/{created.json()['id']}/confirm").status_code == 200
+    bulk = client.post("/api/orders/bulk-confirm", json={"order_ids": [oid]})
+    assert bulk.json()["succeeded"] == [oid]
+    assert client.put(f"/api/orders/{oid}", json={"paid_amount": 20}).status_code == 403
+
+
+@pytest.mark.parametrize("role", [UserRole.operator, UserRole.viewer])
+def test_read_only_business_modules_and_sensitive_files(client, role):
+    app.dependency_overrides[get_current_user] = lambda: User(id=2, role=role)
+    assert client.get("/api/issues").status_code == 200
+    assert client.get("/api/shipping-details", params={"issue_number": 2625}).status_code == 200
+    for method, path in [
+        ("post", "issues"),
+        ("put", "issues/1/report"),
+        ("delete", "report-sources/1"),
+        ("post", "channel-demands"),
+        ("post", "products"),
+        ("post", "templates"),
+        ("post", "shipping-details"),
+        ("post", "shipping-waybills/issues/1/preview"),
+        ("post", "postal/deliveries"),
+        ("post", "invoices"),
+        ("get", "orders/export"),
+        ("get", "subscription/artifacts/1/download"),
+        ("get", "report-sources/1/download"),
+        ("get", "channel-demands/1/attachments/1/download"),
+        ("get", "issues/1/export/shipping"),
+        ("get", "issues/1/export/all"),
+    ]:
+        assert client.request(method, f"/api/{path}").status_code == 403, path
+    if role == UserRole.viewer:
+        assert client.post("/api/orders", json=_make_create_payload()).status_code == 403
+        assert client.post("/api/orders/1/confirm").status_code == 403
+        assert client.post("/api/order-import/preview").status_code == 403
+
+
+def test_operator_cannot_unlink_existing_postal_delivery_by_renumbering(client):
+    from app.models import PostalDelivery
+
+    data = {**_make_create_payload(), "external_order_no": "SYNTHETIC-OLD"}
+    oid = client.post("/api/orders", json=data).json()["id"]
+    session = sessionmaker(bind=client.db_engine)
+    with session.begin() as db:
+        db.add(PostalDelivery(year=2026, delivery_no="1", recipient_name="合成测试",
+                              recipient_address="合成地址", order_id=oid, external_order_no="SYNTHETIC-OLD"))
+    app.dependency_overrides[get_current_user] = lambda: User(id=2, role=UserRole.operator)
+    response = client.put(f"/api/orders/{oid}", json={"external_order_no": "SYNTHETIC-NEW"})
+    assert response.status_code == 403
+    assert client.get(f"/api/orders/{oid}").json()["external_order_no"] == "SYNTHETIC-OLD"
+    with session() as db:
+        assert db.query(PostalDelivery).one().order_id == oid
 
 
 # ---------------------------------------------------------------------------
@@ -508,15 +642,18 @@ def test_update_active_blocks_structural_fields_with_422(client):
     assert "payer_name" in r.text
 
 
-def test_update_active_allows_notes(client):
+def test_update_active_allows_notes_but_paid_amount_requires_ledger(client):
     created = client.post("/api/orders", json=_make_create_payload()).json()
-    client.post(f"/api/orders/{created['id']}/confirm")
-    r = client.put(
-        f"/api/orders/{created['id']}",
-        json={"notes": "after confirm"},
-    )
+    path = f"/api/orders/{created['id']}"
+    client.post(path + "/confirm")
+    denied = client.put(path, json={"notes": "not saved", "paid_amount": "1.00"})
+    assert denied.status_code == 422
+    assert "收款/退款流水" in denied.json()["detail"]
+    assert client.get(path).json()["notes"] == created["notes"]
+    r = client.put(path, json={"notes": "after confirm", "paid_amount": created["paid_amount"]})
     assert r.status_code == 200
     assert r.json()["notes"] == "after confirm"
+    assert r.json()["paid_amount"] == created["paid_amount"]
 
 
 def test_invoice_fields_round_trip_on_create_and_active_update(client):
@@ -619,7 +756,9 @@ def test_update_order_not_found_returns_404(client):
     assert r.status_code == 404
 
 
-def test_update_active_items_creates_new_allocation_and_records_event(client):
+@pytest.mark.parametrize("role", [UserRole.admin, UserRole.operator])
+def test_update_active_items_creates_new_allocation_and_records_event(client, role):
+    app.dependency_overrides[get_current_user] = lambda: User(id=1, role=role)
     created = client.post("/api/orders", json=_make_create_payload()).json()
     confirmed = client.post(f"/api/orders/{created['id']}/confirm").json()
     item = confirmed["items"][0]
@@ -925,7 +1064,7 @@ def test_order_view_counts_returns_all_tabs_in_one_response(client):
         "active": 1,
         "pending_confirmation": 0,
         "draft": 1,
-        "attention": 3,
+        "attention": 2,  # 作废单停止追款，只剩生效单和草稿存在未付余额
         "void": 1,
     }
 
@@ -1185,3 +1324,74 @@ def test_delete_order_writes_operation_log(client):
     assert log is not None
     assert log.record_id == oid
     db.close()
+
+
+@pytest.mark.parametrize("platform, expected", [
+    ("CBJ小程序", "press"), ("微信小程序", "press"), ("CBJ+", "press"),
+    ("淘宝发行部", "media"), ("有赞", "media"), (None, "media"),
+])
+def test_order_entity_shared_with_invoice_workbench(client, platform, expected):
+    payload = dict(_make_create_payload(), source_platform=platform, invoice_required=True)
+    order = client.post("/api/orders", json=payload).json()
+    assert order["entity_code"] == expected
+    assert not order["entity_confirmed"]
+    assert client.post(f"/api/orders/{order['id']}/confirm").status_code == 200
+    assert client.get("/api/orders").json()["rows"][0]["entity_code"] == expected
+    workbench = client.get("/api/invoices/orders", params={"entity_code": expected}).json()
+    assert workbench["rows"][0]["entity_code"] == expected
+    assert workbench["pending_count"] == 1
+    assert client.get("/api/invoices/orders?entity_code=pending").json()["pending_count"] == 0
+
+
+def test_corporate_order_confirmation_and_audited_correction(client):
+    payload = dict(_make_create_payload(), source_platform="CBJ+", payment_method="corporate_transfer",
+                   invoice_required=True)
+    assert client.post("/api/orders", json={**payload, "paid_amount": 5}).status_code == 422
+    order = client.post("/api/orders", json=payload).json()
+    assert order["entity_code"] is None
+    assert client.get("/api/orders?entity_code=pending&include_view_counts=true").json()["total"] == 1
+    assert client.get("/api/orders?entity_code=media").json()["total"] == 0
+    path = f"/api/orders/{order['id']}"
+    client.post(path + "/confirm")
+    invoice = {"order_id": order["id"], "amount": 30}
+    assert client.post("/api/invoices", json=invoice).status_code == 422
+    assert client.post(path + "/payments", json={"amount": 5}).status_code == 422
+    old = {"entity_code": "press", "expected_code": None, "expected_confirmed": False}
+    assert client.put(path + "/entity", json=old).status_code == 200
+    assert client.put(path + "/entity", json=old).status_code == 409
+    assert client.post("/api/invoices", json=invoice).status_code == 201
+    change = {"entity_code": "media", "expected_code": "press", "expected_confirmed": True}
+    assert client.put(path + "/entity", json=change).status_code == 422
+    assert client.get(path).json()["entity_code"] == "press"
+    corrected = client.put(path + "/entity", json=dict(change, reason="客户确认开票要求")).json()
+    assert corrected["entity_code"] == "media"
+    assert client.post(path + "/payments", json={"amount": 5}).status_code == 200
+    assert client.get("/api/invoices/orders?entity_code=media").json()["rows"][0]["order_id"] == order["id"]
+    from app.models import OrderEvent
+    from sqlalchemy.orm import Session
+    with Session(client.db_engine) as db:
+        changes = [e.payload_json for e in db.query(OrderEvent).all() if e.payload_json.get("reason")]
+    assert changes[-1]["reason"] == "客户确认开票要求"
+    assert changes[-1]["diff"]["entity_code"] == {"from": "press", "to": "media"}
+
+
+def test_auto_entity_changes_only_before_financial_activity(client):
+    order = client.post("/api/orders", json=_make_create_payload()).json()
+    path = f"/api/orders/{order['id']}"
+    assert client.put(path, json={"source_platform": "CBJ+"}).json()["entity_code"] == "press"
+    client.post(path + "/confirm")
+    assert client.post(path + "/payments", json={"amount": 10}).status_code == 200
+    assert client.put(path, json={"source_platform": "淘宝", "source_store": None}).status_code == 409
+    assert client.get(path).json()["entity_code"] == "press"
+
+
+def test_draft_entity_uses_balance_before_edit(client):
+    draft = client.post("/api/orders", json=_make_create_payload()).json()
+    path = f"/api/orders/{draft['id']}"
+    paid = client.put(path, json={"source_platform": "CBJ+", "paid_amount": 100})
+    assert paid.status_code == 200 and paid.json()["entity_code"] == "press"
+    rejected = client.put(path, json={"source_platform": "淘宝", "source_store": None, "paid_amount": 0})
+    assert rejected.status_code == 409
+    unchanged = client.get(path).json()
+    assert unchanged["entity_code"] == "press"
+    assert float(unchanged["paid_amount"]) == 100

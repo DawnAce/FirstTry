@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 
 from app.models.bs_issue import BsIssue
 from app.models.order import Order, OrderCommercialStatus, OrderStatus
-from app.models.order_item import FulfillmentType, OrderItem, Publication
+from app.models.order_item import FulfillmentType, OrderItem, OrderItemStatus, Publication
 
 
 # 退款/取消单不计入营收与发行量口径。手工单 commercial_status 为 NULL → 照常计入。
@@ -137,9 +137,9 @@ def summarize_issues(
 
     Only ``single_issue`` order items that carry a normalised ``issue_label``
     are counted — chiefly 商学院 monthly issues ("2026-01"), whose identity has
-    no home in the (subscription-shaped) product catalog. Only lines on
-    ``active`` orders are counted (drafts/pending/void excluded). ``total_quantity``
-    is copies sold; ``total_paid`` sums the line ``subtotal``.
+    no home in the (subscription-shaped) product catalog. Only active lines on
+    ``active`` orders are counted. ``total_quantity`` is copies sold;
+    ``total_paid`` sums the line ``subtotal``.
     """
     q = (
         db.query(
@@ -152,6 +152,7 @@ def summarize_issues(
         .join(Order, OrderItem.order_id == Order.id)
         .filter(OrderItem.fulfillment_type == FulfillmentType.single_issue)
         .filter(OrderItem.issue_label.isnot(None))
+        .filter(OrderItem.status == OrderItemStatus.active)
         .filter(Order.status == OrderStatus.active)
         .filter(_revenue_eligible())
     )
@@ -233,10 +234,10 @@ def summarize_outstanding(db: Session) -> OutstandingSummary:
 def summarize_bs_circulation(db: Session, year: Optional[int] = None) -> BsCirculationOut:
     """商学院按期发行量 = 单期销量 + 覆盖该期的订阅份数（含合刊去重）。
 
-    只计 ``active`` 订单。订阅按 ``[coverage_start, coverage_end]`` 落到商学院刊历
-    (``bs_issues``) 上展开成命中的各期，每张订阅在一期里计 ``total_quantity`` 份、合刊只
-    计一次。缺覆盖期的订阅无法展开 → 计入 ``unexpanded_subscriptions`` 单独提示，不入任
-    何一期。某期有单期销量但不在刊历 → 仍列出（``in_calendar=False``），但订阅展不到它。
+    只计 ``active`` 订单中的 ``active`` 明细。订阅按 ``[coverage_start, coverage_end]``
+    落到商学院刊历 (``bs_issues``) 上展开，每张订阅在命中的一期里计 ``total_quantity``
+    份，合刊只计一次。缺覆盖期的订阅只计入 ``unexpanded_subscriptions``，不入任何一期。
+    某期有单期销量但不在刊历 → 仍列出（``in_calendar=False``），但订阅展不到它。
     """
     cal_q = db.query(BsIssue)
     if year is not None:
@@ -267,6 +268,7 @@ def summarize_bs_circulation(db: Session, year: Optional[int] = None) -> BsCircu
         )
         .join(Order, OrderItem.order_id == Order.id)
         .filter(OrderItem.publication == Publication.business_school)
+        .filter(OrderItem.status == OrderItemStatus.active)
         .filter(Order.status == OrderStatus.active)
         .filter(_revenue_eligible())
         .filter(

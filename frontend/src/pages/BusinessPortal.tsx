@@ -1,19 +1,26 @@
 import { useMemo } from 'react';
+import { Alert, Button } from 'antd';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { getDashboard } from '../api/issues';
 import { getWorkbenchOverview } from '../api/logisticsOverview';
+import OperatingSummary from './OperatingSummary';
+import { PageHeader } from '../components/UiPrimitives';
+import { HomeSubscriptionAlerts } from '../components/SubscriptionAlerts';
 import { getOrderPortalSummary } from '../api/orders';
 import { customerQueryKeys, listCustomers } from '../api/customers';
 import { listProducts, productQueryKeys } from '../api/products';
 import { contractQueryKeys, listContracts } from '../api/contracts';
-import { listFinance } from '../api/finance';
+import { getFinanceOverview } from '../api/financeOverview';
+import { appQueryKeys } from '../api/invalidation';
+import { getApiErrorMessage } from '../api/errorMessage';
+import { formatMoney } from '../utils/displayDictionary';
 import { getCampaignSummary, getOutstandingSummary } from '../api/analytics';
 import { businessCenters, type BusinessCenterKey } from '../businessPortalConfig';
 
 type Metric = { label: string; value: string; caption: string };
 type AnalysisRow = { label: string; value: string; percent: number };
-type PortalData = { metrics: Metric[]; analysisTitle: string; analysis: AnalysisRow[]; guides: string[]; loading: boolean };
+type PortalData = { metrics: Metric[]; analysisTitle: string; analysis: AnalysisRow[]; guides: string[]; loading: boolean; error?: string; retry?: () => void };
 
 const loadingMetrics = (labels: string[]): Metric[] => labels.map((label) => ({ label, value: '…', caption: '正在读取' }));
 const ratio = (value: number, total: number) => total > 0 ? Math.max(4, Math.round(value / total * 100)) : 0;
@@ -42,10 +49,18 @@ function useCenterPortalData(key?: BusinessCenterKey): PortalData {
   const customers = useQuery({ queryKey: customerQueryKeys.list({ page: 1, page_size: 1 }), queryFn: async () => (await listCustomers({ page: 1, page_size: 1 })).data, enabled: key === 'commerce' });
   const products = useQuery({ queryKey: productQueryKeys.list({ active: true }), queryFn: async () => (await listProducts({ active: true })).data, enabled: key === 'commerce' });
   const contracts = useQuery({ queryKey: contractQueryKeys.list(), queryFn: async () => (await listContracts()).data, enabled: key === 'finance' });
-  const finance = useQuery({ queryKey: ['business-portal', 'finance'], queryFn: async () => (await listFinance({ page: 1, page_size: 1, summary_only: true })).data, enabled: key === 'finance' });
+  const finance = useQuery({
+    queryKey: [...appQueryKeys.financeOverview, 'portal'],
+    queryFn: async () => (await getFinanceOverview({ page: 1, page_size: 1 })).data.summary,
+    enabled: key === 'finance',
+  });
+  const { refetch: refreshFinance, error: financeError } = finance;
+  const { refetch: refreshContracts, error: contractError } = contracts;
   const campaigns = useQuery({ queryKey: ['analytics', 'campaigns', {}], queryFn: async () => (await getCampaignSummary()).data, enabled: key === 'analytics' });
   const outstanding = useQuery({ queryKey: ['analytics', 'outstanding'], queryFn: async () => (await getOutstandingSummary()).data, enabled: key === 'analytics' });
 
+  const { refetch: refreshCampaigns, error: campaignError } = campaigns;
+  const { refetch: refreshOutstanding, error: outstandingError } = outstanding;
   return useMemo(() => {
     if (key === 'planning') {
       const data = planning.data;
@@ -111,23 +126,32 @@ function useCenterPortalData(key?: BusinessCenterKey): PortalData {
       const rows = contracts.data ?? [];
       const active = rows.filter((item) => item.status === 'active');
       const loading = contracts.isLoading || finance.isLoading;
+      const balances = finance.data;
+      const error = financeError || contractError;
       return {
-        metrics: contracts.data ? [
-          { label: '合同总数', value: `${rows.length} 份`, caption: '全部合作合同' },
-          { label: '执行中合同', value: `${active.length} 份`, caption: `${active.filter((item) => item.is_expiring).length} 份即将到期` },
-          { label: '收款记录', value: finance.data ? `${finance.data.total} 条` : '—', caption: finance.data ? money(finance.data.summary.total_amount) : '正在读取' },
-          { label: '未挂单', value: finance.data ? `${finance.data.summary.unlinked_count} 条` : '—', caption: finance.data?.summary.unlinked_count ? '需要核对' : '当前正常' },
-        ] : loadingMetrics(['合同总数', '执行中合同', '收款记录', '未挂单']),
+        error: error ? getApiErrorMessage(error, '合同与财务数据加载失败') : undefined,
+        retry: () => { void refreshFinance(); void refreshContracts(); },
+        metrics: contracts.data && balances ? [
+          { label: '执行中合同', value: `${active.length} 份`, caption: `共 ${rows.length} 份合同` },
+          { label: '待收款', value: formatMoney(balances.outstanding_receivable), caption: `净收 ${formatMoney(balances.net_collected)}` },
+          { label: '待付款', value: formatMoney(balances.outstanding_payable), caption: `已付 ${formatMoney(balances.paid)}` },
+          { label: '待开票', value: formatMoney(balances.invoice), caption: `需冲红 ${formatMoney(balances.reversal)}` },
+        ] : loadingMetrics(['执行中合同', '待收款', '待付款', '待开票']),
         analysisTitle: '合同状态分布',
         analysis: distribution(rows, (row) => ({ active: '执行中', expired: '已到期', archived: '已归档', void: '已作废' })[row.status]),
-        guides: [`跟进 ${active.filter((item) => item.is_expiring).length} 份即将到期合同`, `核对 ${finance.data?.summary.unlinked_count ?? 0} 条未挂单收款`, '完成渠道对账后及时登记结算'],
+        guides: balances ? [`跟进 ${active.filter((item) => item.is_expiring).length} 份即将到期合同`,
+          `核对 ${balances.review_count} 笔账款，其中主体待确认 ${balances.entity_pending_count} 笔`,
+          `应付业务待收票 ${formatMoney(balances.receive_invoice)}`] : ['正在读取财务数据'],
         loading,
       };
     }
 
+    const error = campaignError || outstandingError;
     const rows = campaigns.data?.rows ?? [];
     const maxPaid = Math.max(...rows.map((row) => Number(row.total_paid)), 1);
     return {
+      error: error ? getApiErrorMessage(error, '活动统计加载失败') : undefined,
+      retry: () => { void refreshCampaigns(); void refreshOutstanding(); },
       metrics: campaigns.data ? [
         { label: '营销活动', value: `${campaigns.data.total_campaigns} 个`, caption: '当前统计范围' },
         { label: '活动订单', value: `${campaigns.data.grand_total_orders} 单`, caption: '汇总订单' },
@@ -139,24 +163,18 @@ function useCenterPortalData(key?: BusinessCenterKey): PortalData {
       guides: [outstanding.data?.unpaid_orders ? `关注 ${outstanding.data.unpaid_orders} 笔未结清订单` : '当前没有未结清订单', '对比活动实付与标价差异', '结合期数发行量评估活动效果'],
       loading: campaigns.isLoading || outstanding.isLoading,
     };
-  }, [campaigns.data, campaigns.isLoading, contracts.data, contracts.isLoading, customers.data, customers.isLoading, finance.data, finance.isLoading, fulfilment.data, fulfilment.isLoading, key, orders.data, orders.isLoading, outstanding.data, outstanding.isLoading, planning.data, planning.isLoading, products.data, products.isLoading]);
+  }, [campaignError, outstandingError, refreshCampaigns, refreshOutstanding, campaigns.data, campaigns.isLoading, contracts.data, contracts.isLoading, customers.data, customers.isLoading, finance.data, finance.isLoading, financeError, contractError, refreshContracts, refreshFinance, fulfilment.data, fulfilment.isLoading, key, orders.data, orders.isLoading, outstanding.data, outstanding.isLoading, planning.data, planning.isLoading, products.data, products.isLoading]);
 }
 
 export function BusinessHome() {
   const navigate = useNavigate();
-  const moduleCount = businessCenters.reduce((sum, center) => sum + center.modules.length, 0);
-  const hour = new Date().getHours();
-  const greeting = hour < 12 ? '上午好' : hour < 18 ? '下午好' : '晚上好';
 
   return (
     <div className="business-home">
-      <section className="business-hero">
-        <h1>{greeting}，欢迎进入发行系统</h1>
-        <p>从业务中心进入工作场景。菜单按职责归类，原有业务页面和数据处理流程保持不变。</p>
-        <div className="business-hero-stats"><div><b>{businessCenters.length}</b><span>业务中心</span></div><div><b>{moduleCount}</b><span>业务模块</span></div><div><b>统一</b><span>业务入口</span></div></div>
-      </section>
-
-      <div className="business-section-heading"><div><h2>业务中心</h2><p>选择一个业务大类，进入专属工作区</p></div><small>按业务职责划分</small></div>
+      <PageHeader title="业务首页" actions={<Button onClick={() => navigate('/circulation')}>本期发行工作台</Button>} />
+      <OperatingSummary />
+      <HomeSubscriptionAlerts />
+      <div className="business-section-heading"><h2>业务中心</h2></div>
       <div className="business-center-grid">
         {businessCenters.map((center) => (
           <button className={`business-center-card ${center.key === 'fulfilment' ? 'is-featured' : ''}`} key={center.key} onClick={() => navigate(center.path)}>
@@ -169,10 +187,16 @@ export function BusinessHome() {
         ))}
       </div>
 
-      <div className="business-home-panels">
-        <section className="business-panel"><h3>常用入口</h3><div className="business-quick-links"><button onClick={() => navigate('/orders')}>🧾 订单查询</button><button onClick={() => navigate('/post-delivery/deliveries')}>📋 投递明细</button><button onClick={() => navigate('/post-delivery/tickets')}>🎫 邮局工单</button><button onClick={() => navigate('/finance')}>💰 财务管理</button></div></section>
-        <section className="business-panel"><h3>导航说明</h3><p className="business-note">左侧只显示当前业务中心的功能，返回业务首页即可切换大类。</p><p className="business-note">这次调整仅改变入口与归类，不改变原有页面的数据和操作。</p></section>
-      </div>
+      <section className="business-panel" style={{ marginTop: 'var(--space-section)' }}>
+        <h3>常用入口</h3>
+        <div className="business-quick-links">
+          <button onClick={() => navigate('/orders/reminders')}>续订提醒</button>
+          <button onClick={() => navigate('/orders')}>订单查询</button>
+          <button onClick={() => navigate('/post-delivery/deliveries')}>投递明细</button>
+          <button onClick={() => navigate('/post-delivery/tickets')}>邮局工单</button>
+          <button onClick={() => navigate('/finance?tab=overview')}>财务管理</button>
+        </div>
+      </section>
     </div>
   );
 }
@@ -187,6 +211,8 @@ export function BusinessCenterPortal() {
   return (
     <div className="business-portal-page">
       <header className="business-page-heading"><h1>{center.title}</h1><p>{center.description}</p><span>左侧仅显示当前大类下的功能</span></header>
+      {data.error ? <Alert type="error" showIcon title={data.error}
+        action={<Button onClick={data.retry}>重试</Button>} /> : <>
       <div className="business-metric-grid">
         {data.metrics.map((metric) => <section className="business-metric" key={metric.label}><span>{metric.label}</span><b>{metric.value}</b><small>{metric.caption}</small></section>)}
       </div>
@@ -194,6 +220,7 @@ export function BusinessCenterPortal() {
         <section className="business-panel"><div className="business-panel-heading"><h3>{data.analysisTitle}</h3>{data.loading && <span>读取中</span>}</div><div className="business-analysis-list">{data.analysis.length ? data.analysis.map((row) => <div className="business-analysis-row" key={row.label}><span>{row.label}</span><i><i style={{ width: `${row.percent}%` }} /></i><b>{row.value}</b></div>) : <div className="business-empty">暂无可分析数据</div>}</div></section>
         <section className="business-panel"><div className="business-panel-heading"><h3>{center.key === 'analytics' ? '经营提示' : '工作指引'}</h3><span>当前</span></div>{data.guides.map((guide) => <div className="business-guide" key={guide}><i />{guide}</div>)}</section>
       </div>
+      </>}
       {center.key === 'fulfilment' && <div className="business-flow"><div><b>订单生效</b><small>订单管理</small></div><span>→</span><div><b>履约分流</b><small>按订单渠道</small></div><span>→</span><div><b>邮局管理 / 快递管理</b><small>两个同级履约模块</small></div><span>→</span><div><b>投递完成</b><small>跟踪与异常处理</small></div></div>}
       <div className="business-section-heading"><div><h2>{center.key === 'fulfilment' ? '履约模块' : '功能模块'}</h2><p>选择具体功能开始工作</p></div></div>
       <div className="business-module-grid">

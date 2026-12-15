@@ -1,5 +1,7 @@
+import type { EntityCode, EntityFilter } from './financialEntities';
 import type { AxiosResponse } from 'axios';
 import api from './client';
+import type { MakeupResponsibility } from './shippingDetails';
 
 // =============================================================================
 // Enums (mirror backend Pydantic / SQLAlchemy enums)
@@ -78,6 +80,11 @@ export type OrderEventType =
   | 'refunded'
   | 'cancelled'
   | 'payment_recorded'
+  | 'invoice_registered'
+  | 'invoice_reversed'
+  | 'shipment_dispatched'
+  | 'makeup_dispatched'
+  | 'postal_delivery_registered'
   | 'postal_complaint_created'
   | 'postal_complaint_handled'
   | 'postal_complaint_followed_up'
@@ -128,6 +135,7 @@ export interface OrderItemIn {
 }
 
 export interface OrderCreatePayload {
+  entity_code?: EntityCode | null;
   external_order_no?: string | null;
   order_date: string;
   // 录入方式 provenance；前端可不传（后端手工录入入口固定写 manual）。
@@ -171,20 +179,35 @@ export interface OrderUpdatePayload {
 }
 
 export interface OrderVoidPayload {
+  preview_token?: string;
   reason: string;
 }
 
+export interface RefundMakeupPayload {
+  issue_numbers: number[];
+  copies: number;
+  recipient_name: string;
+  recipient_phone?: string | null;
+  recipient_address: string;
+  responsibility: MakeupResponsibility;
+  notes?: string | null;
+}
+
 export interface RefundPayload {
+  preview_token?: string;
   amount: number | string;
   reason?: string | null;
-  // 退某条明细（场景②③）；空 = 订单级。
+  // 退单条或多条明细（互斥）；均不传 = 订单级。
   order_item_id?: number | null;
+  item_ids?: number[] | null;
   // 从该期起停发（场景③订阅中途退订）。
   stop_from_issue?: number | null;
   refunded_at?: string | null;
+  makeup?: RefundMakeupPayload | null;
 }
 
 export interface OrderCancelPayload {
+  preview_token?: string;
   reason: string;
 }
 
@@ -203,6 +226,12 @@ export interface OrderItemsUpdatePayload {
 // =============================================================================
 
 export interface FulfillmentTargetOut {
+  effective_recipient?: {
+    recipient_name: string;
+    recipient_phone: string | null;
+    recipient_address: string;
+    recipient_postal_code: string | null;
+  } | null;
   id: number;
   recipient_name: string;
   recipient_phone: string | null;
@@ -268,7 +297,7 @@ export interface OrderItemOut {
 export interface OrderEventOut {
   id: number;
   stream_id?: string;
-  source?: 'order' | 'postal_ticket' | 'postal_ticket_event';
+  source?: 'order' | 'postal_ticket' | 'postal_ticket_event' | 'shipment' | 'invoice' | 'postal_delivery';
   source_id?: number;
   event_type: OrderEventType;
   payload_json: Record<string, unknown> | null;
@@ -276,7 +305,17 @@ export interface OrderEventOut {
   created_at: string;
 }
 
+export interface OrderCashAdjustment {
+  version: number;
+  amount_before: string;
+  amount_after: string;
+  reason: string;
+  operator_id: number;
+  created_at: string;
+}
+
 export interface RefundOut {
+  adjustments?: OrderCashAdjustment[];
   id: number;
   order_item_id: number | null;
   amount: string;
@@ -288,6 +327,7 @@ export interface RefundOut {
 }
 
 export interface PaymentOut {
+  adjustments?: OrderCashAdjustment[];
   id: number;
   amount: string;
   method: string | null;
@@ -298,6 +338,8 @@ export interface PaymentOut {
 }
 
 export interface PaymentPayload {
+  request_id?: string;
+  expected_paid_amount?: string;
   amount: number | string;
   method?: string | null;
   collected_at?: string | null;
@@ -305,6 +347,8 @@ export interface PaymentPayload {
 }
 
 export interface OrderOut {
+  entity_code?: EntityCode | null;
+  entity_confirmed?: boolean;
   id: number;
   order_code: string | null;
   external_order_no: string | null;
@@ -325,6 +369,8 @@ export interface OrderOut {
   invoice_recipient_email: string | null;
   invoice_state: OrderInvoiceState;
   normal_invoiced_amount: string;
+  required_red_reversal_amount?: string;
+  effective_invoicable_amount?: string;
   remaining_invoice_amount: string;
   needs_red_reversal: boolean;
   status: OrderStatus;
@@ -340,6 +386,7 @@ export interface OrderOut {
 }
 
 export interface OrderListRow {
+  entity_code?: EntityCode | null;
   id: number;
   source_count?: number;
   order_code: string | null;
@@ -519,6 +566,7 @@ export interface ShipBatchResult {
 // =============================================================================
 
 export interface ListOrdersParams {
+  entity_code?: EntityFilter;
   status?: OrderStatus;
   entry_method?: OrderEntryMethod;
   payer_name_like?: string;
@@ -564,6 +612,13 @@ export const getOrderPortalSummary = (): Promise<AxiosResponse<OrderPortalSummar
 export const getOrder = (id: number): Promise<AxiosResponse<OrderOut>> =>
   api.get<OrderOut>(`/orders/${id}`);
 
+export const confirmOrderEntity = (id: number, payload: {
+  entity_code: EntityCode;
+  expected_code: EntityCode | null;
+  expected_confirmed: boolean;
+  reason?: string;
+}) => api.put<OrderOut>(`/orders/${id}/entity`, payload);
+
 export const createOrder = (
   payload: OrderCreatePayload,
 ): Promise<AxiosResponse<OrderOut>> => api.post<OrderOut>('/orders', payload);
@@ -580,8 +635,9 @@ export const confirmOrder = (id: number): Promise<AxiosResponse<OrderOut>> =>
 export const voidOrder = (
   id: number,
   reason: string,
+  previewToken?: string,
 ): Promise<AxiosResponse<OrderOut>> =>
-  api.post<OrderOut>(`/orders/${id}/void`, { reason } satisfies OrderVoidPayload);
+  api.post<OrderOut>(`/orders/${id}/void`, { reason, preview_token: previewToken } satisfies OrderVoidPayload);
 
 export const refundOrder = (
   id: number,
@@ -592,8 +648,17 @@ export const refundOrder = (
 export const cancelOrder = (
   id: number,
   reason: string,
+  previewToken?: string,
 ): Promise<AxiosResponse<OrderOut>> =>
-  api.post<OrderOut>(`/orders/${id}/cancel`, { reason } satisfies OrderCancelPayload);
+  api.post<OrderOut>(`/orders/${id}/cancel`, { reason, preview_token: previewToken } satisfies OrderCancelPayload);
+
+export const adjustOrderCash = (id: number, payload: {
+  kind: 'payment' | 'refund';
+  entry_id: number;
+  expected_version: number;
+  amount: number;
+  reason: string;
+}) => api.post<OrderOut>(`/orders/${id}/cash-adjustments`, payload);
 
 export const recordPayment = (
   id: number,
@@ -609,8 +674,9 @@ export const bulkConfirmOrders = (
 export const bulkVoidOrders = (
   orderIds: number[],
   reason: string,
+  previewTokens?: Record<number, string>,
 ): Promise<AxiosResponse<BulkOpResult>> =>
-  api.post<BulkOpResult>('/orders/bulk-void', { order_ids: orderIds, reason });
+  api.post<BulkOpResult>('/orders/bulk-void', { order_ids: orderIds, reason, preview_tokens: previewTokens });
 
 export const deleteOrder = (id: number): Promise<AxiosResponse<{ message: string; id: number }>> =>
   api.delete(`/orders/${id}`);
@@ -715,3 +781,36 @@ export interface CoveragePreviewOut {
 
 export const previewOrderCoverage = (start: string, end: string) =>
   api.post<CoveragePreviewOut>('/orders/coverage-preview', { coverage_start_date: start, coverage_end_date: end });
+
+
+export type OrderAction =
+  | { action: 'refund'; payload: RefundPayload }
+  | { action: 'cancel' | 'void'; payload: OrderCancelPayload };
+
+export interface OrderActionPreview {
+  action: OrderAction['action'];
+  order_id: number;
+  preview_token: string;
+  refund_amount: string;
+  refunded_amount_after: string;
+  net_paid_after: string;
+  effective_invoicable_amount: string;
+  remaining_invoice_amount: string;
+  required_red_reversal_amount: string;
+  invoice_state: OrderInvoiceState;
+  stop_scope: 'none' | 'selected' | 'all';
+  stop_from_issue: number | null;
+  item_ids: number[];
+  stopped_shipping_details: number;
+  stopped_quantity: number;
+  retained_shipped_quantity: number;
+  cancelled_deferrals: number;
+  vacated_postal_delivery_ids: number[];
+  makeup_quantity: number;
+  makeup_responsibility: MakeupResponsibility | null;
+  freight_exempt: boolean;
+  warnings: string[];
+}
+
+export const previewOrderAction = (id: number, request: OrderAction, signal?: AbortSignal) =>
+  api.post<OrderActionPreview>(`/orders/${id}/${request.action}/preview`, request.payload, { signal });

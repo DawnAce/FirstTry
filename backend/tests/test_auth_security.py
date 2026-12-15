@@ -42,10 +42,24 @@ def test_viewer_cannot_mutate_but_can_read():
     assert "只读" in exc_info.value.detail
 
 
-def test_operator_can_mutate():
+def test_operator_is_read_only_outside_order_entry():
     operator = SimpleNamespace(role=SimpleNamespace(value="operator"))
 
-    assert auth.require_mutation_permission(SimpleNamespace(method="POST"), operator) is operator
+    assert auth.require_mutation_permission(SimpleNamespace(method="GET"), operator) is operator
+    with pytest.raises(HTTPException) as exc_info:
+        auth.require_mutation_permission(SimpleNamespace(method="POST"), operator)
+    assert exc_info.value.status_code == 403
+
+
+def test_order_writes_always_declare_a_role_dependency():
+    """三个混合权限路由不走默认管理员门禁，新增写接口也必须显式分配角色。"""
+    from app.api import order_coverage, order_import, orders
+
+    for router in (orders.router, order_import.router, order_coverage.router):
+        for route in router.routes:
+            if route.methods & {"POST", "PUT", "PATCH", "DELETE"}:
+                checks = {dep.call for dep in route.dependant.dependencies}
+                assert checks & {auth.require_admin, auth.require_order_editor}, route.path
 
 
 def test_mutation_permission_accepts_string_roles_from_integrations():

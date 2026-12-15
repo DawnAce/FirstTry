@@ -1,6 +1,8 @@
 /* eslint-disable react-refresh/only-export-components -- Theme tokens and their provider form one public entry point. */
-import { useLayoutEffect, type CSSProperties, type ReactNode } from 'react'
-import { App as AntApp, ConfigProvider, theme, type ThemeConfig } from 'antd'
+import { useLayoutEffect } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
+import { App as AntApp, ConfigProvider, theme } from 'antd'
+import type { ThemeConfig } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 
 export type UiMode = 'light' | 'dark'
@@ -9,45 +11,45 @@ export type UiRoundness = 'rounded' | 'subtle'
 
 export const designTokens = {
   color: {
-    brand: '#0071e3',
-    brandHover: '#0077ed',
-    brandSoft: 'rgba(0, 113, 227, 0.08)',
-    brandRing: 'rgba(0, 113, 227, 0.16)',
-    success: '#52c41a',
-    successText: '#237804',
-    successSoft: '#f6ffed',
-    warning: '#fa8c16',
-    warningText: '#ad4e00',
-    warningSoft: '#fff7e6',
-    danger: '#cf1322',
-    dangerSoft: '#fff1f0',
-    purple: '#722ed1',
-    purpleSoft: '#f9f0ff',
-    background: '#f5f5f7',
-    surface: '#ffffff',
-    subtle: '#fafafa',
-    muted: '#f0f0f2',
-    textPrimary: '#1d1d1f',
-    textSecondary: '#6e6e73',
-    textTertiary: '#5a5a62',
-    border: 'rgba(0, 0, 0, 0.08)',
-    divider: 'rgba(0, 0, 0, 0.05)',
-    hover: 'rgba(0, 0, 0, 0.04)',
-    onAccent: '#ffffff',
+    brand: '#4F46E5',
+    brandHover: '#4338CA',
+    brandSoft: '#EEF2FF',
+    brandRing: 'rgba(79, 70, 229, 0.18)',
+    success: '#059669',
+    successText: '#047857',
+    successSoft: '#ECFDF5',
+    warning: '#D97706',
+    warningText: '#B45309',
+    warningSoft: '#FFFBEB',
+    danger: '#DC2626',
+    dangerSoft: '#FEF2F2',
+    purple: '#7C3AED',
+    purpleSoft: '#F5F3FF',
+    background: '#F8FAFC',
+    surface: '#FFFFFF',
+    subtle: '#F8FAFC',
+    muted: '#F1F5F9',
+    textPrimary: '#0F172A',
+    textSecondary: '#475569',
+    textTertiary: '#64748B',
+    border: '#E2E8F0',
+    divider: '#F1F5F9',
+    hover: 'rgba(15, 23, 42, 0.04)',
+    onAccent: '#FFFFFF',
   },
   fontFamily:
     "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif",
   shadow: {
-    card: '0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.06)',
-    cardHover: '0 6px 18px rgba(0, 0, 0, 0.09)',
+    card: '0 1px 2px rgba(15, 23, 42, 0.04)',
+    cardHover: '0 6px 16px rgba(15, 23, 42, 0.08)',
   },
 } as const
 
 const darkColors = {
-  brand: '#4096ff',
-  brandHover: '#69b1ff',
-  brandSoft: 'rgba(64, 150, 255, 0.16)',
-  brandRing: 'rgba(64, 150, 255, 0.28)',
+  brand: '#818CF8',
+  brandHover: '#A5B4FC',
+  brandSoft: 'rgba(129, 140, 248, 0.16)',
+  brandRing: 'rgba(129, 140, 248, 0.28)',
   success: '#73d13d',
   successText: '#95de64',
   successSoft: 'rgba(82, 196, 26, 0.14)',
@@ -68,12 +70,12 @@ const darkColors = {
   border: 'rgba(255, 255, 255, 0.12)',
   divider: 'rgba(255, 255, 255, 0.08)',
   hover: 'rgba(255, 255, 255, 0.08)',
-  onAccent: '#ffffff',
+  onAccent: '#0F172A',
 } as const
 
 const radii = {
-  rounded: { card: 12, control: 8, tag: 999 },
-  subtle: { card: 8, control: 6, tag: 6 },
+  rounded: { card: 8, control: 6, tag: 6 },
+  subtle: { card: 6, control: 4, tag: 4 },
 } as const
 
 type UiPreferences = {
@@ -141,7 +143,7 @@ export function createAntTheme(preferences: UiPreferences = {}): ThemeConfig {
         headerBg: colors.subtle,
         headerColor: colors.textSecondary,
         headerSplitColor: 'transparent',
-        cellPaddingBlock: density === 'compact' ? 8 : 12,
+        cellPaddingBlock: density === 'compact' ? 7 : 10,
         cellPaddingInline: density === 'compact' ? 10 : 14,
       },
       Tag: {
@@ -198,7 +200,7 @@ export function createCssVariables(preferences: UiPreferences = {}): CssVariable
     '--space-page-x': density === 'compact' ? '20px' : '28px',
     '--space-page-y': density === 'compact' ? '18px' : '24px',
     '--space-section': density === 'compact' ? '16px' : '20px',
-    '--table-cell-block': density === 'compact' ? '10px' : '14px',
+    '--table-cell-block': density === 'compact' ? '7px' : '10px',
     '--font-family': designTokens.fontFamily,
     '--shadow-card': designTokens.shadow.card,
     '--shadow-card-hover': designTokens.shadow.cardHover,

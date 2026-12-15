@@ -4,11 +4,16 @@ from datetime import date, timedelta
 from typing import Optional
 
 from openpyxl import load_workbook, Workbook
-from sqlalchemy import or_
-from sqlalchemy.orm import Session
-from app.models import Issue, Order, OrderStatus, ReportEntry, ShippingDetail
+from openpyxl.worksheet.worksheet import Worksheet
+from sqlalchemy.orm import Session, raiseload
+from app.models import Issue, ReportEntry, ShippingDetail, ShippingDetailSourceType
 from app.models.shipping_detail import ShippingDetailSyncStatus
 from app.services.issue_service import format_chinese_issue_number, get_year_issue_index
+from app.services.shipping_plan import (
+    shipping_plan_rows,
+    shipping_plan_total as shipping_plan_total,
+    valid_shipping_plan_row as valid_shipping_plan_row,
+)
 
 TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "..", "templates")
 
@@ -303,44 +308,58 @@ def export_report_excel(issue_id: int, db: Session) -> io.BytesIO:
     return output
 
 
-def export_shipping_excel(issue_id: int, db: Session) -> io.BytesIO:
-    """Generate the ZTO-MF Excel file for a given issue."""
+def _write_cell(ws: Worksheet, row: int, col: int, value: str | int | float | None) -> None:
+    cell = ws.cell(row=row, column=col, value=value)
+    if isinstance(value, str):
+        cell.data_type = "s"
+
+
+def _write_shipping_rows(
+    ws: Worksheet, details: list[ShippingDetail], subtotal: str | None = None, *, makeup: bool = False,
+) -> None:
+    columns = SHIPPING_DETAIL_EXPORT_COLUMNS
+    if makeup:
+        columns = columns + [("责任归属", "makeup_responsibility_label"), ("运费结算标识", "makeup_freight_settlement_label")]
+    for col, (header, _) in enumerate(columns, start=1):
+        ws.cell(row=1, column=col, value=header)
+
+    for row_index, detail in enumerate(details, start=2):
+        for col, (_, field_name) in enumerate(columns, start=1):
+            value = getattr(detail, field_name) if field_name else row_index - 1
+            if field_name == "shipped_at" and value:
+                value = value.strftime("%Y-%m-%d")
+            _write_cell(ws, row_index, col, value)
+    if subtotal:
+        quantity_col = next(i for i, (_, key) in enumerate(columns, 1) if key == "quantity")
+        ws.cell(row=len(details) + 2, column=quantity_col - 1, value=subtotal)
+        ws.cell(row=len(details) + 2, column=quantity_col, value=sum(row.quantity for row in details))
+
+
+def export_shipping_excel(
+    issue_id: int, db: Session, *, plan_rows: list[ShippingDetail] | None = None,
+) -> io.BytesIO:
+    """Generate ZTO-MF from the reconciled plan; show stock resends separately."""
     issue = db.query(Issue).filter(Issue.id == issue_id).first()
     if not issue:
         raise ValueError("Issue not found")
+    details = plan_rows if plan_rows is not None else shipping_plan_rows(db, issue.issue_number)
+    makeups = (
+        db.query(ShippingDetail).options(raiseload("*"))
+        .filter(
+            ShippingDetail.issue_number == issue.issue_number,
+            ShippingDetail.source_type == ShippingDetailSourceType.complaint_makeup,
+            # 独立的售后补发任务允许关联已作废的原订单。
+            ShippingDetail.sync_status.is_distinct_from(ShippingDetailSyncStatus.orphaned),
+        )
+        .order_by(ShippingDetail.id).all()
+    )
 
     wb = Workbook()
     ws = wb.active
     ws.title = "ZTO-MF"
-
-    # 排除已作废订单产生的发货行：order_generated 行在订单作废时被置 orphaned，
-    # 且兜底排除任何 link 到 void 订单的行（覆盖本次修复前历史遗留的孤儿行）。
-    details = (
-        db.query(ShippingDetail)
-        .outerjoin(Order, ShippingDetail.order_id == Order.id)
-        .filter(ShippingDetail.issue_number == issue.issue_number)
-        .filter(ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned)
-        .filter(
-            or_(ShippingDetail.order_id.is_(None), Order.status != OrderStatus.void)
-        )
-        .order_by(ShippingDetail.id)
-        .all()
-    )
-
-    for col, (header, _) in enumerate(SHIPPING_DETAIL_EXPORT_COLUMNS, start=1):
-        ws.cell(row=1, column=col, value=header)
-
-    for row_index, detail in enumerate(details, start=2):
-        for col, (_, field_name) in enumerate(SHIPPING_DETAIL_EXPORT_COLUMNS, start=1):
-            if field_name is None:
-                value = row_index - 1
-            else:
-                value = getattr(detail, field_name)
-                if field_name == "shipped_at" and value:
-                    value = value.strftime("%Y-%m-%d")
-                if value is None:
-                    value = ""
-            ws.cell(row=row_index, column=col, value=value)
+    _write_shipping_rows(ws, details, "正常计划合计" if makeups else None)
+    if makeups:
+        _write_shipping_rows(wb.create_sheet("投诉补发"), makeups, "投诉补发小计", makeup=True)
 
     output = io.BytesIO()
     wb.save(output)
@@ -384,7 +403,7 @@ def export_orders_excel(rows) -> io.BytesIO:
         ws.cell(row=1, column=col, value=header)
     for row_index, row in enumerate(rows, start=2):
         for col, (_, getter) in enumerate(_ORDER_EXPORT_COLUMNS, start=1):
-            ws.cell(row=row_index, column=col, value=getter(row))
+            _write_cell(ws, row_index, col, getter(row))
     output = io.BytesIO()
     wb.save(output)
     output.seek(0)

@@ -37,7 +37,7 @@ def compute_print_totals(db: Session, issue_ids: list[int]) -> dict[int, int]:
 
 
 def list_issue_outs(
-    db: Session, *, skip: int, limit: int, issue_id: int | None = None
+    db: Session, *, skip: int, limit: int, issue_id: int | None = None, issue_number: int | None = None
 ) -> list[IssueOut]:
     """Return the history-page projection in one database round-trip.
 
@@ -94,6 +94,8 @@ def list_issue_outs(
     )
     if issue_id is not None:
         query = query.filter(Issue.id == issue_id)
+    if issue_number is not None:
+        query = query.filter(Issue.issue_number == issue_number)
     rows = (
         query.order_by(desc(Issue.issue_number))
         .offset(skip)
@@ -336,13 +338,26 @@ def get_available_issues(db: Session) -> list[dict]:
     ]
 
 
-def create_issue_with_data(db: Session, issue_number: int, publish_date: date, notes: str = None) -> Issue:
-    """Create a new issue and copy report entries from previous issue (or from templates)."""
-    # Auto-fill page_count from publication schedule
-    scheduled_page_count = _get_planned_page_count(db, issue_number)
-    initial_page_count = scheduled_page_count if scheduled_page_count else 24
+class IssueAlreadyExistsError(ValueError):
+    """The official period has already been created."""
 
-    issue = Issue(issue_number=issue_number, publish_date=publish_date, page_count=initial_page_count, notes=notes)
+
+def create_issue_with_data(db: Session, issue_number: int, publish_date: date, notes: str | None = None) -> Issue:
+    """Initialize an official issue; the caller commits it along with its audit log."""
+    scheduled = (
+        db.query(PublicationSchedule)
+        .filter(PublicationSchedule.issue_number == issue_number, PublicationSchedule.is_suspended.is_(False))
+        .with_for_update().populate_existing().limit(2).all()
+    )
+    if len(scheduled) != 1:
+        raise ValueError(f"第{issue_number}期不在正式刊期表中、为休刊或期号重复，请核对正式刊期表")
+    schedule = scheduled[0]
+    if publish_date != schedule.publish_date:
+        raise ValueError(f"第{issue_number}期出版日期必须与正式刊期表一致（{schedule.publish_date.isoformat()}）")
+    if db.query(Issue.id).filter(Issue.issue_number == issue_number).with_for_update().first():
+        raise IssueAlreadyExistsError(f"刊期 {issue_number} 已存在")
+
+    issue = Issue(issue_number=issue_number, publish_date=schedule.publish_date, page_count=schedule.page_count or 24, notes=notes)
     db.add(issue)
     db.flush()  # get issue.id
 
@@ -386,7 +401,4 @@ def create_issue_with_data(db: Session, issue_number: int, publish_date: date, n
     # issues in that month are created.
     db.flush()
     apply_confirmed_source_bases_to_issue(db, issue)
-
-    db.commit()
-    db.refresh(issue)
     return issue

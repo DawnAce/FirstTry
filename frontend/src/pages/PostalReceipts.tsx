@@ -1,8 +1,13 @@
+import { getApiErrorMessage } from '../api/errorMessage';
+import { Link } from 'react-router-dom';
+import { formatMoney } from '../utils/displayDictionary';
+import { invalidatePostalFinance } from '../api/invalidation';
 import { canonicalPlatform, sourceOptions, SOURCE_PLATFORM_OPTIONS } from '../api/salesSources';
 import { getPostalFinancePlatforms } from '../api/finance';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Alert,
   Button,
   Card,
   DatePicker,
@@ -44,7 +49,7 @@ import type { SimpleImportPreview } from '../api/postal';
 const { Text } = Typography;
 
 function errText(err: unknown): string {
-  return (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? '操作失败';
+  return getApiErrorMessage(err, '操作失败');
 }
 const toDay = (s?: string | null): Dayjs | null => (s ? dayjs(s) : null);
 const fromDay = (d?: Dayjs | null): string | null => (d ? d.format('YYYY-MM-DD') : null);
@@ -54,7 +59,7 @@ function SimpleImportModal<T extends object>(props: {
   open: boolean; onClose: () => void; title: string; hint: string; unit: string; linkedLabel: string;
   previewFn: (f: File) => Promise<{ data: SimpleImportPreview<T> }>;
   commitFn: (sid: string) => Promise<{ data: { created: number; skipped_duplicates: number } }>;
-  invalidateKey: string; columns: TableColumnsType<T>; rowKey: (r: T, i?: number) => string;
+  columns: TableColumnsType<T>; rowKey: (r: T, i?: number) => string;
 }) {
   const { isAdmin } = useAuth();
   const qc = useQueryClient();
@@ -66,7 +71,7 @@ function SimpleImportModal<T extends object>(props: {
     mutationFn: () => props.commitFn(preview!.session_id),
     onSuccess: (res) => {
       message.success(`成功导入 ${res.data.created}（跳过重复 ${res.data.skipped_duplicates}）`);
-      qc.invalidateQueries({ queryKey: [props.invalidateKey] });
+      void invalidatePostalFinance(qc);
       reset(); props.onClose();
     },
     onError: (e) => message.error(errText(e)),
@@ -131,7 +136,7 @@ function FinanceFormModal({ open, editing, onClose }: {
       };
       return editing ? updateFinance(editing.id, body) : createFinance(body);
     },
-    onSuccess: () => { message.success(editing ? '收款记录已更新' : '收款记录已新增'); qc.invalidateQueries({ queryKey: ['postalFinance'] }); onClose(); },
+    onSuccess: () => { message.success(editing ? '收款记录已更新' : '收款记录已新增'); void invalidatePostalFinance(qc); onClose(); },
     onError: (e) => message.error(errText(e)),
   });
 
@@ -191,7 +196,7 @@ export default function PostalReceiptsPanel() {
   const qc = useQueryClient();
   const deleteMut = useMutation({
     mutationFn: (id: number) => deleteFinance(id),
-    onSuccess: () => { message.success('已删除收款记录'); qc.invalidateQueries({ queryKey: ['postalFinance'] }); },
+    onSuccess: () => { message.success('已删除收款记录'); void invalidatePostalFinance(qc); },
     onError: (e) => message.error(errText(e)),
   });
 
@@ -202,14 +207,14 @@ export default function PostalReceiptsPanel() {
 
   const linkTag = (r: PostalFinance) => {
     if (!r.order_id) return <Text type="secondary">未挂</Text>;
-    return <Tag color="green">{r.link_by === 'order_no' ? '订单号' : '姓名'}挂单</Tag>;
+    return <Link to={`/orders/${r.order_id}`}>{r.link_by === 'order_no' ? '订单号' : '姓名'}挂单 #{r.order_id}</Link>;
   };
 
   const cols: TableColumnsType<PostalFinance> = [
     { title: '姓名', dataIndex: 'payer_name', width: 100 },
     { title: '商品', dataIndex: 'product', width: 140, ellipsis: true, render: (v: string | null) => v || '—' },
-    { title: '金额', dataIndex: 'amount', width: 90, align: 'right', render: (v: string | null) => v ? `¥${v}` : '—' },
-    { title: '到款', dataIndex: 'net_amount', width: 90, align: 'right', render: (v: string | null) => v ? `¥${v}` : '—' },
+    { title: '金额', dataIndex: 'amount', width: 90, align: 'right', render: (v: string | null) => formatMoney(v, '—') },
+    { title: '到款', dataIndex: 'net_amount', width: 90, align: 'right', render: (v: string | null) => formatMoney(v, '—') },
     { title: '到款日期', dataIndex: 'collected_at', width: 110, render: (v: string | null) => v || '—' },
     { title: '票种', dataIndex: 'tax_category', width: 70, render: (v: string | null) => v ? <Tag color={v === '专票' ? 'gold' : 'default'}>{v}</Tag> : '—' },
     { title: '挂单', key: 'link', width: 110, render: (_: unknown, r) => linkTag(r) },
@@ -227,8 +232,8 @@ export default function PostalReceiptsPanel() {
 
   const renderFinanceExpand = (r: PostalFinance) => (
     <div className="postal-expand">
-      <div><div className="k">手续费</div><div className="v">{r.fee_amount ? `¥${r.fee_amount}` : '—'}</div></div>
-      <div><div className="k">开票金额</div><div className="v">{r.invoiced_amount ? `¥${r.invoiced_amount}` : '—'}</div></div>
+      <div><div className="k">手续费</div><div className="v">{formatMoney(r.fee_amount, '—')}</div></div>
+      <div><div className="k">开票金额</div><div className="v">{formatMoney(r.invoiced_amount, '—')}</div></div>
       <div><div className="k">平台</div><div className="v">{canonicalPlatform(r.platform) || '—'}</div></div>
       <div><div className="k">份数</div><div className="v">{r.copies ?? '—'}</div></div>
       <div style={{ gridColumn: 'span 2' }}><div className="k">开票抬头</div><div className="v">{r.buyer_title || '不开票/—'}</div></div>
@@ -256,17 +261,19 @@ export default function PostalReceiptsPanel() {
           <Button icon={<UploadOutlined />} onClick={() => setImportOpen(true)}>导入收款发票</Button>
         </Space>
       </Flex>
-      <Card styles={{ body: { padding: 0 } }}>
+      {q.isError ? <Alert type="error" showIcon title={getApiErrorMessage(q.error, '邮局收款加载失败')}
+        action={<Button loading={q.isFetching} onClick={() => void q.refetch()}>重试</Button>} />
+        : <Card styles={{ body: { padding: 0 } }}>
         <div className="postal-summary">
-          共 <b>{q.data?.total ?? 0}</b> 条 <span className="sep">·</span> 合计金额 <b>¥{(q.data?.summary.total_amount ?? 0).toLocaleString()}</b> <span className="sep">·</span> 合计到款 <b>¥{(q.data?.summary.total_net ?? 0).toLocaleString()}</b>
+          共 <b>{q.data?.total ?? 0}</b> 条 <span className="sep">·</span> 合计金额 <b>{formatMoney(q.data?.summary.total_amount, '—')}</b> <span className="sep">·</span> 合计到款 <b>{formatMoney(q.data?.summary.total_net, '—')}</b>
           {(q.data?.summary.unlinked_count ?? 0) > 0 && <><span className="sep">·</span> <span className="warn"><b>{q.data?.summary.unlinked_count}</b> 条未挂单</span></>}
         </div>
-        <Table<PostalFinance> rowKey="id" columns={cols} dataSource={q.data?.rows ?? []} loading={q.isLoading} size="small"
+        <Table<PostalFinance> rowKey="id" columns={cols} dataSource={q.data?.rows ?? []} loading={q.isLoading} scroll={{ x: 1080 }} size="small"
           expandable={{ expandedRowRender: renderFinanceExpand }}
           pagination={{ current: page, pageSize: PAGE_SIZE, total: q.data?.total ?? 0, onChange: setPage, showTotal: (t) => `共 ${t} 条`, showSizeChanger: false }} />
-      </Card>
+      </Card>}
       <SimpleImportModal<FinanceImportRow>
-        open={importOpen} onClose={() => setImportOpen(false)} title="导入提现发票合集" unit="条" linkedLabel="挂到订单" invalidateKey="postalFinance"
+        open={importOpen} onClose={() => setImportOpen(false)} title="导入提现发票合集" unit="条" linkedLabel="挂到订单"
         hint="点击或拖拽含《提现发票合集》的 .xlsx（有原始订单号则精确挂单，否则按姓名兜底）"
         previewFn={previewFinanceImport} commitFn={commitFinanceImport}
         rowKey={(r, i) => `${r.payer_name}-${r.amount}-${i}`}
@@ -274,7 +281,7 @@ export default function PostalReceiptsPanel() {
           { title: '结果', dataIndex: 'decision', width: 90, render: (d: string) => <Tag color={d === 'import' ? 'green' : 'blue'}>{d === 'import' ? '✅ 导入' : '♻ 重复'}</Tag> },
           { title: '姓名', dataIndex: 'payer_name', width: 100 },
           { title: '商品', dataIndex: 'product', width: 120, ellipsis: true },
-          { title: '金额', dataIndex: 'amount', width: 90, align: 'right', render: (v: string | null) => v ? `¥${v}` : '—' },
+          { title: '金额', dataIndex: 'amount', width: 90, align: 'right', render: (v: string | null) => formatMoney(v, '—') },
           { title: '票种', dataIndex: 'tax_category', width: 70 },
           { title: '平台', dataIndex: 'platform', width: 120, render: (value) => canonicalPlatform(value) || '—' },
           { title: '挂单', key: 'link', width: 100, render: (_: unknown, r) => r.linked ? <Tag color="green">{r.link_by === 'order_no' ? '订单号' : '姓名'}</Tag> : <Text type="secondary">未挂</Text> },

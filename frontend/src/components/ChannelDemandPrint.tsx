@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Button, Card, Modal, Space, Table, Tag, message } from 'antd';
 import { applyDemandPrint, demandKeys, getDemandPrint } from '../api/channelDemands';
 import type { DemandPrintPreview } from '../api/channelDemands';
+import { invalidateChannelDemandDomain } from '../api/invalidation';
 import { demandError } from '../pages/channelDemandUtils';
 
 interface Props {
@@ -24,7 +25,7 @@ export default function ChannelDemandPrint({ issueId, disabled, beforePreview, o
       qc.setQueryData(demandKeys.print(issueId), result);
       setPreview(null);
       await onApplied();
-      await Promise.all(['channelDemands', 'report', 'issue', 'issues', 'dashboard', 'logisticsOverview', 'logisticsIssues'].map(key => qc.invalidateQueries({ queryKey: [key] })));
+      await invalidateChannelDemandDomain(qc, { issueId });
       message.success('已采用机构需求，按分项替换印数并保留来源版本');
     },
     onError: err => setError(demandError(err)),

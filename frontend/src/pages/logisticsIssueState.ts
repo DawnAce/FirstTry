@@ -1,3 +1,29 @@
+import type { ShippingDetail } from '../api/shippingDetails';
+
+type PlanDetail = Pick<ShippingDetail, 'in_shipping_plan' | 'source_type' | 'sync_status'>;
+
+export function inShippingPlan(detail: PlanDetail): boolean {
+  // 兼容旧查询缓存；新数据的订单状态由服务端判定。
+  return detail.in_shipping_plan ?? (detail.source_type !== 'complaint_makeup' && detail.sync_status !== 'orphaned');
+}
+
+type PlanQuantity = PlanDetail & Pick<ShippingDetail, 'status' | 'quantity' | 'shipping_requirement' | 'no_shipment_quantity'>;
+
+export function planTotals(details: PlanQuantity[]) {
+  let count = 0;
+  let planned = 0;
+  let stopped = 0;
+  for (const detail of details) {
+    if (!inShippingPlan(detail)) continue;
+    count += 1;
+    planned += detail.quantity;
+    if (detail.status === '停发' && detail.shipping_requirement === 'tracking_required') {
+      stopped += detail.no_shipment_quantity;
+    }
+  }
+  return { count, planned, stopped, expected: Math.max(planned - stopped, 0) };
+}
+
 export type PanelTone = 'is-match' | 'is-mismatch' | 'is-pending' | 'is-warning';
 
 export type PlanReconciliationKind = 'loading' | 'error' | 'empty' | 'match' | 'mismatch' | 'waiting';
@@ -41,7 +67,7 @@ export function resolvePlanReconciliationState(input: PlanReconciliationInput): 
       kind: 'empty',
       tone: 'is-pending',
       label: '尚未建立发货计划',
-      description: '接口已成功返回，本期确实没有发货明细。',
+      description: '本期尚无有效计划明细。',
     };
   }
   if (input.isMatch === true) {
@@ -49,7 +75,7 @@ export function resolvePlanReconciliationState(input: PlanReconciliationInput): 
       kind: 'match',
       tone: 'is-match',
       label: '计划已对平',
-      description: '确认报数与当前计划及已归因停发已经对平。',
+      description: '应发份数与已归因停发合计等于确认报数。',
     };
   }
   if (input.isMatch === false) {

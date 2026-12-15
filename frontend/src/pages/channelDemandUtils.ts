@@ -1,8 +1,10 @@
-import axios from 'axios';
-import type { DemandLine, ReviewStatus } from '../api/channelDemands';
+import { getApiErrorMessage } from '../api/errorMessage';
+import type { Demand, DemandLine, ReviewStatus } from '../api/channelDemands';
 import type { ScheduleEntry } from '../api/schedule';
 
-export const demandStatusLabel = { draft: '草稿', confirmed: '已确认需求', superseded: '已被更正' };
+export const demandStatusLabel = {
+  draft: '草稿', confirmed: '已确认需求', superseded: '已被更正', void: '已撤回',
+} satisfies Record<Demand['status'], string>;
 export const kindLabel = { order: '订货单', report: '渠道报数单' };
 export const reviewOptions: { value: ReviewStatus; label: string }[] = [
   { value: 'pending', label: '待确认' }, { value: 'confirmed', label: '已核对' }, { value: 'none', label: '明确不订' },
@@ -25,11 +27,16 @@ export function demandSummary(lines: DemandLine[]) {
     none: lines.filter(l => l.review_status === 'none').length,
   };
 }
-export function demandError(error: unknown): string {
-  if (axios.isAxiosError(error)) {
-    const detail: unknown = error.response?.data?.detail;
-    if (typeof detail === 'string') return detail;
-    if (Array.isArray(detail)) return detail.map(d => d.msg ?? d.message ?? '输入内容不符合要求').join('；');
-  }
-  return '操作未完成，请刷新核对当前状态后重试';
+export function countDemandStatuses(rows: readonly Pick<Demand, 'status'>[]): Record<Demand['status'], number> {
+  const counts = { draft: 0, confirmed: 0, superseded: 0, void: 0 };
+  for (const { status } of rows) counts[status] += 1;
+  return counts;
+}
+
+export function canWithdrawDemand(status: Demand['status'], canMutate: boolean): boolean {
+  return canMutate && (status === 'draft' || status === 'confirmed');
+}
+
+export function demandError(error: unknown, fallback = '操作未完成，请刷新核对当前状态后重试'): string {
+  return getApiErrorMessage(error, fallback);
 }

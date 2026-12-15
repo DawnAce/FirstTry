@@ -7,10 +7,11 @@
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import List, Optional
+from typing import Annotated, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from app.models.financial_entity import EntityCode
 from app.models.channel_settlement import (
     SettlementAttachmentCategory,
     SettlementDirection,
@@ -63,6 +64,7 @@ class InvoiceOut(InvoiceBase):
 
 # 以订单为中心的发票工作台行
 class InvoiceOrderRow(BaseModel):
+    entity_code: EntityCode | None = None
     order_id: int
     order_code: Optional[str] = None
     payer_name: str
@@ -81,6 +83,9 @@ class InvoiceOrderRow(BaseModel):
     needs_red_reversal: bool
     # 订单是否已作废——已作废单仅在「仍需冲红」(已开正票+退款未冲红)时才进工作台，需提示。
     order_voided: bool = False
+    commercial_status: Optional[str] = None
+    effective_invoicable_amount: Optional[Decimal] = None
+    required_red_reversal_amount: Optional[Decimal] = None
 
 
 class InvoiceOrdersOut(BaseModel):
@@ -94,7 +99,12 @@ class InvoiceOrdersOut(BaseModel):
 # --------------------------------------------------------------------------- #
 # 渠道结算 ChannelSettlement
 # --------------------------------------------------------------------------- #
+InvoiceQuantity = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2)]
+InvoiceUnitPrice = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=4)]
+
+
 class SettlementBase(BaseModel):
+    entity_code: EntityCode | None = None
     partner_id: int
     contract_id: Optional[int] = None
     direction: SettlementDirection = SettlementDirection.payable
@@ -125,8 +135,8 @@ class SettlementBase(BaseModel):
     invoice_type: Optional[str] = Field(default=None, max_length=32)
     invoice_item_name: Optional[str] = Field(default=None, max_length=255)
     invoice_unit: Optional[str] = Field(default=None, max_length=32)
-    invoice_quantity: Optional[Decimal] = Field(default=None, ge=0)
-    invoice_unit_price: Optional[Decimal] = Field(default=None, ge=0)
+    invoice_quantity: InvoiceQuantity | None = None
+    invoice_unit_price: InvoiceUnitPrice | None = None
     invoice_tax_rate: Optional[Decimal] = Field(default=None, ge=0, le=1)
     invoice_amount: Optional[Decimal] = Field(default=None, ge=0)
     status: SettlementStatus = SettlementStatus.pending
@@ -138,6 +148,9 @@ class SettlementCreate(SettlementBase):
 
 
 class SettlementUpdate(BaseModel):
+    entity_code: EntityCode | None = None
+    expected_entity_code: EntityCode | None = None
+    entity_change_reason: str | None = Field(None, max_length=500)
     partner_id: Optional[int] = None
     contract_id: Optional[int] = None
     direction: Optional[SettlementDirection] = None
@@ -167,8 +180,8 @@ class SettlementUpdate(BaseModel):
     invoice_type: Optional[str] = Field(default=None, max_length=32)
     invoice_item_name: Optional[str] = Field(default=None, max_length=255)
     invoice_unit: Optional[str] = Field(default=None, max_length=32)
-    invoice_quantity: Optional[Decimal] = Field(default=None, ge=0)
-    invoice_unit_price: Optional[Decimal] = Field(default=None, ge=0)
+    invoice_quantity: InvoiceQuantity | None = None
+    invoice_unit_price: InvoiceUnitPrice | None = None
     invoice_tax_rate: Optional[Decimal] = Field(default=None, ge=0, le=1)
     invoice_amount: Optional[Decimal] = Field(default=None, ge=0)
     status: Optional[SettlementStatus] = None
@@ -189,7 +202,25 @@ class SettlementAttachmentOut(BaseModel):
     created_at: datetime
 
 
-class SettlementInvoiceRegister(BaseModel):
+class SettlementLedgerAction(BaseModel):
+    request_id: str | None = Field(None, min_length=1, max_length=64)
+    expected_entity_code: EntityCode | None = None
+    expected_direction: SettlementDirection | None = None
+    expected_paid_amount: Decimal | None = None
+    expected_amount_due: Decimal | None = None
+    replaces_id: int | None = Field(None, gt=0)
+    reason: str | None = Field(None, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_correction(self) -> "SettlementLedgerAction":
+        if self.request_id is not None and not self.request_id.strip():
+            raise ValueError("请求编号不能为空")
+        if self.replaces_id is not None and not (self.reason or "").strip():
+            raise ValueError("更正流水请填写原因")
+        return self
+
+
+class SettlementInvoiceRegister(SettlementLedgerAction):
     invoice_no: Optional[str] = Field(default=None, max_length=64)
     invoice_date: date
     invoice_title: Optional[str] = Field(default=None, max_length=255)
@@ -198,18 +229,44 @@ class SettlementInvoiceRegister(BaseModel):
     invoice_type: Optional[str] = Field(default=None, max_length=32)
     invoice_item_name: Optional[str] = Field(default=None, max_length=255)
     invoice_unit: Optional[str] = Field(default=None, max_length=32)
-    invoice_quantity: Optional[Decimal] = Field(default=None, ge=0)
-    invoice_unit_price: Optional[Decimal] = Field(default=None, ge=0)
-    invoice_tax_rate: Optional[Decimal] = Field(default=None, ge=0, le=1)
-    invoice_amount: Optional[Decimal] = Field(default=None, ge=0)
+    invoice_quantity: InvoiceQuantity | None = None
+    invoice_unit_price: InvoiceUnitPrice | None = None
+    invoice_tax_rate: Optional[Decimal] = Field(default=None, ge=0, le=1, max_digits=5, decimal_places=4)
+    invoice_amount: Optional[Decimal] = Field(default=None, ge=0, max_digits=12, decimal_places=2)
     notes: Optional[str] = None
 
 
-class SettlementPaymentRegister(BaseModel):
-    amount: Decimal = Field(gt=0)
+class SettlementPaymentRegister(SettlementLedgerAction):
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     paid_date: date
     on_time: Optional[bool] = None
+    reference: str | None = Field(None, max_length=128)
     notes: Optional[str] = None
+
+
+class SettlementVoid(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class SettlementLedgerOut(BaseModel):
+    id: int
+    kind: Literal["payment", "invoice"]
+    legacy: bool
+    entity_code: EntityCode | None
+    amount: Decimal | None
+    event_date: date | None
+    reference: str | None
+    on_time: bool | None
+    notes: str | None
+    attachment_id: int | None
+    replaces_id: int | None
+    created_by: int | None
+    created_at: datetime
+    voided_by: int | None
+    voided_at: datetime | None
+    void_reason: str | None
+
+    model_config = {"from_attributes": True}
 
 
 class SettlementHistoryOut(BaseModel):
@@ -233,6 +290,16 @@ class SettlementOut(SettlementBase):
     model_config = {"from_attributes": True}
 
 
+class SettlementListOut(SettlementOut):
+    zto_month: str | None = None
+    zto_publication: Literal["cbj", "bs"] | None = None
+
+
+class SettlementDetailOut(SettlementListOut):
+    billing_batch_id: int | None
+    ledger: list[SettlementLedgerOut]
+
+
 class SettlementExcelPreviewOut(BaseModel):
     recognized: bool
     parser_version: str
@@ -253,3 +320,38 @@ class SettlementExcelPreviewOut(BaseModel):
     detail_count: int = 0
     return_detail_count: int = 0
     warnings: List[str] = Field(default_factory=list)
+
+
+
+class ChannelReturnReceiptIn(BaseModel):
+    partner_id: int = Field(gt=0)
+    settlement_id: int | None = Field(default=None, gt=0)
+    period: str | None = Field(default=None, max_length=32)
+    return_start_date: date | None = None
+    return_end_date: date | None = None
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    received_date: date
+    reference_no: str | None = Field(default=None, max_length=64)
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def validate_return_dates(self) -> "ChannelReturnReceiptIn":
+        if self.return_start_date and self.return_end_date and self.return_end_date < self.return_start_date:
+            raise ValueError("退报截止日期不能早于起始日期")
+        return self
+
+
+class ChannelReturnReceiptOut(ChannelReturnReceiptIn):
+    entity_code: EntityCode | None = None
+    id: int
+    created_by: int | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ChannelReturnReceiptListOut(BaseModel):
+    rows: list[ChannelReturnReceiptOut]
+    total: int
+    total_amount: Decimal

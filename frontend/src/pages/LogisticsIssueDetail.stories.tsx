@@ -1,8 +1,9 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
-import { expect, userEvent } from 'storybook/test'
+import { expect, userEvent, within } from 'storybook/test'
 import { http, HttpResponse } from 'msw'
 import { reactRouterParameters, withRouter } from 'storybook-addon-remix-react-router'
 import type { ShippingDetail } from '../api/shippingDetails'
+import { designTokens } from '../theme'
 import LogisticsIssueDetail from './LogisticsIssueDetail'
 
 const issue = {
@@ -223,11 +224,32 @@ const meta = {
 export default meta
 type Story = StoryObj<typeof meta>
 
+export const CirculationDetailLink: Story = {
+  name: '从发行核对定位实际发货明细',
+  parameters: {
+    reactRouter: reactRouterParameters({
+      routing: { path: '/logistics/issues/:id' },
+      location: { pathParams: { id: '1' }, searchParams: { section: 'actual', detailId: '701' } },
+    }),
+    msw: { handlers: [
+      http.get('/api/shipping-details', () => HttpResponse.json([
+        makeDetail(701, { name: '合成去向', phone: null, address: '合成地址', quantity: 7 }),
+      ])),
+      ...handlers,
+    ] },
+  },
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole('dialog')
+    await expect(await within(dialog).findByText('实际发货 #701')).toBeVisible()
+  },
+}
+
 export const ConfirmedWithChanges: Story = {
   name: '当前计划一致（确认后有变更）',
   play: async ({ canvas }) => {
     await expect(await canvas.findByText('计划已对平')).toBeVisible()
     await expect(await canvas.findByText('确认报数')).toBeVisible()
+    await expect(await canvas.findByText('计划总数')).toBeVisible()
     await expect(await canvas.findByText('当前计划已与确认报数对平，以下保留确认时快照差异。')).toBeVisible()
   },
 }
@@ -237,9 +259,10 @@ export const ActualWithPending: Story = {
   play: async ({ canvas }) => {
     await userEvent.click(await canvas.findByRole('tab', { name: /实际发货/ }))
     await expect(await canvas.findByText('本期待完成合寄 2条 / 5份')).toBeVisible()
+    await expect(await canvas.findByText('核销基准 1,473 份')).toBeVisible()
     await expect(await canvas.findByRole('button', { name: /处理合寄发货/ })).toBeVisible()
     const continueButton = await canvas.findByRole('button', { name: '继续处理' })
-    await expect(getComputedStyle(continueButton.lastElementChild!).color).toBe('rgb(29, 29, 31)')
+    await expect(continueButton.lastElementChild!).toHaveStyle({ color: designTokens.color.textPrimary })
   },
 }
 
@@ -266,6 +289,6 @@ export const LoadFailure: Story = {
   play: async ({ canvas }) => {
     await userEvent.click(await canvas.findByRole('tab', { name: /实际发货/ }))
     const retryButton = await canvas.findByRole('button', { name: /重新加载/ })
-    await expect(getComputedStyle(retryButton.lastElementChild!).color).toBe('rgb(29, 29, 31)')
+    await expect(retryButton.lastElementChild!).toHaveStyle({ color: designTokens.color.textPrimary })
   },
 }

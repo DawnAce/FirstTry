@@ -26,6 +26,7 @@ from app.schemas.shipping_waybill import (
     WaybillImportRowUpdate,
 )
 from app.services.operation_log_service import record_operation
+from app.services.shipping_suspension_service import require_dispatchable
 from app.services.shipping_waybill_service import (
     attribute_fulfillment_adjustment,
     confirm_import,
@@ -136,6 +137,7 @@ def confirm_waybill_import(
 
 @router.get("/issues/{issue_id}/summary", response_model=FulfillmentSummaryOut)
 def get_fulfillment_summary(issue_id: int, db: Session = Depends(get_db)):
+    """分别展示当期有效计划、确认报数核销基准和含历史实寄的核销量。"""
     return fulfillment_summary(db, issue_id)
 
 
@@ -226,6 +228,7 @@ def add_manual_package(
             status_code=400,
             detail="马飞—库房留存不能生成运单，只能按“转库留存/库存入库”核销",
         )
+    require_dispatchable(db, [detail.id])
     tracking_no = body.tracking_no.strip().upper()
     duplicate = db.query(ShippingPackage.id).filter(
         ShippingPackage.carrier == body.carrier.strip(),
@@ -271,6 +274,7 @@ def delete_package(
         raise HTTPException(status_code=404, detail="运单不存在")
     detail = package.shipping_detail
     allocated_details = [allocation.shipping_detail for allocation in package.allocations]
+    require_dispatchable(db, {detail.id, *(row.id for row in allocated_details)})
     allocated_deferrals = [allocation.deferral for allocation in package.allocations if allocation.deferral]
     changes = {"carrier": package.carrier, "tracking_no": package.tracking_no, "quantity": package.quantity}
     detail.packages.remove(package)
@@ -312,6 +316,7 @@ def set_no_tracking_requirement(
     detail = db.query(ShippingDetail).filter(ShippingDetail.id == detail_id).first()
     if not detail:
         raise HTTPException(status_code=404, detail="发货明细不存在")
+    require_dispatchable(db, [detail.id])
     if body.no_tracking_required and detail.is_mafei_warehouse_retention:
         raise HTTPException(
             status_code=400,

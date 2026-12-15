@@ -145,11 +145,13 @@ def test_state_change_and_expired_preview(env, monkeypatch):
     assert client.post("/api/order-coverage/apply", json={"preview_id": plan["preview_id"]}).status_code == 400
 
 
-def test_import_preview_fill_commit_end_to_end(env):
+@pytest.mark.parametrize("role", [UserRole.admin, UserRole.operator])
+def test_import_preview_fill_commit_end_to_end(env, role):
     import io
     from openpyxl import Workbook
     from app.seeds.products import seed_products
-    client, db, _, _ = env
+    client, db, _, user = env
+    user.role = role
     seed_products(db)
     workbook = Workbook()
     workbook.active.append(["订单号", "产品名称", "付款金额", "地址", "订单状态", "下单时间"])

@@ -93,8 +93,15 @@ def get_current_user(
 
 
 def require_admin(user: User = Depends(get_current_user)) -> User:
-    if user.role.value != "admin":
+    if getattr(user.role, "value", user.role) != UserRole.admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要管理员权限")
+    return user
+
+
+def require_order_editor(user: User = Depends(get_current_user)) -> User:
+    """用于订单录入、编辑、导入和确认，含这些流程的预览与核对。"""
+    if getattr(user.role, "value", user.role) not in {UserRole.admin, UserRole.operator}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="只读账号不能录入或修改订单")
     return user
 
 
@@ -102,11 +109,12 @@ def require_mutation_permission(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> User:
-    """Allow viewers to browse and download, but never mutate business data."""
-    role_value = getattr(user.role, "value", user.role)
-    if role_value == "viewer" and request.method not in {"GET", "HEAD", "OPTIONS"}:
+    """订单录入以外的业务默认只允许管理员写入。敏感下载另行鉴权。"""
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return user
+    if getattr(user.role, "value", user.role) == UserRole.viewer:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="演示账号为只读权限，不能执行修改操作",
         )
-    return user
+    return require_admin(user)

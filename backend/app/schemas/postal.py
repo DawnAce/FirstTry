@@ -4,7 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from app.models.postal_delivery import PostalDeliverySourceType
 from app.models.postal_complaint import PostalComplaintStatus
@@ -47,6 +47,10 @@ class TicketListOut(BaseModel):
     summary: TicketSummary
 
 
+PostalSlotStatus = Literal["normal", "pending_replacement", "gift_kept", "replaced"]
+PostalSegmentKind = Literal["formal", "replacement_handover"]
+
+
 class DeliveryOut(BaseModel):
     id: int
     year: int
@@ -74,10 +78,39 @@ class DeliveryOut(BaseModel):
     salesperson: Optional[str] = None
     remittance_name: Optional[str] = None
     source_type: Optional[PostalDeliverySourceType] = None
+    slot_status: PostalSlotStatus = "normal"
+    vacated_from_issue: Optional[int] = None
+    vacated_from_date: Optional[date] = None
+    replaced_from_delivery_id: Optional[int] = None
+    segment_kind: PostalSegmentKind = "formal"
     link_status: Optional[str] = None
     link_message: Optional[str] = None
 
     model_config = {"from_attributes": True}
+
+
+class PostalDeliveryReplaceIn(BaseModel):
+    recipient_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    recipient_phone: Optional[str] = Field(default=None, max_length=64)
+    recipient_address: Optional[str] = None
+    recipient_postal_code: Optional[str] = Field(default=None, max_length=20)
+    copies: Optional[int] = Field(default=None, gt=0)
+    new_order_id: Optional[int] = Field(default=None, gt=0)
+    new_order_item_id: Optional[int] = Field(default=None, gt=0)
+    new_fulfillment_target_id: Optional[int] = Field(default=None, gt=0)
+    external_order_no: Optional[str] = Field(default=None, max_length=128)
+    handover_start_date: date
+    handover_end_date: Optional[date] = None
+    formal_start_date: Optional[date] = None
+    formal_end_date: Optional[date] = None
+    segment_kind: PostalSegmentKind = "formal"
+    confirm_period_mismatch: bool = False
+    notes: Optional[str] = None
+
+
+class PostalDeliveryReplaceOut(BaseModel):
+    original: DeliveryOut
+    created: list[DeliveryOut]
 
 
 class DeliverySummary(BaseModel):
@@ -95,6 +128,7 @@ class DeliveryListOut(BaseModel):
 
 class PostalRenewalRow(BaseModel):
     status: Literal["pending", "needs_link"]
+    review_reason: Optional[str] = None
     order_id: int
     order_code: Optional[str] = None
     external_order_no: Optional[str] = None
@@ -113,6 +147,7 @@ class PostalRenewalRow(BaseModel):
     proposed_start_date: date
     proposed_end_date: date
     proposed_amount: Decimal
+    has_period_mismatch: bool = False
     overlap_delivery_id: Optional[int] = None
     overlap_delivery_no: Optional[str] = None
 
@@ -136,6 +171,7 @@ class PostalRenewalListOut(BaseModel):
 class PostalRenewalGenerateIn(BaseModel):
     target_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     fulfillment_target_ids: List[int] = Field(min_length=1)
+    confirm_period_mismatch: bool = False
 
 
 class PostalRenewalSkipped(BaseModel):
@@ -428,9 +464,10 @@ class ComplaintMakeupItemIn(BaseModel):
 
 class ComplaintMakeupCreateIn(BaseModel):
     items: List[ComplaintMakeupItemIn] = Field(min_length=1)
-    recipient_name: Optional[str] = None
-    recipient_phone: Optional[str] = None
+    recipient_name: Optional[str] = Field(default=None, max_length=100)
+    recipient_phone: Optional[str] = Field(default=None, max_length=50)
     recipient_address: Optional[str] = None
+    responsibility: Literal["zto", "non_zto"] = "non_zto"
     notes: Optional[str] = None
 
 
@@ -451,7 +488,10 @@ class ComplaintMakeupItemOut(BaseModel):
 
 class ComplaintMakeupTaskOut(BaseModel):
     id: int
-    complaint_id: int
+    complaint_id: Optional[int] = None
+    refund_id: Optional[int] = None
+    responsibility: Literal["zto", "non_zto"] = "non_zto"
+    freight_exempt: bool = False
     order_id: Optional[int] = None
     postal_delivery_id: Optional[int] = None
     recipient_name: str

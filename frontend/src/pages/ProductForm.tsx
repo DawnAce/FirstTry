@@ -97,6 +97,14 @@ export function buildProductPayload(values: ProductFormValues): ProductCreatePay
   };
 }
 
+// Let the form's available width, not the viewport, determine how many fields fit.
+const fieldGridStyle = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 168px), 1fr))',
+  columnGap: 12,
+  alignItems: 'start',
+};
+
 /** The shared product form fields. Render inside a <Form form={...}>. */
 export function ProductFormFields({ editing }: { editing: boolean }) {
   const form = Form.useFormInstance<ProductFormValues>();
@@ -125,42 +133,42 @@ export function ProductFormFields({ editing }: { editing: boolean }) {
         <Switch />
       </Form.Item>
 
-      <Space style={{ display: 'flex' }} align="start">
+      <div style={fieldGridStyle}>
         {!isBundle && (
-          <Form.Item name="publication" label="刊物" rules={[{ required: true, message: '非套餐必须选刊物' }]} style={{ width: 180 }}>
+          <Form.Item name="publication" label="刊物" rules={[{ required: true, message: '非套餐必须选刊物' }]}>
             <Select options={PUBLICATION_OPTIONS} />
           </Form.Item>
         )}
-        <Form.Item name="publication_format" label="版式" style={{ width: 140 }}>
+        <Form.Item name="publication_format" label="版式">
           <Select options={FORMAT_OPTIONS} />
         </Form.Item>
-      </Space>
+      </div>
 
-      <Space style={{ display: 'flex' }} align="start">
-        <Form.Item name="fulfillment_type" label="履约类型" rules={[{ required: true }]} style={{ width: 180 }}>
+      <div style={fieldGridStyle}>
+        <Form.Item name="fulfillment_type" label="履约类型" rules={[{ required: true }]}>
           <Select options={FULFILLMENT_OPTIONS} />
         </Form.Item>
-        <Form.Item name="subscription_term" label="订阅期限" style={{ width: 140 }}>
+        <Form.Item name="subscription_term" label="订阅期限">
           <Select allowClear options={TERM_OPTIONS} />
         </Form.Item>
         {!isBundle && (
-          <Form.Item name="delivery_method" label="投递方式（默认）" style={{ width: 180 }}>
+          <Form.Item name="delivery_method" label="投递方式（默认）">
             <Select allowClear options={DELIVERY_OPTIONS} />
           </Form.Item>
         )}
-      </Space>
+      </div>
 
-      <Space style={{ display: 'flex' }} align="start">
-        <Form.Item name="coverage_rule" label="覆盖期算法" style={{ width: 200 }}>
+      <div style={fieldGridStyle}>
+        <Form.Item name="coverage_rule" label="覆盖期算法">
           <Select options={coverageOptions} />
         </Form.Item>
-        <Form.Item name="list_price" label="参考价（仅对账提示）" style={{ width: 160 }}>
+        <Form.Item name="list_price" label="参考价（仅对账提示）">
           <InputNumber min={0} style={{ width: '100%' }} prefix="¥" />
         </Form.Item>
-        <Form.Item name="billing_type" label="计费" style={{ width: 140 }}>
+        <Form.Item name="billing_type" label="计费">
           <Select options={BILLING_OPTIONS} />
         </Form.Item>
-      </Space>
+      </div>
 
       {isBundle && (
         <Card size="small" title="套餐组件（每刊：投递 + 固定价/拿余额）" style={{ marginBottom: 12 }}>

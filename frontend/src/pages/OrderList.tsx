@@ -1,8 +1,15 @@
+import OrderActionReview from './OrderActionReview';
+import type { EntityFilter } from '../api/financialEntities';
+import { entityFilters, entityLabel } from '../utils/displayDictionary';
 import { itemDeliveryLabel } from './orderDeliveryDisplay';
-import { SOURCE_PLATFORM_OPTIONS as PLATFORM_OPTIONS, canonicalPlatform } from '../api/salesSources';
+import { SOURCE_PLATFORM_OPTIONS as PLATFORM_OPTIONS } from '../api/salesSources';
 import { useMemo, useState } from 'react';
 import OrderCoverageDrawer from './OrderCoverageDrawer';
+import { getApiErrorMessage } from '../api/errorMessage';
+import { appQueryKeys, invalidateOrderDomain } from '../api/invalidation';
 import { listOrderSources, sourceQueryKeys } from '../api/orderSources';
+import { listDeliveries } from '../api/postal';
+import { formatMoney, orderCommercialStatusMeta, orderStatusMeta, resolveEffectiveRecipient, salesSourceMeta } from '../utils/displayDictionary';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -19,7 +26,6 @@ import {
   Popconfirm,
   Progress,
   Select,
-  Space,
   Spin,
   Table,
   Tag,
@@ -45,7 +51,6 @@ import type { Dayjs } from 'dayjs';
 import {
   bulkConfirmOrders,
   bulkDeleteOrders,
-  bulkVoidOrders,
   confirmOrder,
   deleteOrder,
   exportOrders,
@@ -53,7 +58,6 @@ import {
   listOrders,
   listOrderEvents,
   orderQueryKeys,
-  voidOrder,
 } from '../api/orders';
 import type {
   ListOrdersParams,
@@ -68,9 +72,7 @@ import {
   driftLabel,
   eventTypeLabel,
   formatCoverage,
-  formatCurrency,
   publicationLabel,
-  statusLabel,
   subscriptionTermLabel,
 } from './orderUtils';
 import EcommerceRules from './ecommerceRules';
@@ -84,11 +86,11 @@ type OrderView = 'all' | 'active' | 'pending_confirmation' | 'draft' | 'attentio
 
 const ORDER_VIEWS: Array<{ label: string; value: OrderView }> = [
   { label: '全部', value: 'all' },
-  { label: '履约中', value: 'active' },
-  { label: '待确认', value: 'pending_confirmation' },
-  { label: '草稿', value: 'draft' },
+  { label: orderStatusMeta.active.label, value: 'active' },
+  { label: orderStatusMeta.pending_confirmation.label, value: 'pending_confirmation' },
+  { label: orderStatusMeta.draft.label, value: 'draft' },
   { label: '需关注', value: 'attention' },
-  { label: '已作废', value: 'void' },
+  { label: orderStatusMeta.void.label, value: 'void' },
 ];
 
 type DriftFilter = 'all' | 'with_drift' | 'no_drift';
@@ -112,6 +114,7 @@ interface FilterState {
   payer_name_like?: string;
   campaign?: string;
   source_platform?: string;
+  entity_code?: EntityFilter;
   order_date_range?: [Dayjs, Dayjs] | null;
   coverage_range?: [Dayjs, Dayjs] | null;
   drift: DriftFilter;
@@ -133,6 +136,7 @@ function buildQueryParams(filters: FilterState, page: number, view: OrderView): 
   if (filters.search) params.search = filters.search.trim();
   if (filters.payer_name_like) params.payer_name_like = filters.payer_name_like.trim();
   if (filters.campaign) params.campaign = filters.campaign.trim();
+  if (filters.entity_code) params.entity_code = filters.entity_code;
   if (filters.source_platform) params.source_platform = filters.source_platform;
   if (filters.order_date_range?.[0]) {
     params.order_date_start = filters.order_date_range[0].format('YYYY-MM-DD');
@@ -159,17 +163,10 @@ function progressPercent(row: OrderListRow): number {
   return Math.min(100, Math.round(((row.fulfilled_count ?? row.synced_count) / row.expected_total) * 100));
 }
 
-function orderStatusTone(status: OrderStatus): 'neutral' | 'info' | 'success' | 'danger' {
-  if (status === 'active') return 'success';
-  if (status === 'pending_confirmation') return 'info';
-  if (status === 'void') return 'danger';
-  return 'neutral';
-}
-
 export default function OrderList() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { isAdmin, canMutate } = useAuth();
+  const { isAdmin, canEditOrders, canExportSensitive } = useAuth();
   const [form] = Form.useForm<FilterState>();
   const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
   const sourceSearchParams = { search: filters.search, pending: true, limit: 5 };
@@ -182,6 +179,8 @@ export default function OrderList() {
   const [sorter, setSorter] = useState<{ field?: SortField; order?: 'asc' | 'desc' }>({});
   const [selectedKeys, setSelectedKeys] = useState<number[]>([]);
   const [coverageScope, setCoverageScope] = useState<{ orderIds?: number[] } | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [voidableKeys, setVoidableKeys] = useState<number[]>([]);
   const [voidModalOpen, setVoidModalOpen] = useState(false);
   const [voidingRow, setVoidingRow] = useState<OrderListRow | null>(null);
   const [voidReason, setVoidReason] = useState('');
@@ -208,19 +207,12 @@ export default function OrderList() {
     },
   });
 
-  const rows = ordersQuery.data?.rows ?? [];
+  const rows = useMemo(() => ordersQuery.data?.rows ?? [], [ordersQuery.data]);
 
-  const previewOrderId = previewRow?.id ?? NaN;
-  const previewOrderQuery = useQuery({
-    queryKey: orderQueryKeys.detail(previewOrderId),
-    queryFn: async () => (await getOrder(previewOrderId)).data,
-    enabled: Number.isFinite(previewOrderId),
-  });
-  const previewEventsQuery = useQuery({
-    queryKey: orderQueryKeys.events(previewOrderId),
-    queryFn: async () => (await listOrderEvents(previewOrderId)).data,
-    enabled: Number.isFinite(previewOrderId),
-  });
+  const invalidateOrderChanges = (orderId?: number) => {
+    void invalidateOrderDomain(queryClient, { orderId, includeFinance: true, includePostal: true, includeLogistics: true });
+    void queryClient.invalidateQueries({ queryKey: sourceQueryKeys.all });
+  };
 
   // 选中项里真正可删的（草稿/作废且无发货明细）——批量删除只对这些生效。
   const deletableSelectedIds = useMemo(
@@ -231,27 +223,13 @@ export default function OrderList() {
     [rows, selectedKeys],
   );
 
-  const voidMutation = useMutation({
-    mutationFn: ({ id, reason }: { id: number; reason: string }) => voidOrder(id, reason),
-    onSuccess: () => {
-      message.success('订单已作废');
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
-      setVoidModalOpen(false);
-      setVoidingRow(null);
-      setVoidReason('');
-    },
-    onError: () => {
-      message.error('作废失败');
-    },
-  });
-
   const confirmMutation = useMutation({
     mutationFn: (id: number) => confirmOrder(id),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       message.success('订单已确认生效');
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
+      invalidateOrderChanges(id);
     },
-    onError: () => message.error('确认失败'),
+    onError: (error) => message.error(getApiErrorMessage(error, '确认失败')),
   });
 
   const reportBulk = (res: { succeeded: number[]; failed: Array<{ order_id: number; detail: string }> }, verb: string) => {
@@ -261,39 +239,28 @@ export default function OrderList() {
       message.warning(`${verb} ${res.succeeded.length} 单成功，${res.failed.length} 单失败（如状态不符）`);
     }
     setSelectedKeys([]);
-    queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
+    if (res.succeeded.length > 0 && verb !== '作废') invalidateOrderChanges();
   };
 
   const bulkConfirmMutation = useMutation({
     mutationFn: (ids: number[]) => bulkConfirmOrders(ids).then((r) => r.data),
     onSuccess: (res) => reportBulk(res, '确认'),
-    onError: () => message.error('批量确认失败'),
-  });
-
-  const bulkVoidMutation = useMutation({
-    mutationFn: ({ ids, reason }: { ids: number[]; reason: string }) =>
-      bulkVoidOrders(ids, reason).then((r) => r.data),
-    onSuccess: (res) => {
-      reportBulk(res, '作废');
-      setBulkVoidOpen(false);
-      setBulkVoidReason('');
-    },
-    onError: () => message.error('批量作废失败'),
+    onError: (error) => message.error(getApiErrorMessage(error, '批量确认失败')),
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: number) => deleteOrder(id).then((r) => r.data),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       message.success('订单已删除');
-      queryClient.invalidateQueries({ queryKey: orderQueryKeys.all });
+      invalidateOrderChanges(id);
     },
-    onError: () => message.error('删除失败'),
+    onError: (error) => message.error(getApiErrorMessage(error, '删除失败')),
   });
 
   const bulkDeleteMutation = useMutation({
     mutationFn: (ids: number[]) => bulkDeleteOrders(ids).then((r) => r.data),
     onSuccess: (res) => reportBulk(res, '删除'),
-    onError: () => message.error('批量删除失败'),
+    onError: (error) => message.error(getApiErrorMessage(error, '批量删除失败')),
   });
 
   const handleExport = async () => {
@@ -307,8 +274,8 @@ export default function OrderList() {
       a.download = `订单导出_${new Date().toISOString().slice(0, 10)}.xlsx`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch {
-      message.error('导出失败');
+    } catch (error) {
+      message.error(getApiErrorMessage(error, '导出失败'));
     } finally {
       setExporting(false);
     }
@@ -381,14 +348,14 @@ export default function OrderList() {
       message.warning('请填写作废理由（至少 2 个字符）');
       return;
     }
-    voidMutation.mutate({ id: voidingRow.id, reason });
+    setReviewOpen(true);
   };
 
   const handleDeleteClick = (row: OrderListRow) => {
     Modal.confirm({
       title: `删除订单 ${row.order_code ?? `#${row.id}`}`,
       icon: <DeleteOutlined />,
-      content: '将永久删除该订单及其明细、收款和事件记录，不可恢复。仅用于清理草稿、误建或测试数据。',
+      content: '将永久删除该订单及其明细和事件记录。已有收退款流水或发票的订单需保留凭证，无法删除。',
       okText: '确认删除',
       okButtonProps: { danger: true },
       cancelText: '取消',
@@ -401,6 +368,10 @@ export default function OrderList() {
     if (filters.search) chips.push({ key: 'search', label: `关键词：${filters.search}` });
     if (filters.payer_name_like) chips.push({ key: 'payer_name_like', label: `付款主体：${filters.payer_name_like}` });
     if (filters.campaign) chips.push({ key: 'campaign', label: `活动：${filters.campaign}` });
+    if (filters.entity_code) {
+      const code = filters.entity_code === 'pending' ? null : filters.entity_code;
+      chips.push({ key: 'entity_code', label: `我方主体 · ${entityLabel(code)}` });
+    }
     if (filters.source_platform) chips.push({ key: 'source_platform', label: filters.source_platform });
     if (filters.order_date_range) {
       chips.push({ key: 'order_date_range', label: `下单：${filters.order_date_range[0].format('YYYY-MM-DD')} ～ ${filters.order_date_range[1].format('YYYY-MM-DD')}` });
@@ -413,35 +384,9 @@ export default function OrderList() {
     return chips;
   }, [filters]);
 
-  const previewOrder = previewOrderQuery.data;
-  const previewRecipient = useMemo(() => {
-    if (!previewOrder) return null;
-    for (const item of previewOrder.items) {
-      for (const allocation of item.allocations) {
-        const target = allocation.targets.find((candidate) => candidate.status === 'active');
-        if (target) return target;
-      }
-    }
-    return null;
-  }, [previewOrder]);
-
-  const previewProducts = useMemo(() => {
-    if (!previewOrder) return '-';
-    const names = [...new Set(previewOrder.items.map((item) => (
-      `${publicationLabel(item.publication)}${item.subscription_term ? `（${subscriptionTermLabel(item.subscription_term)}）` : ''}`
-    )))];
-    return names.join('、') || '-';
-  }, [previewOrder]);
-
-  const previewDelivery = useMemo(() => {
-    if (!previewOrder) return '-';
-    const methods = [...new Set(previewOrder.items.map(itemDeliveryLabel))];
-    return methods.join('、') || '-';
-  }, [previewOrder]);
-
   const actionMenu = (row: OrderListRow): MenuProps['items'] => {
     const items: MenuProps['items'] = [];
-    if (canMutate && canConfirmOrder(row.status)) {
+    if (canEditOrders && canConfirmOrder(row.status)) {
       items.push({ key: 'confirm', icon: <CheckOutlined />, label: '确认生效', onClick: () => confirmMutation.mutate(row.id) });
     }
     if (isAdmin && canVoidOrder(row.status)) {
@@ -459,20 +404,23 @@ export default function OrderList() {
       key: 'order_date',
       width: 330,
       sorter: true,
-      render: (_: unknown, row) => (
-        <div className="order-list-order-cell">
-          <div className="order-list-code-line">
-            <Button type="link" onClick={() => setPreviewRow(row)}>{row.order_code ?? `草稿 #${row.id}`}</Button>
-            <Tag>{canonicalPlatform(row.source_platform) ?? '未记录平台'}</Tag>
-            {!!row.source_count && <Tag>含 {row.source_count} 笔来源</Tag>}
+      render: (_: unknown, row) => {
+        const source = salesSourceMeta(row.source_platform);
+        return (
+          <div className="order-list-order-cell">
+            <div className="order-list-code-line">
+              <Button type="link" onClick={() => setPreviewRow(row)}>{row.order_code ?? `草稿 #${row.id}`}</Button>
+              <StatusPill tone={source.tone} dot={false}>{source.label}</StatusPill>
+              {!!row.source_count && <Tag>含 {row.source_count} 笔来源</Tag>}
+            </div>
+            <div className="order-list-source">来源单号 {row.external_order_no ?? '—'} · {row.order_date} 下单</div>
+            <div className="order-list-product">
+              <span>{row.campaign || '常规订阅'}</span>
+              <small>共 {row.total_quantity} 份</small>
+            </div>
           </div>
-          <div className="order-list-source">来源单号 {row.external_order_no ?? '—'} · {row.order_date} 下单</div>
-          <div className="order-list-product">
-            <span>{row.campaign || '常规订阅'}</span>
-            <small>共 {row.total_quantity} 份</small>
-          </div>
-        </div>
-      ),
+        );
+      },
     },
     {
       title: '客户 / 收款',
@@ -481,11 +429,15 @@ export default function OrderList() {
       sorter: true,
       render: (_: unknown, row) => {
         const paid = Number(row.outstanding_amount) <= 0;
+        const closed = row.commercial_status === 'cancelled' || row.commercial_status === 'refunded' || row.status === 'void';
         return (
           <div className="order-list-customer-cell">
             <strong>{row.payer_name}</strong>
-            <small>付款主体</small>
-            <div><b>{formatCurrency(row.total_amount)}</b><span className={paid ? 'is-paid' : 'is-unpaid'}>{paid ? '已付清' : `欠 ${formatCurrency(row.outstanding_amount)}`}</span></div>
+            <small>我方主体 · {entityLabel(row.entity_code)}</small>
+            <div>
+              <b>{formatMoney(row.total_amount)}</b>
+              {!closed && <StatusPill tone={paid ? 'success' : 'danger'} dot={false}>{paid ? '已付清' : `欠 ${formatMoney(row.outstanding_amount)}`}</StatusPill>}
+            </div>
           </div>
         );
       },
@@ -501,12 +453,12 @@ export default function OrderList() {
         return (
           <div className="order-list-fulfillment-cell">
             <div className="order-list-progress-line">
-              <strong>{row.status === 'active' ? '履约进行中' : statusLabel(row.status)}</strong>
+              <strong>{orderStatusMeta[row.status].label}</strong>
               <span>{fulfilled} / {expected ?? '—'} 期</span>
             </div>
-            <Progress percent={progressPercent(row)} showInfo={false} strokeColor="#1677ff" railColor="#e8edf4" size="small" />
+            <Progress percent={progressPercent(row)} showInfo={false} strokeColor="var(--color-accent)" railColor="var(--color-bg-muted)" size="small" />
             <div className="order-list-coverage">{formatCoverage(row.coverage_start_date, row.coverage_end_date)}</div>
-            {row.has_drift && <Tag color={driftColor(drift) === 'error' ? 'red' : 'orange'}>期数偏差 {driftLabel(drift)}</Tag>}
+            {row.has_drift && <StatusPill tone={driftColor(drift) === 'error' ? 'danger' : 'warning'}>期数偏差 {driftLabel(drift)}</StatusPill>}
           </div>
         );
       },
@@ -518,9 +470,9 @@ export default function OrderList() {
       width: 120,
       render: (status: OrderStatus, row) => (
         <div className="order-list-status-cell">
-          <StatusPill tone={orderStatusTone(status)}>{status === 'active' ? '履约中' : statusLabel(status)}</StatusPill>
+          <StatusPill tone={orderStatusMeta[status].tone}>{orderStatusMeta[status].label}</StatusPill>
+          {row.commercial_status && <StatusPill tone={orderCommercialStatusMeta[row.commercial_status].tone}>{orderCommercialStatusMeta[row.commercial_status].label}</StatusPill>}
           {row.has_drift && <small>需要核对期数</small>}
-          {!row.has_drift && Number(row.outstanding_amount) > 0 && <small>存在待收款</small>}
         </div>
       ),
     },
@@ -550,8 +502,9 @@ export default function OrderList() {
       <PageHeader
         title="订单管理"
         description="统一查看订单、履约、收款与售后状态"
-        actions={<Space>
+        actions={<>
           <Button onClick={() => navigate('/orders/channel-demands')}>机构／渠道需求</Button>
+          <Button onClick={() => navigate('/orders/reminders')}>续订提醒</Button>
           <Button onClick={() => navigate(`/orders/sources${filters.search ? `?search=${encodeURIComponent(filters.search)}` : ''}`)}>来源交易</Button>
           <Button
             icon={<ReloadOutlined />}
@@ -560,13 +513,14 @@ export default function OrderList() {
           >
             刷新
           </Button>
-          {isAdmin && <Button onClick={() => setCoverageScope({})}>待补订期</Button>}
-          {isAdmin && (
+          {canEditOrders && <Button onClick={() => setCoverageScope({})}>待补订期</Button>}
+          {isAdmin && <Button onClick={() => navigate('/orders/dispatch')}>按期排发</Button>}
+          {canExportSensitive && (
             <Button icon={<DownloadOutlined />} onClick={handleExport} loading={exporting}>
               导出
             </Button>
           )}
-          {canMutate && (
+          {canEditOrders && (
             <Button
               aria-label="电商导入"
               icon={<UploadOutlined />}
@@ -575,14 +529,14 @@ export default function OrderList() {
               电商导入
             </Button>
           )}
-          {canMutate && <Button
+          {canEditOrders && <Button
             type="primary"
             icon={<PlusOutlined />}
             onClick={() => navigate('/orders/new')}
           >
             新建订单
           </Button>}
-        </Space>}
+        </>}
       />
 
       <div className="order-list-rules"><EcommerceRules /></div>
@@ -639,6 +593,9 @@ export default function OrderList() {
               <Form.Item name="campaign" label="活动">
                 <Input allowClear placeholder="如 2026-618" />
               </Form.Item>
+              <Form.Item name="entity_code" label="我方主体">
+                <Select allowClear placeholder="全部主体" options={entityFilters} />
+              </Form.Item>
               <Form.Item name="source_platform" label="渠道 / 平台">
                 <Select allowClear placeholder="全部平台" options={PLATFORM_OPTIONS} />
               </Form.Item>
@@ -662,7 +619,7 @@ export default function OrderList() {
           </div>
         )}
 
-        {!!filters.search && sourceMatches.isError && <Alert type="warning" title="原始交易搜索失败" action={<Button onClick={() => sourceMatches.refetch()}>重试</Button>} />}
+        {!!filters.search && sourceMatches.isError && <Alert type="warning" title={getApiErrorMessage(sourceMatches.error, '原始交易搜索失败')} action={<Button size="small" loading={sourceMatches.isFetching} onClick={() => void sourceMatches.refetch()}>重试</Button>} />}
         {!!filters.search && sourceMatches.isFetching && <Typography.Text type="secondary">正在查询原始交易…</Typography.Text>}
         {!!filters.search && !!sourceMatches.data?.total && <div style={{ marginBottom: 12 }}>
           搜索同时找到 {sourceMatches.data.total} 笔待关联原始交易：
@@ -677,44 +634,59 @@ export default function OrderList() {
           </div>
         )}
 
-        <Table<OrderListRow>
-          className="order-list-table"
-          rowKey="id"
-          columns={columns}
-          dataSource={rows}
-          loading={ordersQuery.isLoading}
-          scroll={{ x: 1080 }}
-          onChange={handleTableChange}
-          locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有找到匹配的订单" /> }}
-          rowSelection={
-            isAdmin
-              ? {
-                  selectedRowKeys: selectedKeys,
-                  onChange: (keys) => setSelectedKeys(keys as number[]),
-                  preserveSelectedRowKeys: true,
-                }
-              : undefined
-          }
-          pagination={{
-            current: page,
-            pageSize: PAGE_SIZE,
-            total: ordersQuery.data?.total ?? 0,
-            showSizeChanger: false,
-            showTotal: (total) => `共 ${total} 条`,
-            onChange: setPage,
-          }}
-          onRow={(row) => ({
-            onClick: (event) => {
-              const target = event.target as HTMLElement;
-              if (target.closest('button, a, input, .ant-dropdown')) return;
-              setPreviewRow(row);
-            },
-            style: { cursor: 'pointer' },
-          })}
-        />
+        {ordersQuery.isError ? (
+          <div className="order-list-query-error">
+            <Alert
+              type="error"
+              showIcon
+              title="加载订单列表失败"
+              description={getApiErrorMessage(ordersQuery.error, '未能取得订单列表，请重试')}
+              action={<Button size="small" loading={ordersQuery.isFetching} onClick={() => void ordersQuery.refetch()}>重试</Button>}
+            />
+          </div>
+        ) : (
+          <Table<OrderListRow>
+            className="order-list-table"
+            rowKey="id"
+            columns={columns}
+            dataSource={rows}
+            loading={ordersQuery.isLoading}
+            scroll={{ x: 1080 }}
+            onChange={handleTableChange}
+            locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有找到匹配的订单" /> }}
+            rowSelection={
+              canEditOrders
+                ? {
+                    selectedRowKeys: selectedKeys,
+                    onChange: (keys, selected) => {
+                      setSelectedKeys(keys as number[]);
+                      setVoidableKeys(selected.filter(row => canVoidOrder(row.status)).map(row => row.id));
+                    },
+                    preserveSelectedRowKeys: true,
+                  }
+                : undefined
+            }
+            pagination={{
+              current: page,
+              pageSize: PAGE_SIZE,
+              total: ordersQuery.data?.total ?? 0,
+              showSizeChanger: false,
+              showTotal: (total) => `共 ${total} 条`,
+              onChange: setPage,
+            }}
+            onRow={(row) => ({
+              onClick: (event) => {
+                const target = event.target as HTMLElement;
+                if (target.closest('button, a, input, .ant-dropdown')) return;
+                setPreviewRow(row);
+              },
+              style: { cursor: 'pointer' },
+            })}
+          />
+        )}
       </section>
 
-      {isAdmin && selectedKeys.length > 0 && (
+      {canEditOrders && !ordersQuery.isError && selectedKeys.length > 0 && (
         <div className="order-list-bulk-bar">
           <span>已选择 <strong>{selectedKeys.length}</strong> 笔订单</span>
           <Button size="small" disabled={selectedKeys.length > 500} onClick={() => setCoverageScope({ orderIds: selectedKeys })}>批量补订期</Button>
@@ -726,18 +698,19 @@ export default function OrderList() {
           >
             批量确认生效
           </Button>
-          <Button
+          {isAdmin && <Button
             size="small"
             danger
             icon={<StopOutlined />}
+            disabled={!voidableKeys.length}
             onClick={() => {
               setBulkVoidReason('');
               setBulkVoidOpen(true);
             }}
           >
             批量作废
-          </Button>
-          <Popconfirm
+          </Button>}
+          {isAdmin && <Popconfirm
             title={`批量删除 ${deletableSelectedIds.length} 单`}
             description={
               <span>
@@ -762,86 +735,48 @@ export default function OrderList() {
             >
               批量删除{deletableSelectedIds.length > 0 ? ` (${deletableSelectedIds.length})` : ''}
             </Button>
-          </Popconfirm>
+          </Popconfirm>}
           <Button size="small" type="link" onClick={() => setSelectedKeys([])}>
             取消选择
           </Button>
         </div>
       )}
 
-      <Drawer
-        className="order-list-preview-drawer"
-        size={440}
-        open={Boolean(previewRow)}
-        onClose={() => setPreviewRow(null)}
-        title={previewRow ? (
-          <DrawerTitle
-            icon={<FileTextOutlined />}
-            title={previewRow.order_code ?? `草稿 #${previewRow.id}`}
-            description="订单快速预览"
-            status={<StatusPill tone={orderStatusTone(previewRow.status)}>{previewRow.status === 'active' ? '履约中' : statusLabel(previewRow.status)}</StatusPill>}
-          />
-        ) : null}
-        footer={previewRow ? (
-          <div className="order-list-preview-footer">
-            <Button onClick={() => setPreviewRow(null)}>关闭</Button>
-            <Button type="primary" onClick={() => navigate(`/orders/${previewRow.id}${filters.search ? `?search=${encodeURIComponent(filters.search)}` : ''}`)}>进入完整详情</Button>
-          </div>
-        ) : null}
-      >
-        {!previewRow || previewOrderQuery.isLoading ? <div className="order-list-preview-loading"><Spin /></div> : (
-          <div className="order-list-preview-body">
-            <section className="order-list-preview-progress">
-              <div><span><TruckOutlined /> 履约进度</span><strong>{previewRow.fulfilled_count ?? previewRow.synced_count} / {previewRow.expected_total ?? '—'}期</strong></div>
-              <Progress percent={progressPercent(previewRow)} showInfo={false} strokeColor="#1677ff" railColor="#dfe8f3" />
-              <small>{formatCoverage(previewRow.coverage_start_date, previewRow.coverage_end_date)}</small>
-            </section>
+      <OrderQuickPreview row={previewRow} search={filters.search} onClose={() => setPreviewRow(null)} />
 
-            {(previewRow.has_drift || Number(previewRow.outstanding_amount) > 0) ? (
-              <section className="order-list-preview-attention">
-                <WarningOutlined />
-                <div><strong>当前需处理</strong><small>{previewRow.has_drift ? '刊期计划发生变化，请核对订单期数' : `仍有 ${formatCurrency(previewRow.outstanding_amount)} 待收款`}</small></div>
-              </section>
-            ) : (
-              <section className="order-list-preview-clear"><CheckOutlined /><span>当前没有待处理异常</span></section>
-            )}
-
-            <section className="order-list-preview-section">
-              <h3>订单摘要</h3>
-              <dl>
-                <div><dt>收件人</dt><dd>{previewRecipient?.recipient_name ?? previewOrder?.payer_name ?? previewRow.payer_name}</dd></div>
-                <div><dt>付款主体</dt><dd>{previewOrder?.payer_name ?? previewRow.payer_name}</dd></div>
-                <div><dt>付款金额</dt><dd>{formatCurrency(previewOrder?.total_amount ?? previewRow.total_amount)}</dd></div>
-                <div><dt>订阅产品</dt><dd>{previewProducts}</dd></div>
-                <div><dt>履约方式</dt><dd>{previewDelivery}</dd></div>
-                <div><dt>来源平台</dt><dd>{canonicalPlatform(previewOrder?.source_platform ?? previewRow.source_platform) ?? '未记录平台'}</dd></div>
-              </dl>
-            </section>
-
-            <section className="order-list-preview-section">
-              <h3>最近动态</h3>
-              {previewEventsQuery.isLoading ? <Spin size="small" /> : previewEventsQuery.data?.length ? (
-                <ol className="order-list-preview-timeline">
-                  {previewEventsQuery.data.slice(0, 3).map((event) => (
-                    <li key={event.id}><i /><div><strong>{eventTypeLabel(event.event_type)}</strong><small>{new Date(event.created_at).toLocaleString('zh-CN', { hour12: false })}</small></div></li>
-                  ))}
-                </ol>
-              ) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无动态" />}
-            </section>
-          </div>
-        )}
-      </Drawer>
+      {isAdmin && reviewOpen && <OrderActionReview
+        request={voidingRow ? {
+          action: 'void', payload: { reason: voidReason.trim() },
+          orderId: voidingRow.id, label: voidingRow.order_code || `订单 #${voidingRow.id}`,
+        } : {
+          action: 'void', payload: { reason: bulkVoidReason.trim() },
+          bulkIds: voidableKeys, label: `${voidableKeys.length} 单`,
+        }}
+        onBack={() => setReviewOpen(false)}
+        onDone={(result) => {
+          if (result) {
+            reportBulk(result, '作废');
+            if (result.failed.length) Modal.warning({
+              title: '部分订单未作废，请重新核对',
+              content: result.failed.map(row => <p key={row.order_id}>订单 #{row.order_id} · {row.detail}</p>),
+            });
+          }
+          setReviewOpen(false);
+          setVoidingRow(null);
+          setVoidModalOpen(false);
+          setBulkVoidOpen(false);
+        }}
+      />}
 
       <Modal
         title={voidingRow ? `作废订单 ${voidingRow.order_code ?? `#${voidingRow.id}`}` : '作废订单'}
-        open={voidModalOpen}
+        open={voidModalOpen && !reviewOpen}
         onCancel={() => {
           setVoidModalOpen(false);
           setVoidingRow(null);
         }}
         onOk={handleVoidSubmit}
-        okText="确认作废"
-        okButtonProps={{ danger: true, loading: voidMutation.isPending }}
+        okText="预览作废影响"
         cancelText="取消"
       >
         <p style={{ marginBottom: 8 }}>请输入作废理由，提交后订单将变为「已作废」状态：</p>
@@ -849,15 +784,15 @@ export default function OrderList() {
           value={voidReason}
           onChange={(e) => setVoidReason(e.target.value)}
           rows={3}
-          maxLength={500}
+          maxLength={255}
           showCount
           placeholder="例如：客户取消、重复下单……"
         />
       </Modal>
 
       <Modal
-        title={`批量作废 ${selectedKeys.length} 单`}
-        open={bulkVoidOpen}
+        title={`批量作废 ${voidableKeys.length} 单`}
+        open={bulkVoidOpen && !reviewOpen}
         onCancel={() => setBulkVoidOpen(false)}
         onOk={() => {
           const reason = bulkVoidReason.trim();
@@ -865,24 +800,158 @@ export default function OrderList() {
             message.warning('请填写作废理由（至少 2 个字符）');
             return;
           }
-          bulkVoidMutation.mutate({ ids: selectedKeys, reason });
+          setReviewOpen(true);
         }}
-        okText="确认批量作废"
-        okButtonProps={{ danger: true, loading: bulkVoidMutation.isPending }}
+        okText="预览批量作废影响"
         cancelText="取消"
       >
         <p style={{ marginBottom: 8 }}>
-          将对选中的 {selectedKeys.length} 单统一作废（已作废的会跳过）。请输入作废理由：
+          选中 {selectedKeys.length} 单，其中 {voidableKeys.length} 单可作废。请填写作废理由。
         </p>
         <Input.TextArea
           value={bulkVoidReason}
           onChange={(e) => setBulkVoidReason(e.target.value)}
           rows={3}
-          maxLength={500}
+          maxLength={255}
           showCount
           placeholder="例如：批量重复下单、活动取消……"
         />
       </Modal>
     </div>
+  );
+}
+
+export function OrderQuickPreview({ row: previewRow, search, onClose }: {
+  row: OrderListRow | null;
+  search?: string;
+  onClose: () => void;
+}) {
+  const navigate = useNavigate();
+  const previewOrderId = previewRow?.id ?? NaN;
+  const previewOrderQuery = useQuery({
+    queryKey: orderQueryKeys.detail(previewOrderId),
+    queryFn: async () => (await getOrder(previewOrderId)).data,
+    enabled: Number.isFinite(previewOrderId),
+  });
+  const previewEventsQuery = useQuery({
+    queryKey: orderQueryKeys.events(previewOrderId),
+    queryFn: async () => (await listOrderEvents(previewOrderId)).data,
+    enabled: Number.isFinite(previewOrderId),
+  });
+
+  const previewOrder = previewOrderQuery.data;
+  const previewPostalQuery = useQuery({
+    queryKey: [...appQueryKeys.postalDeliveries, 'order', previewOrderId],
+    queryFn: async () => (await listDeliveries({ order_id: previewOrderId, page_size: 200 })).data,
+    enabled: Boolean(previewRow && previewOrder),
+  });
+
+  const previewRecipient = resolveEffectiveRecipient(previewOrder, previewPostalQuery.data?.rows);
+  const previewStatus = previewOrder?.status ?? previewRow?.status;
+  const previewSource = salesSourceMeta(previewOrder?.source_platform ?? previewRow?.source_platform);
+  const previewCommercial = previewOrder?.commercial_status ?? previewRow?.commercial_status;
+  const previewClosed = previewStatus === 'void' || previewCommercial === 'cancelled' || previewCommercial === 'refunded';
+  const previewRefund = Number(previewOrder?.refunded_amount ?? 0);
+  const previewOutstanding = Math.max(Number(previewOrder?.total_amount ?? 0) - Number(previewOrder?.paid_amount ?? 0), 0);
+
+  const previewProducts = useMemo(() => {
+    if (!previewOrder) return '-';
+    const names = [...new Set(previewOrder.items.map((item) => (
+      `${publicationLabel(item.publication)}${item.subscription_term ? `（${subscriptionTermLabel(item.subscription_term)}）` : ''}`
+    )))];
+    return names.join('、') || '-';
+  }, [previewOrder]);
+
+  const previewDelivery = useMemo(() => {
+    if (!previewOrder) return '-';
+    const methods = [...new Set(previewOrder.items.map(itemDeliveryLabel))];
+    return methods.join('、') || '-';
+  }, [previewOrder]);
+
+  return (
+  <Drawer
+    className="order-list-preview-drawer"
+    size={440}
+    open={Boolean(previewRow)}
+    onClose={onClose}
+    title={previewRow ? (
+      <DrawerTitle
+        icon={<FileTextOutlined />}
+        title={previewRow.order_code ?? `草稿 #${previewRow.id}`}
+        description="订单快速预览"
+        status={previewStatus && <StatusPill tone={orderStatusMeta[previewStatus].tone}>{orderStatusMeta[previewStatus].label}</StatusPill>}
+      />
+    ) : null}
+    footer={previewRow ? (
+      <div className="order-list-preview-footer">
+        <Button onClick={onClose}>关闭</Button>
+        <Button type="primary" onClick={() => navigate(`/orders/${previewRow.id}${search ? `?search=${encodeURIComponent(search)}` : ''}`)}>进入完整详情</Button>
+      </div>
+    ) : null}
+  >
+    {previewRow && (
+      <div className="order-list-preview-body">
+        {previewOrderQuery.isError ? (
+          <Alert type="error" showIcon title="加载订单详情失败"
+            description={getApiErrorMessage(previewOrderQuery.error, '未能取得订单详情，请重试')}
+            action={<Button size="small" loading={previewOrderQuery.isFetching} onClick={() => void previewOrderQuery.refetch()}>重试</Button>}
+          />
+        ) : !previewOrder ? <div className="order-list-preview-loading"><Spin /></div> : <>
+          <section className="order-list-preview-progress">
+            <div><span><TruckOutlined /> 履约进度</span><strong>{previewRow.fulfilled_count ?? previewRow.synced_count} / {previewRow.expected_total ?? '—'}期</strong></div>
+            <Progress percent={progressPercent(previewRow)} showInfo={false} strokeColor="var(--color-accent)" railColor="var(--color-border)" />
+            <small>{formatCoverage(previewRow.coverage_start_date, previewRow.coverage_end_date)}</small>
+          </section>
+
+          {(previewRow.has_drift || (previewOutstanding > 0 && !previewClosed)) ? (
+            <section className="order-list-preview-attention">
+              <WarningOutlined />
+              <div><strong>当前需处理</strong><small>{previewRow.has_drift ? '刊期计划发生变化，请核对订单期数' : `仍有 ${formatMoney(previewOutstanding)} 待收款`}</small></div>
+            </section>
+          ) : (
+            <section className="order-list-preview-clear"><CheckOutlined /><span>当前没有待处理异常</span></section>
+          )}
+
+          <section className="order-list-preview-section">
+            <h3>订单摘要</h3>
+            <dl>
+              <div><dt>收件人</dt><dd>{previewPostalQuery.isError ? '收件人待核对' : previewPostalQuery.isLoading
+                ? '正在核对投递信息…' : previewRecipient?.recipient_name ?? '未分配有效收件人'}</dd></div>
+              <div><dt>付款主体</dt><dd>{previewOrder.payer_name}</dd></div>
+              <div><dt>我方主体</dt><dd>{entityLabel(previewOrder.entity_code)}</dd></div>
+              <div><dt>应收金额</dt><dd>{formatMoney(previewOrder.total_amount)}</dd></div>
+              <div><dt>实收金额</dt><dd>{formatMoney(previewOrder.paid_amount)}</dd></div>
+              {previewRefund > 0 ? <div><dt>已退金额</dt><dd>{formatMoney(previewRefund)}</dd></div>
+                : <div><dt>待收金额</dt><dd>{formatMoney(previewOutstanding)}</dd></div>}
+              <div><dt>订阅产品</dt><dd>{previewProducts}</dd></div>
+              <div><dt>履约方式</dt><dd>{previewDelivery}</dd></div>
+              <div><dt>来源平台</dt><dd><StatusPill tone={previewSource.tone} dot={false}>{previewSource.label}</StatusPill></dd></div>
+              {previewCommercial && <div><dt>商业状态</dt><dd><StatusPill tone={orderCommercialStatusMeta[previewCommercial].tone}>{orderCommercialStatusMeta[previewCommercial].label}</StatusPill></dd></div>}
+            </dl>
+            {previewPostalQuery.isError && <Alert type="error" showIcon title="加载邮局投递失败"
+              description={getApiErrorMessage(previewPostalQuery.error, '未能核对当前邮局投递信息')}
+              action={<Button size="small" loading={previewPostalQuery.isFetching} onClick={() => void previewPostalQuery.refetch()}>重试</Button>}
+            />}
+          </section>
+        </>}
+
+        <section className="order-list-preview-section">
+          <h3>最近动态</h3>
+          {previewEventsQuery.isError ? (
+            <Alert type="error" showIcon title="加载最近动态失败"
+              description={getApiErrorMessage(previewEventsQuery.error, '未能取得订单动态，请重试')}
+              action={<Button size="small" loading={previewEventsQuery.isFetching} onClick={() => void previewEventsQuery.refetch()}>重试</Button>}
+            />
+          ) : previewEventsQuery.isLoading ? <Spin size="small" /> : previewEventsQuery.data?.length ? (
+            <ol className="order-list-preview-timeline">
+              {previewEventsQuery.data.slice(0, 3).map((event) => (
+                <li key={event.stream_id ?? event.id}><i /><div><strong>{eventTypeLabel(event.event_type)}</strong><small>{new Date(event.created_at).toLocaleString('zh-CN', { hour12: false })}</small></div></li>
+              ))}
+            </ol>
+          ) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无动态" />}
+        </section>
+      </div>
+    )}
+  </Drawer>
   );
 }

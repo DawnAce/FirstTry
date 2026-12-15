@@ -2,20 +2,83 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.models import Issue, ShippingDetail, ShippingFulfillmentAdjustment
+from app.models import (
+    Issue, Order, OrderStatus, ShippingDetail, ShippingDetailSourceType,
+    ShippingDetailSyncStatus, ShippingFulfillmentAdjustment,
+)
 from app.models.shipping_deferral import ShippingDeferral
 from app.models.user import User
 from app.services.operation_log_service import record_operation
+from app.services.order_delivery_policy import (
+    NON_SHIPPABLE_COMMERCIAL_STATUSES,
+    refund_delivery_stops,
+    refund_stops_issue,
+)
 
 
 PLAN_STATUS_ADJUSTMENT_SOURCE = "plan_status"
+ORDER_STOP_ADJUSTMENT_SOURCE = "order_stop"
 MANUAL_ADJUSTMENT_SOURCE = "manual"
 NO_SHIPMENT_REQUIRED = "no_shipment_required"
 WAREHOUSE_STOCK_IN = "warehouse_stock_in"
 DEFAULT_PLAN_STOP_REASON = "客户要求暂停本期发货"
+
+
+def dispatchable_detail_ids(
+    db: Session,
+    detail_ids: Iterable[int],
+    *,
+    lock: bool = False,
+    editing_plan: bool = False,
+) -> set[int]:
+    """用于实际发货、运单导入和待合寄。库存补发独立于原订单的停发范围。"""
+    ids = set(detail_ids)
+    if not ids:
+        return set()
+    details_query = db.query(
+        ShippingDetail.id, ShippingDetail.order_id, ShippingDetail.order_item_id,
+        ShippingDetail.issue_number, ShippingDetail.sync_status, ShippingDetail.source_type, ShippingDetail.status,
+    ).filter(ShippingDetail.id.in_(ids)).order_by(ShippingDetail.id)
+    if lock:
+        # 和订单停发共用锁序：订单 → 发货明细 → 合寄记录。
+        order_ids = {row.order_id for row in details_query.all() if row.order_id is not None}
+    else:
+        details = details_query.all()
+        order_ids = {row.order_id for row in details if row.order_id is not None}
+    order_query = db.query(Order.id, Order.status, Order.commercial_status).filter(
+        Order.id.in_(order_ids),
+    ).order_by(Order.id)
+    orders = (order_query.with_for_update() if lock else order_query).all() if order_ids else []
+    eligible_orders = {
+        row.id for row in orders
+        if row.status != OrderStatus.void and row.commercial_status not in NON_SHIPPABLE_COMMERCIAL_STATUSES
+    }
+    if lock:
+        details = details_query.with_for_update().all()
+    refund_stops = refund_delivery_stops(db, eligible_orders, lock=lock)
+    return {
+        detail.id for detail in details
+        if detail.sync_status != ShippingDetailSyncStatus.orphaned
+        and (editing_plan or detail.status != "停发")
+        and (
+            detail.source_type == ShippingDetailSourceType.complaint_makeup
+            or detail.order_id is None
+            or (detail.order_id in eligible_orders and not refund_stops_issue(
+                refund_stops.get(detail.order_id, ()), detail.order_item_id, detail.issue_number,
+            ))
+        )
+    }
+
+
+def require_dispatchable(db: Session, detail_ids: Iterable[int], *, editing_plan: bool = False) -> None:
+    ids = set(detail_ids)
+    if dispatchable_detail_ids(db, ids, lock=True, editing_plan=editing_plan) != ids:
+        raise HTTPException(409, "所选明细已停发或订单已失效，请刷新后核对履约记录")
 
 
 def _record_adjustment_operation(
@@ -50,6 +113,25 @@ def _apply_detail_snapshot(
     adjustment.detail_channel_snapshot = detail.channel
     adjustment.detail_company_snapshot = detail.company
     adjustment.detail_quantity_snapshot = detail.quantity
+
+
+def stop_unshipped_remainder(
+    db: Session,
+    *,
+    detail: ShippingDetail,
+    issue_id: int,
+    quantity: int,
+    operator_id: int | None,
+) -> None:
+    """只核销订单停发时的未寄余量，原计划及已经寄出的包裹保留。"""
+    detail.status = "停发"
+    adjustment = ShippingFulfillmentAdjustment(
+        issue_id=issue_id, issue_number=detail.issue_number,
+        adjustment_type=NO_SHIPMENT_REQUIRED, source=ORDER_STOP_ADJUSTMENT_SOURCE,
+        quantity=quantity, reason="订单停发，已寄部分保留，剩余份数无需发货", created_by=operator_id,
+    )
+    _apply_detail_snapshot(adjustment, detail)
+    db.add(adjustment)
 
 
 def _delete_adjustment(

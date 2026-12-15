@@ -17,9 +17,10 @@
 
 1. 先执行 `git status --short`，保留用户已有修改，不覆盖、不清理无关文件。
 2. 阅读与任务直接相关的代码和文档；不要仅凭旧截图、旧计划或单个接口推断当前行为。
-3. 功能现状优先参考 `README.md`，业务定义参考 `docs/requirements.md`，技术实现参考 `docs/technical.md`，用户流程参考 `docs/user-guide.md`。
-4. 涉及订单导入时同时查看 `docs/order-import-progress.md`；涉及性能时查看 `docs/performance-optimization-2026-08.md`；涉及人工验收时查看 `docs/manual-test-plan.md`。
-5. 先定位根因和影响范围，再做最小且完整的修改。避免顺手重构无关代码。
+3. 功能现状优先参考 `README.md`，**业务口径与联动铁律以 `docs/business-rules-canonical.md` 为最高准则**，详细需求参考 `docs/requirements.md`，技术实现参考 `docs/technical.md`，用户流程参考 `docs/user-guide.md`。
+4. **铁律冲突暂停原则**：后续任何修改需求只要与 `docs/business-rules-canonical.md` 中的已定铁律存在冲突或边界模糊，必须立即暂停执行，先向用户明确提示冲突点与影响，经用户确认后再继续。
+5. 涉及订单导入时同时查看 `docs/order-import-progress.md`；涉及性能时查看 `docs/performance-optimization-2026-08.md`；涉及人工验收时查看 `docs/manual-test-plan.md`。
+6. 先定位根因和影响范围，再做最小且完整的修改。避免顺手重构无关代码。
 
 ## 核心业务不变量
 
@@ -54,9 +55,10 @@
 
 - TypeScript 开启了 `verbatimModuleSyntax`；纯类型导入使用 `import type`。
 - API 调用集中放在 `frontend/src/api/`，页面和组件不要各自复制请求与类型定义。
-- 服务端数据使用 TanStack Query，并采用稳定、可复用的 query key。所有 create/update/delete/apply 类 mutation 成功后，必须失效所有受影响的查询缓存。
+- 服务端数据使用 TanStack Query，并采用稳定、可复用的 query key。所有 create/update/delete/apply 类 mutation 成功后，优先调用 `frontend/src/api/invalidation.ts` 中对应业务域的公共刷新函数，确保跨页双向联动不漏刷。
+- 订单/商业/发票/渠道需求状态标签、金额格式化、有效收件人解析与红冲差额计算统一复用 `frontend/src/utils/displayDictionary.ts`；接口报错统一走 `frontend/src/api/errorMessage.ts` 的 `getApiErrorMessage`，列表与工作台请求失败必须渲染明确错误态与重试按钮，不得伪装成“暂无数据”。
 - 遵循当前 Ant Design API：`Form.Item.name`、`Modal/Drawer.open`、`Table.dataSource`、`Popconfirm.onConfirm`，菜单使用 `items`。
-- 复用 `frontend/src/index.css` 中的主题变量和现有 UI primitives，避免硬编码重复的颜色、圆角、阴影与间距。
+- 视觉配色、圆角、阴影、表格密度统一由 `frontend/src/theme.tsx` 与 `frontend/src/index.css` 顶层变量控制，页面复用 `PageHeader`、`MetricCard`、`StatusPill`、`DrawerTitle` 等 UI primitives，禁止在页面 CSS 中硬编码覆盖主题主色或自建第 2 套视觉风格。
 - 新 UI 同时检查亮/暗主题、舒适/紧凑密度、加载/空/错误/禁用状态、键盘操作和基本可访问性。
 - 路由在 `frontend/src/App.tsx`，布局在 `frontend/src/components/AppLayout.tsx`；新增页面时同时检查权限、导航入口和懒加载边界。
 

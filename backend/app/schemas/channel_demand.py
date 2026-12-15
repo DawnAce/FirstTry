@@ -42,6 +42,11 @@ class DemandVersionIn(BaseModel):
     reviewed: bool = False
 
 
+class DemandWithdrawIn(BaseModel):
+    version: int = Field(ge=1)
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class DemandLineOut(DemandLineIn):
     id: int
     publish_date: date

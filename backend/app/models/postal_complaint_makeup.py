@@ -2,7 +2,7 @@
 
 import enum
 
-from sqlalchemy import Column, DateTime, Enum as SAEnum, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Enum as SAEnum, ForeignKey, Index, Integer, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -20,7 +20,10 @@ class PostalComplaintMakeupTask(Base):
     __tablename__ = "postal_complaint_makeup_tasks"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    complaint_id = Column(Integer, ForeignKey("postal_tickets.id", ondelete="CASCADE"), nullable=False)
+    complaint_id = Column(Integer, ForeignKey("postal_tickets.id", ondelete="CASCADE"), nullable=True)
+    refund_id = Column(Integer, ForeignKey("refunds.id", name="fk_makeup_task_refund", ondelete="SET NULL"))
+    responsibility = Column(String(32), nullable=False, default="non_zto", server_default="non_zto")
+    freight_exempt = Column(Boolean, nullable=False, default=False, server_default=false())
     order_id = Column(Integer, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True)
     postal_delivery_id = Column(Integer, ForeignKey("postal_delivery.id", ondelete="SET NULL"), nullable=True)
     recipient_name = Column(String(128), nullable=False)

@@ -1,9 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import {
   logisticsApiErrorMessage,
+  planTotals,
   resolveFulfillmentPanelState,
   resolvePlanReconciliationState,
 } from './logisticsIssueState';
+
+it('distinguishes gross plan, attributed stops and historical rows using the server decision', () => {
+  const base = {
+    source_type: 'manual', sync_status: 'synced', status: '正常',
+    shipping_requirement: 'tracking_required', no_shipment_quantity: 0,
+  } as const;
+  const totals = planTotals([
+    { ...base, quantity: 4 },
+    { ...base, in_shipping_plan: true, status: '停发', quantity: 2, no_shipment_quantity: 1 },
+    { ...base, in_shipping_plan: false, quantity: 7 },
+    { ...base, source_type: 'complaint_makeup', quantity: 1 },
+    { ...base, source_type: 'order_generated', sync_status: 'orphaned', quantity: 9 },
+  ]);
+  expect(totals).toEqual({ count: 2, planned: 6, stopped: 1, expected: 5 });
+});
 
 const planBase = {
   detailsLoading: false,

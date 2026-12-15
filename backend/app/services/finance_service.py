@@ -1,12 +1,9 @@
 """财务 · 订单发票工作台聚合（只读）。
 
-以**订单为中心**回答用户的两个问题：哪些订单还没开票（待开票）、哪些订单退了款需要把发票冲红
-（需冲红）。口径：看「需开票(invoice_required) 或 已登记过发票」的订单；
-正票允许分次登记，正票累计金额小于订单应开金额时仍为待开票，达到应开金额后才是已开票；
-``needs_red_reversal`` = 已有正票(normal) + ``order.refunded_amount`` > 0 + **已冲红累计额 < 退款累计额**
-（按金额而非「有没有红冲」，以覆盖追加退款 / 部分冲红；红冲未填金额时保守视为已覆盖）。
-作废单不清退款 / 不删正票，故 ``active`` + ``void`` 一并查，但 void 单仅在「仍需冲红」时保留
-（``order_voided`` 标记，提示这是已作废却有未冲红税票的合规待办）；其余只看 active。
+展示「需开票 (invoice_required) 或已登记过发票」的订单：
+正票可分次登记，上限为应收扣退款（全额退款、取消、作废时归零）。
+只有已开正票且有退款，已开正票超出当前上限的金额尚未冲完时，才列为「需冲红」。
+作废单仅在「仍需冲红」时保留（``order_voided`` 标记）；其余只看 active。
 渠道结算的 CRUD 在 ``api/settlements`` 内联（与 contracts 同风格），不在此。
 """
 
@@ -18,15 +15,27 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.models.invoice import Invoice, InvoiceType
-from app.models.order import Order, OrderStatus
+from app.models.order import Order, OrderCommercialStatus, OrderStatus
+from app.schemas.financial_entity import EntityFilter
 from app.schemas.finance import InvoiceOrderRow, InvoiceOrdersOut, InvoiceOut
 
 # 工作台状态排序：需冲红最紧急 → 待开票 → 已开票。
 _STATE_RANK = {"needs_red_reversal": 0, "pending": 1, "issued": 2}
+_ZERO = Decimal("0.00")
 
 
 def _money(value) -> Decimal:
     return Decimal(str(value or 0)).quantize(Decimal("0.01"))
+
+
+def invoiceable_amount(order: Order) -> Decimal:
+    """有效可开正票上限：先票后款，按应收扣退款，不按实收扣退款。"""
+    if order.status == OrderStatus.void or order.commercial_status in (
+        OrderCommercialStatus.refunded,
+        OrderCommercialStatus.cancelled,
+    ):
+        return _ZERO
+    return max(_money(order.total_amount) - _money(order.refunded_amount), _ZERO)
 
 
 @dataclass(frozen=True)
@@ -37,6 +46,8 @@ class OrderInvoiceSummary:
     normal_invoiced_amount: Decimal
     remaining_invoice_amount: Decimal
     needs_red_reversal: bool
+    effective_invoicable_amount: Decimal = _ZERO
+    required_red_reversal_amount: Decimal = _ZERO
 
 
 def summarize_order_invoices(
@@ -45,42 +56,42 @@ def summarize_order_invoices(
 ) -> OrderInvoiceSummary:
     """Derive the order invoice state from its invoice records.
 
-    ``not_required`` is used only by order detail when the order neither asks
-    for an invoice nor has historical invoice records. Finance-workbench rows
-    are already restricted to relevant orders, so their existing three-state
-    semantics remain unchanged.
+    ``not_required`` means no positive invoice balance and no historical
+    normal invoice. These orders do not need a finance-workbench row.
     """
     normal_invs = [i for i in invoices if i.invoice_type == InvoiceType.normal]
-    has_normal = bool(normal_invs)
-    order_total = _money(order.total_amount)
     normal_amount_unknown = any(i.amount is None for i in normal_invs)
     if normal_amount_unknown:
-        normal_invoiced = order_total
+        normal_invoiced = _money(order.total_amount)  # 兼容未登记正票金额的历史记录
     else:
-        normal_invoiced = sum((_money(i.amount) for i in normal_invs), Decimal("0.00"))
+        normal_invoiced = sum((_money(i.amount) for i in normal_invs), _ZERO)
 
+    invoiceable = invoiceable_amount(order)
     relevant = bool(order.invoice_required or invoices)
     remaining_invoice = (
-        max(order_total - normal_invoiced, Decimal("0.00"))
-        if relevant
-        else Decimal("0.00")
+        max(invoiceable - normal_invoiced, _ZERO)
+        if relevant and not normal_amount_unknown
+        else _ZERO
     )
-    fully_invoiced = has_normal and (normal_amount_unknown or remaining_invoice == 0)
-    red_invs = [i for i in invoices if i.invoice_type == InvoiceType.red_reversal]
+
     refunded = _money(order.refunded_amount)
-    if red_invs and any(i.amount is None for i in red_invs):
-        reversal_covers = True
-    else:
-        reversed_total = sum((abs(_money(i.amount)) for i in red_invs), Decimal("0"))
-        reversal_covers = reversed_total >= refunded
-    needs_red = has_normal and refunded > 0 and not reversal_covers
+    needs_red = False
+    remaining_red_reversal = _ZERO
+    if normal_invs and refunded > 0:
+        required_reversal = refunded if normal_amount_unknown else max(normal_invoiced - invoiceable, _ZERO)
+        red_invs = [i for i in invoices if i.invoice_type == InvoiceType.red_reversal]
+        # 兼容未登记金额的历史红票，沿用已覆盖处理。
+        if required_reversal > 0 and all(i.amount is not None for i in red_invs):
+            reversed_total = sum((abs(_money(i.amount)) for i in red_invs), _ZERO)
+            remaining_red_reversal = max(required_reversal - reversed_total, _ZERO)
+            needs_red = remaining_red_reversal > 0
 
     if needs_red:
         state = "needs_red_reversal"
-    elif fully_invoiced:
-        state = "issued"
-    elif relevant:
+    elif remaining_invoice > 0:
         state = "pending"
+    elif normal_invs:
+        state = "issued"
     else:
         state = "not_required"
 
@@ -89,6 +100,8 @@ def summarize_order_invoices(
         normal_invoiced_amount=normal_invoiced,
         remaining_invoice_amount=remaining_invoice,
         needs_red_reversal=needs_red,
+        effective_invoicable_amount=invoiceable,
+        required_red_reversal_amount=remaining_red_reversal,
     )
 
 
@@ -96,13 +109,20 @@ def list_invoice_orders(
     db: Session,
     status: Optional[str] = None,
     q: Optional[str] = None,
+    entity_code: EntityFilter | None = None,
 ) -> InvoiceOrdersOut:
     """发票工作台：相关订单 + 每单发票登记 + 派生状态。
 
     ``status`` ∈ {pending, issued, needs_red_reversal} 过滤显示行；``q`` 模糊匹配
     订单号 / 付款方。``pending_count`` / ``needs_red_reversal_count`` 为全量汇总，不随筛选变化。
     """
-    invoices = db.query(Invoice).order_by(Invoice.id).all()
+    invoice_query = db.query(Invoice)
+    order_query = db.query(Order)
+    if entity_code:
+        condition = Order.entity_code == (None if entity_code == "pending" else entity_code)
+        order_query = order_query.filter(condition)
+        invoice_query = invoice_query.join(Order).filter(condition)
+    invoices = invoice_query.order_by(Invoice.id).all()
     by_order: dict[int, list[Invoice]] = {}
     for inv in invoices:
         by_order.setdefault(inv.order_id, []).append(inv)
@@ -112,7 +132,7 @@ def list_invoice_orders(
         conds.append(Order.id.in_(by_order.keys()))
     # 含 void：作废不会清退款 / 删正票，已开正票+退款仍需冲红是合规待办，不能因作废而消失。
     orders = (
-        db.query(Order)
+        order_query
         .filter(Order.status.in_((OrderStatus.active, OrderStatus.void)))
         .filter(or_(*conds))
         .all()
@@ -129,11 +149,10 @@ def list_invoice_orders(
         refunded = _money(o.refunded_amount)
 
         is_void = o.status == OrderStatus.void
-        # 作废单只在「仍需冲红」时保留可见；其余作废单（含纯待开票）不展示——不催作废单开票。
-        if is_void and not summary.needs_red_reversal:
-            continue
-
         state = summary.state
+        # 无额度又无正票的订单不进工作台；作废单仅在「仍需冲红」时保留。
+        if state == "not_required" or (is_void and not summary.needs_red_reversal):
+            continue
 
         if state == "pending":
             pending_count += 1
@@ -146,6 +165,7 @@ def list_invoice_orders(
             InvoiceOrderRow(
                 order_id=o.id,
                 order_code=o.order_code,
+                entity_code=o.entity_code,
                 payer_name=o.payer_name,
                 order_date=o.order_date,
                 total_amount=order_total,
@@ -160,6 +180,13 @@ def list_invoice_orders(
                 invoice_state=state,
                 needs_red_reversal=summary.needs_red_reversal,
                 order_voided=is_void,
+                commercial_status=(
+                    o.commercial_status.value
+                    if hasattr(o.commercial_status, "value")
+                    else str(o.commercial_status) if o.commercial_status is not None else None
+                ),
+                effective_invoicable_amount=summary.effective_invoicable_amount,
+                required_red_reversal_amount=summary.required_red_reversal_amount,
             )
         )
 

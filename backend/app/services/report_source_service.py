@@ -19,6 +19,7 @@ from app.models import (
     ReportSourceDocument,
     ReportSourceItem,
     User,
+    UserRole,
 )
 from app.schemas.report_source import (
     ChannelSourceSummary,
@@ -477,16 +478,9 @@ def delete_source_document(
     document: ReportSourceDocument,
     user: User,
 ) -> None:
-    """Remove an incorrect source while preserving confirmed evidence.
-
-    Operators may withdraw only their own OCR-pending upload. Administrators
-    retain the existing ability to remove any source from the archive.
-    """
-    is_admin = user.role.value == "admin"
-    if not is_admin and document.uploaded_by != user.id:
-        raise HTTPException(status_code=403, detail="只能撤销自己上传的来源文件")
-    if not is_admin and document.extraction_status != "pending_review":
-        raise HTTPException(status_code=403, detail="已完成核对的来源文件仅管理员可以删除")
+    """报数来源仅由管理员撤销，包括历史待核对文件。"""
+    if user.role != UserRole.admin:
+        raise HTTPException(status_code=403, detail="删除报数来源文件需要管理员权限")
 
     stored_path = document.stored_path
     issue_numbers = {item.issue_number for item in document.items}

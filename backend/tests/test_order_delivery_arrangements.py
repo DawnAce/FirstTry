@@ -4,11 +4,12 @@ from datetime import date, timedelta
 import pytest
 from fastapi import HTTPException
 
-from app.models import Issue, PublicationSchedule
+from app.models import Issue, OrderEvent, OrderEventType, PublicationSchedule, ShippingDetail
+from app.models.shipping_detail import ShippingDetailSourceType, ShippingDetailSyncStatus
 from app.models.fulfillment_target import ShippingChannel
 from app.models.order_source import OrderSourceDeliveryChange, OrderSourceLink
 from app.schemas.order_source import SourceLinkIn
-from app.services.order_shipping_sync_service import preview_order_shipping_sync
+from app.services.order_shipping_sync_service import apply_order_shipping_sync, preview_order_shipping_sync
 from app.services.order_source_service import candidates
 from test_order_sources import db, subscription, fee_source, link_request
 from test_order_import_review_workflow import env, preview as import_preview, commit as import_commit, POSTAL, FEE
@@ -54,9 +55,26 @@ def test_link_and_delivery_are_one_atomic_arrangement(db, scope, number, expecte
     assert change.effective_from_issue == expected
     assert item.delivery_method.value == "post_office"
     assert item.total_quantity == 1 and order.paid_amount == 240
-    assert preview_order_shipping_sync(db, order.id, expected).summary.to_create == 1
-    if scope == "from_issue":
-        assert preview_order_shipping_sync(db, order.id, 9101).summary.to_create == 0
+    expected_issues = [9101, 9102, 9103] if scope == "full_period" else [9102, 9103]
+    for issue_number in (9101, 9102, 9103):
+        preview = preview_order_shipping_sync(db, order.id, issue_number)
+        assert preview.summary.to_create == int(issue_number in expected_issues)
+        apply_order_shipping_sync(db, order.id, issue_number, operator_id=7)
+    apply_order_shipping_sync(db, order.id, expected, operator_id=7)
+
+    rows = db.query(ShippingDetail).order_by(ShippingDetail.issue_number).all()
+    assert [row.issue_number for row in rows] == expected_issues
+    for row in rows:
+        assert (row.order_id, row.order_item_id, row.fulfillment_target_id) == (order.id, item.id, change.to_target_id)
+        assert row.source_type == ShippingDetailSourceType.order_generated
+        assert row.sync_status == ShippingDetailSyncStatus.synced
+        assert (row.channel, row.quantity, row.name) == ("个人订阅", target.quantity, target.recipient_name)
+    events = db.query(OrderEvent).filter_by(order_id=order.id, event_type=OrderEventType.synced_to_shipping).order_by(OrderEvent.id).all()
+    assert [event.payload_json for event in events] == [
+        {"issue_number": issue_number, "created_count": 1, "updated_count": 0}
+        for issue_number in expected_issues
+    ]
+    assert all(event.operator_id == 7 for event in events)
     with pytest.raises(HTTPException):
         save_links(db, source.id, request, None)
     db.rollback()

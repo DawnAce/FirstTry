@@ -38,6 +38,7 @@ class Contract(Base):
     __tablename__ = "contracts"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    entity_code = Column(String(16), ForeignKey("financial_entities.code"), nullable=True)
     partner_id = Column(
         Integer,
         ForeignKey("partners.id"),

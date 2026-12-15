@@ -3,7 +3,6 @@ import { Table, Button, Space, Card, Input, DatePicker, Segmented, Row, Col } fr
 import {
   EditOutlined,
   SendOutlined,
-  DownloadOutlined,
   UploadOutlined,
   SearchOutlined,
   FileTextOutlined,
@@ -20,6 +19,7 @@ import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { MetricCard, PageHeader, StatusPill } from '../components/UiPrimitives';
 import { useAuth } from '../contexts/AuthContext';
+import { IssueArchiveButton } from '../components/IssueArchiveButton';
 
 const { RangePicker } = DatePicker;
 
@@ -188,7 +188,7 @@ export default function History() {
               navigate(`/report/${r.id}`);
             }}
           >
-            {r.status === 'draft' ? '去报数' : '报数'}
+            {canMutate && r.status === 'draft' ? '去报数' : '报数'}
           </Button>
           <Button
             size="small"
@@ -201,17 +201,11 @@ export default function History() {
           >
             中通明细
           </Button>
-          <Button
-            size="small"
-            type="text"
-            icon={<DownloadOutlined />}
-            onClick={(e) => {
-              e.stopPropagation();
-              window.open(`/api/issues/${r.id}/export/all`, '_blank');
-            }}
-          >
-            导出
-          </Button>
+          <Button size="small" type="link" onClick={e => {
+            e.stopPropagation();
+            navigate(`/circulation/${r.id}`);
+          }}>发行核对</Button>
+          <IssueArchiveButton issueId={r.id} />
         </Space>
       ),
     },

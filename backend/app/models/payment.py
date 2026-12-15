@@ -10,6 +10,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -23,8 +24,10 @@ from app.database import Base
 
 class Payment(Base):
     __tablename__ = "payment_collections"
+    __table_args__ = (Index("uq_payment_request", "order_id", "request_id", unique=True),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    request_id = Column(String(64))
     order_id = Column(
         Integer,
         ForeignKey("orders.id", ondelete="CASCADE"),
@@ -41,3 +44,4 @@ class Payment(Base):
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
     order = relationship("Order", back_populates="payments")
+    adjustments = relationship("OrderCashAdjustment", order_by="OrderCashAdjustment.version", viewonly=True)

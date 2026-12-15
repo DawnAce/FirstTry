@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, raiseload
 
 from app.history_import_cache import (
     get_history_import_session,
@@ -16,7 +16,6 @@ from app.history_import_cache import (
 from app.models import (
     Issue,
     IssueAuditSnapshot,
-    ReportEntry,
     ShippingDetail,
     ShippingDetailSourceType,
 )
@@ -32,6 +31,7 @@ from app.services.history_import_service import (
     _read_basic_info,
     _read_shipping_rows,
 )
+from app.services.issue_service import compute_zt_report_totals
 from app.services.operation_log_service import record_operation
 from app.services.original_zto_shipping_import_service import (
     exclude_zero_quantity_shipping_rows,
@@ -46,7 +46,7 @@ from app.services.recurring_shipping_detail_service import (
     recurring_shipping_details_for_issue,
     recurring_shipping_invariant_errors,
 )
-from app.services.report_destination_service import DESTINATION_ZTO, resolve_report_destination
+from app.services.shipping_plan import require_unlinked_shipping, valid_shipping_plan_row
 from app.services.shipping_suspension_service import (
     PLAN_STATUS_ADJUSTMENT_SOURCE,
     delete_plan_status_adjustments,
@@ -60,23 +60,24 @@ _REPLACEABLE_SOURCE_TYPES = (
     ShippingDetailSourceType.historical_import,
 )
 
-_REPORT_TOTAL_EXCLUDED_SUB_CATEGORIES = {
-    "临时加印_自留",
-    "营报传媒加印",
-    "财经中心加印",
-    "中经未来",
-    "产经中心加印",
-}
-
-
 def _replaceable_filter(issue_number: int):
     return (
         ShippingDetail.issue_number == issue_number,
+        valid_shipping_plan_row(),
         or_(
             ShippingDetail.source_type.is_(None),
             ShippingDetail.source_type.in_(_REPLACEABLE_SOURCE_TYPES),
         ),
     )
+
+
+def _preserved_plan(db: Session, issue_number: int, *, lock: bool = False) -> list[ShippingDetail]:
+    query = db.query(ShippingDetail).options(raiseload("*")).filter(
+        ShippingDetail.issue_number == issue_number,
+        valid_shipping_plan_row(),
+        ShippingDetail.source_type.notin_(_REPLACEABLE_SOURCE_TYPES),
+    ).order_by(ShippingDetail.id)
+    return (query.populate_existing().with_for_update() if lock else query).all()
 
 
 def _detail_signature(details: list[ShippingDetail]) -> list[dict[str, Any]]:
@@ -125,16 +126,6 @@ def _parse_shipping_file(
     raise HTTPException(
         status_code=400,
         detail="中通发货文件格式不支持，请上传系统发货明细模板或原始中通多工作表文件",
-    )
-
-
-def _report_zto_total(db: Session, issue_id: int) -> int:
-    entries = db.query(ReportEntry).filter(ReportEntry.issue_id == issue_id).all()
-    return sum(
-        (entry.value or 0)
-        for entry in entries
-        if entry.sub_category not in _REPORT_TOTAL_EXCLUDED_SUB_CATEGORIES
-        and resolve_report_destination(entry.category, entry.sub_category, entry.destination) == DESTINATION_ZTO
     )
 
 
@@ -200,20 +191,17 @@ def preview_shipping_plan_import(
         .all()
     )
     protected_rows = [detail for detail in replaceable if _has_fulfillment_history(detail)]
+    try:
+        require_unlinked_shipping(db, [detail.id for detail in replaceable], lock=False)
+    except HTTPException as exc:
+        errors.append(exc.detail)
     if protected_rows:
         errors.append(
             f"现有明细中有 {len(protected_rows)} 条已经关联运单、实发或核销记录，"
             "为保护发货历史不能整批替换，请先人工核对这些记录"
         )
 
-    preserved = (
-        db.query(ShippingDetail)
-        .filter(
-            ShippingDetail.issue_number == issue.issue_number,
-            ShippingDetail.source_type.notin_(_REPLACEABLE_SOURCE_TYPES),
-        )
-        .all()
-    )
+    preserved = _preserved_plan(db, issue.issue_number)
     recurring_rows = recurring_shipping_details_for_issue(
         db,
         issue_number=issue.issue_number,
@@ -223,7 +211,7 @@ def preview_shipping_plan_import(
     replaced_quantity = sum(detail.quantity or 0 for detail in replaceable)
     preserved_quantity = sum(detail.quantity or 0 for detail in preserved)
     resulting_quantity = imported_quantity + preserved_quantity
-    report_total = _report_zto_total(db, issue.id)
+    report_total = compute_zt_report_totals(db, [issue.id]).get(issue.id, 0)
     confirmed_total = _confirmed_shipping_total(db, issue.id)
     if report_total != resulting_quantity:
         warnings.append(
@@ -241,6 +229,7 @@ def preview_shipping_plan_import(
             "rows": [row.model_dump() for row in rows],
             "adjustment_count": len(adjustments),
             "replaceable_signature": _detail_signature(replaceable),
+            "preserved_signature": _detail_signature(preserved),
             "recurring_shipping_signature": recurring_shipping_detail_signature(recurring_rows),
         })
 
@@ -318,6 +307,8 @@ def commit_shipping_plan_import(
         db.query(ShippingDetail)
         .filter(*_replaceable_filter(issue.issue_number))
         .order_by(ShippingDetail.id)
+        .populate_existing()
+        .with_for_update()
         .all()
     )
     if _detail_signature(replaceable) != payload.get("replaceable_signature"):
@@ -336,6 +327,15 @@ def commit_shipping_plan_import(
     ):
         raise HTTPException(status_code=409, detail="本期系统固定明细已发生变化，请重新预览")
 
+    preserved = _preserved_plan(db, issue.issue_number, lock=True)
+    if _detail_signature(preserved) != payload.get("preserved_signature"):
+        errors = recurring_shipping_invariant_errors(
+            db, issue_number=issue.issue_number, year=issue.publish_date.year, for_update=True,
+        )
+        if errors:
+            raise HTTPException(status_code=409, detail=errors[0])
+        raise HTTPException(status_code=409, detail="预览后保留的有效计划已变化，请重新预览")
+
     rows = [ShippingImportRow(**row) for row in payload.get("rows", [])]
     if any(row.quantity <= 0 for row in rows):
         raise HTTPException(status_code=409, detail="导入会话中仍包含0份或负数明细，请重新预览")
@@ -347,6 +347,7 @@ def commit_shipping_plan_import(
         raise HTTPException(status_code=409, detail="导入会话中仍包含系统固定明细，请重新预览")
     old_quantity = sum(detail.quantity or 0 for detail in replaceable)
     old_ids = [detail.id for detail in replaceable]
+    require_unlinked_shipping(db, old_ids)
     for detail in replaceable:
         delete_plan_status_adjustments(db, detail=detail, user=user)
         db.delete(detail)
@@ -375,22 +376,9 @@ def commit_shipping_plan_import(
     for detail in imported_details:
         sync_plan_status_adjustment(db, detail=detail, user=user)
 
-    preserved_count = (
-        db.query(ShippingDetail)
-        .filter(
-            ShippingDetail.issue_number == issue.issue_number,
-            ShippingDetail.source_type.notin_(_REPLACEABLE_SOURCE_TYPES),
-        )
-        .count()
-    )
+    preserved_count = len(preserved)
     new_quantity = sum(row.quantity or 0 for row in rows)
-    preserved_quantity = int(sum(
-        quantity or 0
-        for (quantity,) in db.query(ShippingDetail.quantity).filter(
-            ShippingDetail.issue_number == issue.issue_number,
-            ShippingDetail.source_type.notin_(_REPLACEABLE_SOURCE_TYPES),
-        ).all()
-    ))
+    preserved_quantity = sum(detail.quantity for detail in preserved)
     record_operation(
         db,
         user=user,

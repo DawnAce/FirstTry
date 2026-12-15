@@ -2,16 +2,13 @@ import { createContext, useContext, useState, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { getMe } from '../api/auth';
 import type { UserInfo } from '../api/auth';
-import { capabilitiesForRole } from '../permissions';
+import { capabilitiesForRole, type RoleCapabilities } from '../permissions';
 
 const AUTH_VALIDATED_AT_KEY = 'auth_validated_at';
 const AUTH_VALIDATION_TTL_MS = 5 * 60 * 1000;
 
-interface AuthContextType {
+interface AuthContextType extends RoleCapabilities {
   user: UserInfo | null;
-  isAdmin: boolean;
-  isViewer: boolean;
-  canMutate: boolean;
   isLoggedIn: boolean;
   setAuth: (token: string, user: UserInfo) => void;
   logout: () => void;
@@ -20,9 +17,7 @@ interface AuthContextType {
 // 导出 context 本身，便于 Storybook 等通过 Provider 注入假登录态
 export const AuthContext = createContext<AuthContextType>({
   user: null,
-  isAdmin: false,
-  isViewer: false,
-  canMutate: false,
+  ...capabilitiesForRole(null),
   isLoggedIn: false,
   setAuth: () => {},
   logout: () => {},
@@ -80,9 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   return (
     <AuthContext.Provider value={{
       user,
-      isAdmin: capabilities.isAdmin,
-      isViewer: capabilities.isViewer,
-      canMutate: capabilities.canMutate,
+      ...capabilities,
       isLoggedIn: !!user,
       setAuth,
       logout,

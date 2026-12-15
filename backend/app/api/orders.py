@@ -14,6 +14,7 @@ Endpoint map:
 * ``PUT    /api/orders/{id}``                         — patch editable fields
 * ``POST   /api/orders/{id}/confirm``                 — draft → active
 * ``POST   /api/orders/{id}/void``                    — active/draft → void
+* ``POST   /api/orders/{id}/{refund|cancel|void}/preview`` — 只读试算财务和停发影响
 * ``PUT    /api/orders/{id}/items``                   — batch-edit active items
 * ``GET    /api/orders/{id}/shipping-sync/preview``   — preview ZTO-MF rows
 * ``POST   /api/orders/{id}/shipping-sync/apply``     — create/update ZTO-MF rows
@@ -25,7 +26,6 @@ can render pagination metadata without an extra round-trip.
 """
 
 from datetime import date
-from decimal import Decimal
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -35,9 +35,11 @@ from sqlalchemy.orm import Session
 
 from app.services.order_source_identity import canonical_platform, normalize_source
 
-from app.auth import get_current_user, require_admin
+from app.auth import get_current_user, require_admin, require_order_editor
 from app.database import get_db
-from app.models import Invoice, Order, OrderEntryMethod, OrderStatus, User
+from app.models import Invoice, Order, OrderEntryMethod, OrderStatus, User, UserRole
+from app.schemas.financial_entity import EntityFilter, OrderEntityConfirmation
+from app.services.financial_entity_service import confirm_order_entity
 from app.schemas.order import (
     BatchSyncSummary,
     BulkConfirmIn,
@@ -49,6 +51,7 @@ from app.schemas.order import (
     IssueReconciliation,
     IssueShipAllIn,
     OrderAllIssuesSyncSummary,
+    OrderActionPreview,
     OrderCancelIn,
     OrderCreate,
     OrderEventOut,
@@ -60,6 +63,7 @@ from app.schemas.order import (
     OrderOut,
     OrderUpdate,
     OrderVoidIn,
+    OrderCashAdjustmentIn,
     PaymentIn,
     PricingPreviewIn,
     PricingPreviewOut,
@@ -69,6 +73,7 @@ from app.schemas.order import (
     ShipBatchResult,
 )
 from app.services import finance_service, order_service
+from app.services.order_action_service import preview_order_action
 from app.services.order_timeline_service import list_order_timeline
 from app.services.order_shipping_batch_service import (
     apply_all_for_issue,
@@ -95,6 +100,7 @@ def list_orders(
     payer_name_like: Optional[str] = None,
     campaign: Optional[str] = None,
     source_platform: Optional[str] = None,
+    entity_code: EntityFilter | None = None,
     coverage_start: Optional[date] = None,
     coverage_end: Optional[date] = None,
     order_date_start: Optional[date] = None,
@@ -124,6 +130,7 @@ def list_orders(
         payer_name_like=payer_name_like,
         campaign=campaign,
         source_platform=source_platform,
+        entity_code=entity_code,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         order_date_start=order_date_start,
@@ -185,6 +192,7 @@ def order_view_counts(
     payer_name_like: Optional[str] = None,
     campaign: Optional[str] = None,
     source_platform: Optional[str] = None,
+    entity_code: EntityFilter | None = None,
     coverage_start: Optional[date] = None,
     coverage_end: Optional[date] = None,
     order_date_start: Optional[date] = None,
@@ -202,6 +210,7 @@ def order_view_counts(
         payer_name_like=payer_name_like,
         campaign=campaign,
         source_platform=source_platform,
+        entity_code=entity_code,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         order_date_start=order_date_start,
@@ -219,6 +228,7 @@ def export_orders(
     payer_name_like: Optional[str] = None,
     campaign: Optional[str] = None,
     source_platform: Optional[str] = None,
+    entity_code: EntityFilter | None = None,
     coverage_start: Optional[date] = None,
     coverage_end: Optional[date] = None,
     order_date_start: Optional[date] = None,
@@ -241,6 +251,7 @@ def export_orders(
         payer_name_like=payer_name_like,
         campaign=campaign,
         source_platform=source_platform,
+        entity_code=entity_code,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         order_date_start=order_date_start,
@@ -266,7 +277,7 @@ def export_orders(
 def bulk_confirm(
     payload: BulkConfirmIn,
     db: Session = Depends(get_db),
-    user: User = Depends(require_admin),
+    user: User = Depends(require_order_editor),
 ):
     """Batch confirm orders (draft → active). Per-order failure collected, not
     aborting the batch."""
@@ -281,9 +292,9 @@ def bulk_void(
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
-    """Batch void orders with one shared reason. Per-order failure collected."""
+    """批量作废，携带预览校验值时逐笔核对，分别报告成功或失败。"""
     return order_service.bulk_void_orders(
-        db, payload.order_ids, reason=payload.reason, operator_id=user.id
+        db, payload.order_ids, reason=payload.reason, operator_id=user.id, preview_tokens=payload.preview_tokens,
     )
 
 
@@ -304,7 +315,7 @@ def bulk_delete(
 def preview_subscription_coverage(
     data: CoveragePreviewIn,
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_order_editor),
 ):
     """按实际日期预览中国经营报首末刊期和期数；不改写日期、价格或订单。"""
     return preview_coverage(db, data.coverage_start_date, data.coverage_end_date)
@@ -314,7 +325,7 @@ def preview_subscription_coverage(
 def preview_pricing(
     data: PricingPreviewIn,
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_order_editor),
 ):
     try:
         return build_pricing_preview(
@@ -350,9 +361,9 @@ def apply_shipping_sync(
     order_id: int,
     data: OrderShippingSyncApplyIn,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
 ):
-    """Apply order-generated shipping detail changes for one issue."""
+    """Apply the locked synchronization plan for one issue and return the resulting preview."""
     return apply_order_shipping_sync(
         db,
         order_id,
@@ -381,7 +392,7 @@ def issue_shipping_gap_report(
 def apply_all_orders_for_issue(
     issue_number: int,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
 ):
     """某期一键排发所有活跃订单。冲突单只报告、不覆盖、不中断整批。"""
     return apply_all_for_issue(db, issue_number, operator_id=user.id)
@@ -394,7 +405,7 @@ def apply_all_orders_for_issue(
 def apply_all_issues_for_one_order(
     order_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
 ):
     """单订单覆盖期内所有期一次排齐（仅 `issues` 表已存在的期）。"""
     return apply_all_issues_for_order(db, order_id, operator_id=user.id)
@@ -421,7 +432,7 @@ def ship_all_orders_for_issue(
     issue_number: int,
     payload: IssueShipAllIn,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
 ):
     """按期一键标已发：把本期已生成且未发的行标为已发（实发=计划份数）。"""
     return ship_all_for_issue(
@@ -448,9 +459,13 @@ def get_order(
 def create_order(
     data: OrderCreate,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_order_editor),
 ):
-    """Create a draft order with items + v1 allocation + targets."""
+    """创建草稿及首版履约明细。运营手工录单时由管理员另行登记收款。"""
+    if user.role != UserRole.admin and data.paid_amount != 0:
+        raise HTTPException(403, "手工登记已付金额需要管理员权限")
+    if data.entity_code is not None and user.role != UserRole.admin:
+        raise HTTPException(403, "我方主体仅限管理员确认")
     order = order_service.create_order_draft(db, data, created_by=user.id)
     return _build_order_out(db, order)
 
@@ -460,25 +475,76 @@ def update_order(
     order_id: int,
     data: OrderUpdate,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_order_editor),
 ):
-    """Patch editable fields. Active orders are restricted to a whitelist."""
-    order = order_service.update_order(db, order_id, data, operator_id=user.id)
+    """运营可编辑订单，草稿收款及解除邮局关联由管理员办理。"""
+    is_admin = user.role == UserRole.admin
+    order = order_service.update_order(
+        db, order_id, data, operator_id=user.id,
+        can_manage_finance=is_admin, can_manage_postal=is_admin,
+    )
     # update_order returns the bare Order; re-load with eager fields for the response.
     fresh = order_service.get_order_detail(db, order.id)
     return _build_order_out(db, fresh)
+
+
+@router.put("/{order_id}/entity", response_model=OrderOut)
+def set_order_entity(
+    order_id: int,
+    data: OrderEntityConfirmation,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+) -> OrderOut:
+    """确认或更正收款及开票主体，校验旧归属并记录变更。"""
+    order = order_service._get_order_for_update(db, order_id)
+    confirm_order_entity(db, order, data, admin.id)
+    db.commit()
+    return _build_order_out(db, order_service.get_order_detail(db, order_id))
 
 
 @router.post("/{order_id}/confirm", response_model=OrderOut)
 def confirm_order(
     order_id: int,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_order_editor),
 ):
     """Transition a draft order to active. Idempotent: 409 if already active."""
     order = order_service.confirm_order(db, order_id, operator_id=user.id)
     fresh = order_service.get_order_detail(db, order.id)
     return _build_order_out(db, fresh)
+
+
+@router.post("/{order_id}/void/preview", response_model=OrderActionPreview)
+def preview_void(
+    order_id: int,
+    payload: OrderVoidIn,
+    db: Session = Depends(get_db),
+    _user: User = Depends(require_admin),
+):
+    """预览作废对未寄明细、合寄、邮局和发票的影响。"""
+    return preview_order_action(db, order_id, payload)
+
+
+@router.post("/{order_id}/cancel/preview", response_model=OrderActionPreview)
+def preview_cancel(
+    order_id: int,
+    payload: OrderCancelIn,
+    db: Session = Depends(get_db),
+    _user: User = Depends(require_admin),
+):
+    """预览取消所需退款及后续停发范围。"""
+    return preview_order_action(db, order_id, payload)
+
+
+@router.post("/{order_id}/refund/preview", response_model=OrderActionPreview)
+def preview_refund(
+    order_id: int,
+    payload: RefundIn,
+    db: Session = Depends(get_db),
+    _user: User = Depends(require_admin),
+):
+    """预览退款、冲红、停发和可选中通库存补发，返回提交校验值。"""
+    return preview_order_action(db, order_id, payload)
 
 
 @router.post("/{order_id}/void", response_model=OrderOut)
@@ -488,9 +554,9 @@ def void_order(
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
-    """Mark the order void. ``payload.reason`` is required + non-empty."""
+    """作废订单，保留实发与资金流水，预览过期返回 409。"""
     order = order_service.void_order(
-        db, order_id, reason=payload.reason, operator_id=user.id
+        db, order_id, reason=payload.reason, operator_id=user.id, preview_token=payload.preview_token,
     )
     fresh = order_service.get_order_detail(db, order.id)
     return _build_order_out(db, fresh)
@@ -515,16 +581,18 @@ def refund_order(
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
-    """Record a refund (full or partial). Optional ``order_item_id`` /
-    ``stop_from_issue`` scope the stop-delivery; no scope = money-only."""
+    """在锁内复核退款、停发与补发，预览过期返回 409，多项结果一起提交。"""
     order = order_service.refund_order(
         db,
         order_id,
         amount=payload.amount,
         reason=payload.reason,
         order_item_id=payload.order_item_id,
+        item_ids=payload.item_ids,
+        makeup=payload.makeup,
         stop_from_issue=payload.stop_from_issue,
         refunded_at=payload.refunded_at,
+        preview_token=payload.preview_token,
         operator_id=user.id,
     )
     fresh = order_service.get_order_detail(db, order.id)
@@ -538,10 +606,9 @@ def cancel_order(
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
-    """Cancel the order: mark cancelled, record a full refund of the outstanding
-    paid amount, and stop all delivery."""
+    """取消订单并退还尚未退回的实付余额，预览过期返回 409。"""
     order = order_service.cancel_order(
-        db, order_id, reason=payload.reason, operator_id=user.id
+        db, order_id, reason=payload.reason, operator_id=user.id, preview_token=payload.preview_token,
     )
     fresh = order_service.get_order_detail(db, order.id)
     return _build_order_out(db, fresh)
@@ -551,15 +618,17 @@ def cancel_order(
 def record_order_payment(
     order_id: int,
     payload: PaymentIn,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db, use_cache=False),
 ):
-    """记一笔收款（到账）：建收款流水 + 累加实付金额。"""
+    """管理员逐笔收款。提供请求号时重复提交仅入账一次，可同时校验收款前余额。"""
     order = order_service.record_payment(
         db,
         order_id,
         amount=payload.amount,
         method=payload.method,
+        request_id=payload.request_id,
+        expected_paid_amount=payload.expected_paid_amount,
         collected_at=payload.collected_at,
         notes=payload.notes,
         operator_id=user.id,
@@ -568,15 +637,28 @@ def record_order_payment(
     return _build_order_out(db, fresh)
 
 
+@router.post("/{order_id}/cash-adjustments", response_model=OrderOut)
+def adjust_order_cash(
+    order_id: int,
+    payload: OrderCashAdjustmentIn,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db, use_cache=False),
+) -> OrderOut:
+    """按单条收退款当前版本更正金额，零元即作废。保留原凭证、停发和补发记录。"""
+    order_service.adjust_order_cash(db, order_id, payload, user)
+    return _build_order_out(db, order_service.get_order_detail(db, order_id))
+
+
 @router.put("/{order_id}/items", response_model=OrderOut)
 def update_items(
     order_id: int,
     data: OrderItemsUpdate,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_order_editor),
 ):
     """编辑草稿或已生效订单明细；已生效订单必须指定版本生效期。"""
-    order = order_service.update_order_items(db, order_id, data, operator_id=user.id)
+    order = order_service.update_order_items(db, order_id, data, operator_id=user.id,
+                                             can_manage_shipping=user.role == UserRole.admin)
     fresh = order_service.get_order_detail(db, order.id)
     return _build_order_out(db, fresh)
 
@@ -622,6 +704,7 @@ def _build_order_out(db: Session, order) -> OrderOut:
     we splice it in by building each ``OrderItemOut`` explicitly.
     """
     from app.schemas.order import (
+        EffectiveRecipientOut,
         FulfillmentAllocationOut,
         DeliverySegmentOut,
         OrderItemOut,
@@ -643,6 +726,8 @@ def _build_order_out(db: Session, order) -> OrderOut:
     managed_targets = {change.to_target_id for change in changes if change.status == "applied"} | {
         change.from_target_id for change in changes if change.status == "applied"}
     from app.services.order_delivery_policy import target_channel, item_segments
+    from app.services.postal_delivery_service import address_histories, postal_recipient_on
+    histories = address_histories(db, [item.id for item in order.items])
     segments = item_segments(db, order.items, managed_targets)
     progress_by_item = order_service.compute_fulfillment_progresses(db, order)
     item_outs = []
@@ -655,6 +740,12 @@ def _build_order_out(db: Session, order) -> OrderOut:
             for target in allocation.targets:
                 target.source_delivery_managed = target.id in managed_targets
                 target.resolved_shipping_channel = target_channel(item, target, managed_targets)
+                if histories.get(target.id):
+                    name, phone, address, code = postal_recipient_on(target, date.today(), histories[target.id])
+                    target.effective_recipient = EffectiveRecipientOut(
+                        recipient_name=name, recipient_phone=phone, recipient_address=address,
+                        recipient_postal_code=code,
+                    )
                 if target.resolved_shipping_channel != target.shipping_channel:
                     target.delivery_warning = "历史目标渠道与订阅配置不一致，按原邮局订阅处理；如已补中通运费，请核对投递范围。"
         item_out = OrderItemOut.model_construct(
@@ -695,6 +786,8 @@ def _build_order_out(db: Session, order) -> OrderOut:
         payer_name=order.payer_name,
         payer_contact=order.payer_contact,
         payment_method=order.payment_method,
+        entity_code=order.entity_code,
+        entity_confirmed=order.entity_confirmed,
         payment_collector=order.payment_collector,
         total_amount=order.total_amount,
         paid_amount=order.paid_amount,
@@ -705,11 +798,13 @@ def _build_order_out(db: Session, order) -> OrderOut:
         invoice_state=invoice_summary.state,
         normal_invoiced_amount=invoice_summary.normal_invoiced_amount,
         remaining_invoice_amount=invoice_summary.remaining_invoice_amount,
+        effective_invoicable_amount=invoice_summary.effective_invoicable_amount,
+        required_red_reversal_amount=invoice_summary.required_red_reversal_amount,
         needs_red_reversal=invoice_summary.needs_red_reversal,
         status=order.status,
         commercial_status=order.commercial_status,
         refunded_amount=order.refunded_amount,
-        outstanding_amount=_outstanding(order),
+        outstanding_amount=order.outstanding_amount,
         notes=order.notes,
         created_at=order.created_at,
         updated_at=order.updated_at,
@@ -717,11 +812,3 @@ def _build_order_out(db: Session, order) -> OrderOut:
         refunds=[RefundOut.model_validate(r) for r in order.refunds],
         payments=[PaymentOut.model_validate(p) for p in order.payments],
     )
-
-
-def _outstanding(order) -> Decimal:
-    """欠款 = max(0, 应收 − 实付)。"""
-    total = Decimal(str(order.total_amount or 0))
-    paid = Decimal(str(order.paid_amount or 0))
-    diff = total - paid
-    return diff if diff > 0 else Decimal("0")

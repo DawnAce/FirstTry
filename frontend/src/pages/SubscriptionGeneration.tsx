@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Button, Card, Collapse, DatePicker, Drawer, Empty, Flex, Form, InputNumber, List, Modal,
-  Popconfirm, Select, Space, Steps, Table, Tag, Typography, Upload, message,
+  Alert, Button, Card, Collapse, DatePicker, Drawer, Empty, Flex, Form, InputNumber, List, Modal,
+  Popconfirm, Select, Space, Steps, Table, Tag, Tooltip, Typography, Upload, message,
 } from 'antd';
 import {
   ArrowLeftOutlined, CheckCircleOutlined, DownloadOutlined, FileAddOutlined, InboxOutlined,
@@ -11,6 +11,7 @@ import {
 import type { TableColumnsType, UploadFile } from 'antd';
 import type { Dayjs } from 'dayjs';
 import { useAuth } from '../contexts/AuthContext';
+import { invalidatePostalChangeDomain } from '../api/invalidation';
 import {
   activateSubImport, createSubBatch, createSubImport, downloadSubArtifact, generateSubBatch,
   getSubBatch, getSubImportIssues, getSubImportRecords, listSubArtifacts, listSubBatches,
@@ -110,10 +111,15 @@ function IssuesDrawer({ versionId, open, onClose }: { versionId: number | null; 
   });
   const cols: TableColumnsType<ValidationIssue> = [
     { title: '级别', dataIndex: 'level', width: 80, render: (l: IssueLevel) => <Tag color={ISSUE_META[l].color}>{ISSUE_META[l].label}</Tag> },
-    { title: '来源', dataIndex: 'source', width: 60, render: (v) => v || '—' },
-    { title: '行号', dataIndex: 'row_no', width: 70, render: (v) => v ?? '—' },
-    { title: '字段', dataIndex: 'field', width: 120, render: (v) => v || '—' },
-    { title: '说明', dataIndex: 'message' },
+    {
+      title: '来源 / 行号', key: 'location', width: 132,
+      render: (_: unknown, issue) => [issue.source, issue.row_no != null ? `第 ${issue.row_no} 行` : null].filter(Boolean).join(' · ') || '—',
+    },
+    { title: '字段', dataIndex: 'field', width: 108, render: (v) => v || '—' },
+    {
+      title: '说明', dataIndex: 'message', width: 340,
+      onCell: () => ({ style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }),
+    },
   ];
   return (
     <Drawer title={(
@@ -128,11 +134,11 @@ function IssuesDrawer({ versionId, open, onClose }: { versionId: number | null; 
       footer={(
         <div className="app-drawer-footer">
           <span className="app-drawer-footer-tip"><b>✓</b>按来源、行号和字段核对原始文件</span>
-          <Button type="primary" onClick={onClose}>关闭</Button>
+          <Button onClick={onClose}>关闭</Button>
         </div>
       )}>
       <Table<ValidationIssue> rowKey="id" size="small" loading={q.isLoading}
-        columns={cols} dataSource={q.data ?? []} pagination={{ pageSize: 20 }} />
+        columns={cols} dataSource={q.data ?? []} tableLayout="fixed" scroll={{ x: 660 }} pagination={{ pageSize: 20 }} />
     </Drawer>
   );
 }
@@ -145,15 +151,26 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
     enabled: open && versionId != null,
   });
   const cols: TableColumnsType<SubRecord> = [
-    { title: '地区', dataIndex: 'region_name', width: 64, render: (v) => v || '—' },
-    { title: '姓名', dataIndex: 'name', width: 90 },
-    { title: '电话', dataIndex: 'phone', width: 120, render: (v) => v || '—' },
-    { title: '省/市/区', key: 'r', width: 150, render: (_: unknown, r) => [r.province, r.city, r.district].filter(Boolean).join(' ') || '—' },
-    { title: '详细地址', dataIndex: 'address', ellipsis: true },
-    { title: '份数', dataIndex: 'copies', width: 56, align: 'right' },
-    { title: '金额', dataIndex: 'amount', width: 80, align: 'right', render: (v) => (v != null ? `¥${v}` : '—') },
-    { title: '渠道', dataIndex: 'source_channel', width: 110, render: (v) => v || '—' },
-    { title: '来源', dataIndex: 'source_file_role', width: 56, render: (v) => (v ? <Tag>{v}</Tag> : '—') },
+    { title: '地区', dataIndex: 'region_name', width: 88, render: (v) => v || '—' },
+    { title: '姓名', dataIndex: 'name', width: 104 },
+    { title: '电话', dataIndex: 'phone', width: 128, render: (v) => v || '—' },
+    {
+      title: '地址', key: 'address', width: 300, ellipsis: { showTitle: false },
+      render: (_: unknown, record) => {
+        const address = [record.province, record.city, record.district, record.address].filter(Boolean).join(' ');
+        return address ? (
+          <Tooltip title={address} trigger={['hover', 'focus']}>
+            <span tabIndex={0} style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis' }}>{address}</span>
+          </Tooltip>
+        ) : '—';
+      },
+    },
+    { title: '份数', dataIndex: 'copies', width: 64, align: 'right' },
+    { title: '金额', dataIndex: 'amount', width: 100, align: 'right', render: (v) => (v != null ? `¥${v}` : '—') },
+    {
+      title: '渠道 / 来源', key: 'source', width: 132,
+      render: (_: unknown, record) => [record.source_channel, record.source_file_role && `来源 ${record.source_file_role}`].filter(Boolean).join(' · ') || '—',
+    },
   ];
   return (
     <Drawer title={(
@@ -167,11 +184,11 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
       footer={(
         <div className="app-drawer-footer">
           <span className="app-drawer-footer-tip"><b>✓</b>展示当前版本解析出的全部投递记录</span>
-          <Button type="primary" onClick={onClose}>关闭</Button>
+          <Button onClick={onClose}>关闭</Button>
         </div>
       )}>
       <Table<SubRecord> rowKey="id" size="small" loading={q.isLoading}
-        columns={cols} dataSource={q.data ?? []}
+        columns={cols} dataSource={q.data ?? []} scroll={{ x: 916 }}
         pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }} />
     </Drawer>
   );
@@ -179,7 +196,7 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
 
 /** 批次详情：版本历史 + 生成 + 产物 */
 function BatchDetailPanel({ batchId }: { batchId: number }) {
-  const { isAdmin } = useAuth();
+  const { isAdmin, canExportSensitive } = useAuth();
   const qc = useQueryClient();
   const [issuesFor, setIssuesFor] = useState<number | null>(null);
   const [recordsFor, setRecordsFor] = useState<number | null>(null);
@@ -188,6 +205,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const [filesB, setFilesB] = useState<UploadFile[]>([]);
   const [draftVersion, setDraftVersion] = useState<ImportVersion | null>(null);
   const [activated, setActivated] = useState(false);
+  const [activationNotice, setActivationNotice] = useState<{ versionNo: number; skipped: number; warnings: string[] } | null>(null);
   const [generationDone, setGenerationDone] = useState(false);
   const [distributionOpen, setDistributionOpen] = useState(false);
 
@@ -214,13 +232,15 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const activateMut = useMutation({
     mutationFn: (vid: number) => activateSubImport(vid),
     onSuccess: (res) => {
-      const s = res.data.postal_sync;
-      message.success(`已设为当前有效版本 · 名册新增 ${s.created}、更新 ${s.updated}、归档 ${s.archived} 条`);
+      const s = res.data.postal_sync as typeof res.data.postal_sync & { skipped_protected?: number; warnings?: string[] };
+      const skipped = s.skipped_protected ?? 0;
+      const warnings = s.warnings ?? [];
+      setActivationNotice(skipped > 0 || warnings.length > 0 ? { versionNo: res.data.version.version_no, skipped, warnings } : null);
+      message.success(`已设为当前有效版本 · 名册新增 ${s.created}、更新 ${s.updated}、归档 ${s.archived} 条${skipped > 0 ? `，保护性跳过 ${skipped} 条` : ''}`);
       if (draftVersion?.id === res.data.version.id) setActivated(true);
       setDistributionOpen(true);
       refresh();
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
-      qc.invalidateQueries({ queryKey: ['postalDelivery'] });
+      void invalidatePostalChangeDomain(qc);
       qc.invalidateQueries({ queryKey: ['subDistributionUnits', batchId] });
     },
     onError: (e) => message.error(errText(e)),
@@ -250,6 +270,14 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const effectiveUnitPrice = batch.unit_price != null
     ? Number(batch.unit_price)
     : (13 - batch.start_month) * 20;
+  const activationWarning = activationNotice && <Alert type="warning" showIcon
+    title={`V${activationNotice.versionNo} 已激活 · 邮局台账同步提示${activationNotice.skipped > 0 ? `（保护性跳过 ${activationNotice.skipped} 条）` : ''}`}
+    description={<>
+      {activationNotice.skipped > 0 && <div>已转投、停投、顶替或归档的旧台账受保护，未被重传名单覆盖或恢复投递。</div>}
+      {activationNotice.warnings.length > 0 && <ul style={{ marginBlock: '4px 0' }}>
+        {activationNotice.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
+      </ul>}
+    </>} />;
   const distributionModal = distributionOpen && <SubscriptionDistributionUnitsModal
     batchId={batchId} batchLabel={`${batch.year}年${batch.start_month}月批次`}
     onClose={() => setDistributionOpen(false)} />;
@@ -287,10 +315,10 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   };
 
   const artifactRow = (a: Artifact) => (
-    <List.Item className="subscription-list-item" actions={[
+    <List.Item className="subscription-list-item" actions={canExportSensitive ? [
       <Button key="d" type="link" size="small" icon={<DownloadOutlined />}
         onClick={() => downloadSubArtifact(a.id, a.filename).catch(() => message.error('下载失败'))}>下载</Button>,
-    ]}>
+    ] : undefined}>
       <List.Item.Meta
         title={<Space>{ARTIFACT_LABEL[a.artifact_type] ?? a.artifact_type}{a.region_name && <Tag>{a.region_name}</Tag>}</Space>}
         description={<Text type="secondary" className="postal-cell-secondary">{a.filename}</Text>}
@@ -298,7 +326,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
     </List.Item>
   );
 
-  if (workspaceOpen) {
+  if (isAdmin && workspaceOpen) {
     const summary = (draftVersion?.summary_json ?? {}) as Record<string, unknown>;
     const blockCount = Number(summary.issue_block ?? 0);
     const warnCount = Number(summary.issue_warn ?? 0);
@@ -382,6 +410,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
           </Space>
         )}
 
+        {draftVersion && activated && activationWarning}
         {draftVersion && activated && (
           <div className="subscription-success">
             <CheckCircleOutlined />
@@ -439,6 +468,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
         </div>
       )}
 
+      {activationWarning}
       <Card size="small" title="版本历史（不可变流水）" styles={{ body: { padding: 0 } }}>
         {versions.length === 0
           ? <Empty style={{ padding: 24 }} description="尚无导入版本" image={Empty.PRESENTED_IMAGE_SIMPLE} />

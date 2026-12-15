@@ -4,8 +4,9 @@ from sqlalchemy.orm import Session, selectinload
 from app.models import OrderItem, FulfillmentAllocation, FulfillmentTarget, PublicationSchedule
 from app.models.fulfillment_target import TargetStatus, ShippingChannel
 from app.models.order_source import OrderSourceDeliveryChange
-from app.models.shipping_detail import ShippingDetail
+from app.models.shipping_detail import ShippingDetail, ShippingDetailSourceType
 from app.services.order_delivery_policy import postal_target_clause, target_channel
+from app.services.shipping_plan import shipped_detail_row, valid_shipping_plan_row
 
 
 def mixed_progresses(db: Session, items: list[OrderItem], as_of: date) -> dict[int, tuple[int, int]]:
@@ -22,10 +23,15 @@ def mixed_progresses(db: Session, items: list[OrderItem], as_of: date) -> dict[i
     by_item: dict[int, list[FulfillmentAllocation]] = {id_: [] for id_ in ids}
     for allocation in allocations:
         by_item[allocation.order_item_id].append(allocation)
-    rows = db.query(ShippingDetail.order_item_id, ShippingDetail.fulfillment_target_id,
-                    ShippingDetail.issue_number, ShippingDetail.shipped_at).filter(
-        ShippingDetail.order_item_id.in_(ids), ShippingDetail.complaint_makeup_item_id.is_(None)).all()
-    shipped = {(row.fulfillment_target_id, row.issue_number) for row in rows if row.shipped_at is not None}
+    rows = db.query(
+        ShippingDetail.order_item_id, ShippingDetail.fulfillment_target_id, ShippingDetail.issue_number,
+        valid_shipping_plan_row().label("in_plan"), shipped_detail_row().label("shipped"),
+    ).filter(
+        ShippingDetail.order_item_id.in_(ids),
+        ShippingDetail.complaint_makeup_item_id.is_(None),
+        ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
+    ).all()
+    shipped = {(row.fulfillment_target_id, row.issue_number) for row in rows if row.shipped}
     schedules = db.query(PublicationSchedule).filter(PublicationSchedule.issue_number.isnot(None),
         PublicationSchedule.is_suspended.is_(False), PublicationSchedule.publish_date <= as_of).all()
     result = {}
@@ -47,7 +53,7 @@ def mixed_progresses(db: Session, items: list[OrderItem], as_of: date) -> dict[i
             if targets and all(target_channel(item, t, managed) == ShippingChannel.post_office or (
                     target_channel(item, t, managed) == ShippingChannel.zto_outsource and (t.id, number) in shipped) for t in targets):
                 fulfilled += 1
-        result[item.id] = (sum(row.order_item_id == item.id for row in rows), fulfilled)
+        result[item.id] = (sum(row.order_item_id == item.id and row.in_plan for row in rows), fulfilled)
     return result
 
 

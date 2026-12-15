@@ -9,9 +9,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user, require_admin
+from app.auth import get_current_user, require_admin, require_order_editor
 from app.database import get_db
-from app.models import User
+from app.models import User, UserRole
 from app.models.order_item import Publication
 from app.upload import read_upload
 from app.services.cbj_order_import_service import (
@@ -56,7 +56,7 @@ async def preview(
     gift_publication: Optional[str] = Form(None),
     gift_note: Optional[str] = Form(None),
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_order_editor),
 ):
     """解析并预览订单；退款识别失败返回 unresolved，补齐后重新预览。
 
@@ -116,10 +116,11 @@ class CommitIn(BaseModel):
 def commit(
     body: CommitIn,
     db: Session = Depends(get_db),
-    user: User = Depends(require_admin),
+    user: User = Depends(require_order_editor),
 ):
     """原子保存订单、来源、核对审计及选定运费关联。
 
+    运营可提交本人预览的新订单和原件。变更已有来源或关联运费需管理员。
     必核项未完成、草稿/商品/刊期/关联目标变化返回 409，无效输入返回 422；
     缺少来源交易结构时返回 503。失败保留会话，成功返回逐笔运费后续处理入口数据。
     """
@@ -133,6 +134,7 @@ def commit(
             confirmed_source_updates=body.confirmed_source_updates,
             confirmed_issue_numbers=body.confirmed_issue_numbers,
             expected_version=body.expected_version,
+            can_manage_sources=user.role == UserRole.admin,
         )
     except DBAPIError as exc:
         _explain_missing_source_schema(db, exc)
@@ -147,7 +149,7 @@ def current_draft(session_id: str, user: User = Depends(get_current_user)):
 
 
 @router.post("/sessions/{session_id}/review", response_model=ImportDraftOut)
-def review_draft(session_id: str, body: ImportReviewIn, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+def review_draft(session_id: str, body: ImportReviewIn, db: Session = Depends(get_db), user: User = Depends(require_order_editor)):
     """确认/修正投递、状态、分摊、日期或商品；版本过期409，无效值422。只更新草稿。"""
     return reviews.review(db, session_id, body, user.id)
 

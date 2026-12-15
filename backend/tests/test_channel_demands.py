@@ -147,6 +147,95 @@ def test_stale_preview_and_old_source_conflict(env):
     assert not client.get(f'/api/channel-demands/print/{issue.id}').json()['can_apply']
 
 
+def test_active_confirmed_old_source_blocks_demand_before_it_can_block_print(env):
+    from app.models import ReportSourceDocument, ReportSourceItem
+
+    client, db, partner, issue, _ = env
+    # A document can remain under review for another issue while this mapping is confirmed.
+    source = ReportSourceDocument(channel='chengdu', document_type='monthly', original_filename='synthetic.png',
+        display_name='合成', stored_path='unused', sha256='d' * 64, size=1, extraction_status='reviewed')
+    db.add(source)
+    db.flush()
+    item = ReportSourceItem(document_id=source.id, issue_number=2501, item_kind='base', category='chengdu',
+        sub_category='成都杂志铺', source_status='confirmed', source_action='base', effect_status='active',
+        source_quantity=17, applied_quantity=17, print_delta=17)
+    db.add(item)
+    db.commit()
+    doc = create(client, partner)
+    blocked = confirm(client, doc)
+    assert blocked.status_code == 409 and '已确认原始报数来源' in blocked.json()['detail']
+    assert client.get(f"/api/channel-demands/{doc['id']}").json()['status'] == 'draft'
+    assert client.get(f'/api/channel-demands/print/{issue.id}').json()['rows'] == []
+    item.effect_status = 'superseded'
+    db.commit()
+    assert confirm(client, doc).status_code == 200
+
+
+def test_withdraw_unadopted_demand_frees_duplicate_and_print_blockers(env):
+    from app.models import OperationLog
+
+    client, db, partner, issue, _ = env
+    doc = create(client, partner, lines=[dict(issue_number=2501, sub_category='成都杂志铺', quantity=None, review_status='pending'),
+                                       dict(issue_number=2502, sub_category='成都杂志铺', quantity=0, review_status='none')])
+    assert confirm(client, doc).status_code == 200
+    duplicate = create(client, partner)
+    assert confirm(client, duplicate).status_code == 409
+    assert client.post(f"/api/channel-demands/{doc['id']}/withdraw", json={'version': 2}).status_code == 409
+    path = f"/api/channel-demands/{doc['id']}/withdraw"
+    payload = {'version': 1, 'reason': '合成误录'}
+    withdrawn = client.post(path, json=payload)
+    assert withdrawn.status_code == 200 and withdrawn.json()['status'] == 'void'
+    assert client.post(path, json=payload).status_code == 200
+    assert db.query(OperationLog).filter_by(action='withdraw_channel_demand').one().changes['reason'] == '合成误录'
+    assert client.get(f'/api/channel-demands/print/{issue.id}').json()['rows'] == []
+    assert confirm(client, duplicate).status_code == 200
+
+
+def test_withdraw_adopted_draft_restores_print_but_locked_adoption_is_protected(env):
+    client, db, partner, issue, _ = env
+    issue_id = issue.id
+    preview_url = f'/api/channel-demands/print/{issue_id}'
+    report_url = f'/api/issues/{issue_id}/report'
+    doc = create(client, partner)
+    assert confirm(client, doc).status_code == 200
+    preview = client.get(preview_url).json()
+    assert client.post(f'{preview_url}/apply', json={'token': preview['token']}).status_code == 200
+    assert db.query(ReportEntry).one().value == 100
+    assert client.post(f'{report_url}/confirm').status_code == 200
+    path = f"/api/channel-demands/{doc['id']}/withdraw"
+    assert client.post(path, json={'version': 1}).status_code == 409
+    assert db.query(ReportEntry).one().value == 100 and db.query(ChannelDemandAdoption).count() == 1
+    assert client.post(f'{report_url}/revoke').status_code == 200
+    assert client.post(path, json={'version': 1}).status_code == 200
+    assert db.query(ReportEntry).populate_existing().one().value == 17
+    assert db.query(ChannelDemandAdoption).count() == 0
+    assert client.get(preview_url).json()['rows'] == []
+    assert client.post(f'{report_url}/confirm').status_code == 200
+
+
+def test_withdraw_preserves_other_sources_and_restores_original_draft_after_last(env):
+    client, db, partner, issue, _ = env
+    other = Partner(name='合成第二需求机构')
+    db.add(other)
+    db.commit()
+    first = create(client, partner)
+    second = create(client, other, pricing_mode='unpriced')
+    assert confirm(client, first).status_code == confirm(client, second).status_code == 200
+    preview_url = f'/api/channel-demands/print/{issue.id}'
+    preview = client.get(preview_url).json()
+    assert client.post(f'{preview_url}/apply', json={'token': preview['token']}).status_code == 200
+    assert db.query(ReportEntry).one().value == 200
+
+    assert client.post(f"/api/channel-demands/{first['id']}/withdraw", json={'version': 1}).status_code == 200
+    preview = client.get(preview_url).json()
+    assert not preview['rows'][0]['adopted'] and preview['rows'][0]['current_quantity'] == 100
+    assert [source['demand_id'] for source in preview['rows'][0]['sources']] == [second['id']]
+    assert client.post(f'{preview_url}/apply', json={'token': preview['token']}).status_code == 200
+    assert client.post(f"/api/channel-demands/{second['id']}/withdraw", json={'version': 1}).status_code == 200
+    assert db.query(ReportEntry).one().value == 17
+    assert db.query(ChannelDemandAdoption).count() == 0
+
+
 def test_attachment_review_version_duplicate_and_original_retained(env, tmp_path, monkeypatch):
     client, db, partner, issue, _ = env
     from app.services import attachment_service

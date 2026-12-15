@@ -35,6 +35,7 @@ const LogisticsOverview = lazy(loadLogisticsOverview);
 const PostDelivery = lazy(loadPostDelivery);
 const SubscriptionGeneration = lazy(loadSubscriptionGeneration);
 const History = lazy(loadHistory);
+const CirculationPage = lazy(() => import('./pages/Circulation'));
 const LogisticsIssues = lazy(loadLogisticsIssues);
 const LogisticsIssueDetail = lazy(loadLogisticsIssueDetail);
 const WaybillImportWorkbench = lazy(loadWaybillImportWorkbench);
@@ -48,9 +49,11 @@ const OrderDetail = lazy(loadOrderDetail);
 const ProductCatalog = lazy(loadProductCatalog);
 const OrderImport = lazy(loadOrderImport);
 const ChannelDemands = lazy(() => import('./pages/ChannelDemands'));
+const SubscriptionReminders = lazy(() => import('./pages/SubscriptionReminders'));
 const OrderSources = lazy(() => import('./pages/OrderSources'));
 const IssueDispatch = lazy(loadIssueDispatch);
 const Analytics = lazy(loadAnalytics);
+const OperatingAnalysis = lazy(() => import('./pages/OperatingAnalysis'));
 const CustomerList = lazy(loadCustomerList);
 const ContractManagement = lazy(loadContractManagement);
 const FinanceManagement = lazy(loadFinanceManagement);
@@ -92,10 +95,26 @@ function RequireAuth({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
-function RequireMutationAccess({ children, fallback }: { children: ReactNode; fallback: string }) {
-  const { isViewer } = useAuth();
-  if (isViewer) return <Navigate to={fallback} replace />;
+function RequireMutationAccess({ children, fallback, orderEntry = false }: {
+  children: ReactNode;
+  fallback: string;
+  orderEntry?: boolean;
+}) {
+  const { canEditOrders, canMutate } = useAuth();
+  const allowed = orderEntry ? canEditOrders : canMutate;
+  if (!allowed) return <Navigate to={fallback} replace />;
   return <>{children}</>;
+}
+
+function ReportEditorRoute() {
+  const { issueId } = useParams<{ issueId: string }>();
+  return <ReportEditor key={issueId ?? 'unknown'} />;
+}
+
+function LogisticsIssueRoute() {
+  const { id } = useParams();
+  const [params] = useSearchParams();
+  return <LogisticsIssueDetail key={`${id}-${params.get('detailId') ?? ''}`} />;
 }
 
 function LegacyShippingRedirect() {
@@ -125,12 +144,13 @@ function App() {
             <Route path="/business/:centerKey" element={<BusinessCenterPortal />} />
             <Route path="/business/fulfilment/postal" element={<Navigate to="/post-delivery/deliveries" replace />} />
             <Route path="/print" element={<Dashboard />} />
-            <Route path="/report/:issueId" element={<ReportEditor />} />
+            <Route path="/circulation/:issueId?" element={<CirculationPage />} />
+            <Route path="/report/:issueId" element={<ReportEditorRoute />} />
             <Route path="/recipients" element={<WorkbenchOrRedirect />} />
             <Route path="/logistics/issues" element={<Navigate to="/logistics/plans" replace />} />
             <Route path="/logistics/plans" element={<LogisticsIssues mode="plan" />} />
             <Route path="/logistics/shipments" element={<LogisticsIssues mode="actual" />} />
-            <Route path="/logistics/issues/:id" element={<LogisticsIssueDetail />} />
+            <Route path="/logistics/issues/:id" element={<LogisticsIssueRoute />} />
             <Route path="/logistics/issues/:id/waybills/import" element={<RequireMutationAccess fallback="/logistics/issues"><WaybillImportWorkbench /></RequireMutationAccess>} />
             <Route path="/post-delivery" element={<Navigate to="/post-delivery/deliveries" replace />} />
             <Route path="/post-delivery/subscription" element={<SubscriptionGeneration />} />
@@ -145,14 +165,16 @@ function App() {
             <Route path="/orders/channel-demands/new" element={<RequireMutationAccess fallback="/orders/channel-demands"><ChannelDemands /></RequireMutationAccess>} />
             <Route path="/orders/channel-demands/:id" element={<ChannelDemands />} />
             <Route path="/orders" element={<OrderList />} />
-            <Route path="/orders/new" element={<RequireMutationAccess fallback="/orders"><OrderEditor /></RequireMutationAccess>} />
-            <Route path="/orders/import" element={<RequireMutationAccess fallback="/orders"><OrderImport /></RequireMutationAccess>} />
+            <Route path="/orders/new" element={<RequireMutationAccess orderEntry fallback="/orders"><OrderEditor /></RequireMutationAccess>} />
+            <Route path="/orders/import" element={<RequireMutationAccess orderEntry fallback="/orders"><OrderImport /></RequireMutationAccess>} />
+            <Route path="/orders/reminders" element={<SubscriptionReminders />} />
             <Route path="/orders/sources" element={<OrderSources />} />
             <Route path="/orders/dispatch" element={<RequireMutationAccess fallback="/orders"><IssueDispatch /></RequireMutationAccess>} />
             <Route path="/orders/:id" element={<OrderDetail />} />
-            <Route path="/orders/:id/edit" element={<RequireMutationAccess fallback="/orders"><OrderEditor /></RequireMutationAccess>} />
+            <Route path="/orders/:id/edit" element={<RequireMutationAccess orderEntry fallback="/orders"><OrderEditor /></RequireMutationAccess>} />
             <Route path="/products" element={<ProductCatalog />} />
             <Route path="/analytics" element={<Analytics />} />
+            <Route path="/operations" element={<OperatingAnalysis />} />
             <Route path="/customers" element={<CustomerList />} />
             <Route path="/contracts" element={<ContractManagement />} />
             <Route path="/finance" element={<FinanceManagement />} />

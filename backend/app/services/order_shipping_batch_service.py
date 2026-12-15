@@ -9,8 +9,8 @@
 设计要点：
 * 订单集合 = ``active`` + **非历史归档** + 有 active 纸刊明细「覆盖该期」（订阅按覆盖期、
   单期按 issue_number）。历史归档单按现有业务规则排除。
-* 批量先 ``preview`` 再 ``apply``：冲突单（人工改过的行）只报告、**不 apply、不中断**，
-  绝不自动覆盖人工修改。
+* 批量使用锁内同步计划：冲突单只报告、**不写入、不中断**，绝不自动覆盖人工修改；
+  汇总只累计实际提交成功的写入。
 * 每单独立提交（``apply`` 内部 commit）—— 已排的订单不会因后面某单失败而回滚。
 * 不建表、不加列：纯计算 + 复用现有 ``shipping_details`` 同步。
 """
@@ -32,7 +32,6 @@ from app.models import (
     PublicationSchedule,
     ShippingDetail,
     ShippingDetailSourceType,
-    ShippingDetailSyncStatus,
     User,
 )
 from app.models.order_item import FulfillmentType, PublicationFormat
@@ -46,15 +45,18 @@ from app.schemas.order import (
     ReconUnshippedRow,
     ShipBatchResult,
 )
+from app.services.order_delivery_policy import actual_shipment_quantity, has_actual_shipment
 from app.services.order_shipping_sync_service import (
     COVERAGE_BASED_FULFILLMENT_TYPES,
     _get_issue,
     _get_order,
     _is_suspended_issue,
-    apply_order_shipping_sync,
+    apply_order_shipping_sync_with_counts,
     preview_order_shipping_sync,
 )
 from app.services.operation_log_service import record_operation
+from app.services.shipping_plan import valid_shipping_plan_row
+from app.services.shipping_suspension_service import dispatchable_detail_ids
 
 _SINGLE_ISSUE_TYPES = (FulfillmentType.single_issue, FulfillmentType.makeup)
 
@@ -165,7 +167,8 @@ def apply_all_for_issue(
     code_map = _order_code_map(db, order_ids)
 
     for oid in order_ids:
-        preview = preview_order_shipping_sync(db, oid, issue_number)
+        result = apply_order_shipping_sync_with_counts(db, oid, issue_number, operator_id, skip_conflicts=True)
+        preview = result.preview
         # 汇总跳过原因（item 级；已同步无变化的不算跳过）。
         for it in preview.items:
             if it.action == "skip" and it.shipping_detail_id is None and it.reason:
@@ -184,12 +187,11 @@ def apply_all_for_issue(
             )
             continue
 
-        if preview.summary.to_create or preview.summary.to_update:
-            apply_order_shipping_sync(db, oid, issue_number, operator_id)
-            summary.rows_created += preview.summary.to_create
-            summary.rows_updated += preview.summary.to_update
+        if result.created_count or result.updated_count:
+            summary.rows_created += result.created_count
+            summary.rows_updated += result.updated_count
             summary.orders_applied += 1
-        elif preview.summary.candidates == 0:
+        elif not any(item.shipping_detail_id is not None for item in preview.items):
             summary.orders_skipped += 1
         else:
             summary.orders_unchanged += 1
@@ -244,14 +246,13 @@ def apply_all_issues_for_order(
     summary.issues_total = len(target_issues)
 
     for n in target_issues:
-        preview = preview_order_shipping_sync(db, order_id, n)
-        if preview.summary.conflicts:
+        result = apply_order_shipping_sync_with_counts(db, order_id, n, operator_id, skip_conflicts=True)
+        if result.preview.summary.conflicts:
             summary.conflict_issues.append(n)
             continue
-        if preview.summary.to_create or preview.summary.to_update:
-            apply_order_shipping_sync(db, order_id, n, operator_id)
-            summary.rows_created += preview.summary.to_create
-            summary.rows_updated += preview.summary.to_update
+        if result.created_count or result.updated_count:
+            summary.rows_created += result.created_count
+            summary.rows_updated += result.updated_count
             summary.issues_synced += 1
 
     return summary
@@ -261,13 +262,12 @@ def apply_all_issues_for_order(
 
 
 def _order_generated_rows_for_issue(db: Session, issue_number: int):
-    """This issue's non-orphaned order_generated shipping_details (= 应发清单)."""
+    """订单排发只统计订单生成明细，历史实寄另计。"""
     return (
-        db.query(ShippingDetail)
+        db.query(ShippingDetail, valid_shipping_plan_row())
         .filter(
             ShippingDetail.issue_number == issue_number,
             ShippingDetail.source_type == ShippingDetailSourceType.order_generated,
-            ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned,
         )
         .order_by(ShippingDetail.id)
         .all()
@@ -284,11 +284,13 @@ def ship_all_for_issue(
     _get_issue(db, issue_number)  # 404 if not exist
     ship_date = shipped_at or date.today()
     when = datetime.combine(ship_date, time())
-    rows = [
+    candidates = [
         r
-        for r in _order_generated_rows_for_issue(db, issue_number)
-        if r.shipped_at is None
+        for r, in_plan in _order_generated_rows_for_issue(db, issue_number)
+        if in_plan and r.status != "停发" and not has_actual_shipment(r)
     ]
+    eligible = dispatchable_detail_ids(db, [r.id for r in candidates], lock=True)
+    rows = [r for r in candidates if r.id in eligible]
     for r in rows:
         r.shipped_at = when
         if r.shipped_quantity is None:
@@ -326,17 +328,19 @@ def reconcile_issue(db: Session, issue_number: int) -> IssueReconciliation:
     rows = _order_generated_rows_for_issue(db, issue_number)
 
     planned_qty = 0
+    planned_rows = 0
     shipped_qty = 0
     shipped_rows = 0
     unshipped = []
-    for r in rows:
-        planned_qty += r.quantity or 0
-        if r.shipped_at is not None:
+    for r, in_plan in rows:
+        if in_plan:
+            planned_qty += r.quantity or 0
+            planned_rows += 1
+        actual_quantity = actual_shipment_quantity(r)
+        if r.shipped_at is not None or actual_quantity > 0:
             shipped_rows += 1
-            shipped_qty += (
-                r.shipped_quantity if r.shipped_quantity is not None else (r.quantity or 0)
-            )
-        else:
+            shipped_qty += actual_quantity
+        elif in_plan and r.status != "停发":
             unshipped.append(r)
 
     code_map = _order_code_map(
@@ -356,7 +360,7 @@ def reconcile_issue(db: Session, issue_number: int) -> IssueReconciliation:
     return IssueReconciliation(
         issue_number=issue_number,
         publish_date=issue.publish_date,
-        planned_rows=len(rows),
+        planned_rows=planned_rows,
         planned_quantity=planned_qty,
         shipped_rows=shipped_rows,
         shipped_quantity=shipped_qty,

@@ -206,6 +206,8 @@ class DriftTests(_OverviewBase):
         self.assertEqual(row.waybill_status, "需核对")
         self.assertEqual(row.actual_shipped_total, 50)
         self.assertEqual(row.pending_quantity, 10)
+        self.assertEqual(row.expected_quantity, 50)
+        self.assertEqual(row.reconciliation_pending_quantity, 0)
         self.assertEqual(row.exception_note, "确认后明细已变更")
         db.close()
 
@@ -290,7 +292,8 @@ class PublishedPeriodTests(_OverviewBase):
         db.flush()
         db.add_all([
             ReportEntry(issue_id=past.id, category="social_use", sub_category="营报传媒_读者", value=10),
-            ShippingDetail(issue_number=9002, sheet_name="test", channel="test", name="合成收件人", quantity=10),
+            ShippingDetail(issue_number=9002, sheet_name="test", channel="test", name="合成收件人", quantity=10,
+                           updated_at=past.updated_at),
             ShippingDetail(issue_number=9004, sheet_name="test", channel="test", name="未来合成收件人", quantity=20),
             ShippingDetail(issue_number=9006, sheet_name="test", channel="test", name="次年合成收件人", quantity=30),
         ])

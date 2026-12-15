@@ -4,6 +4,7 @@ import 'dayjs/locale/zh-cn'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { initialize, mswLoader } from 'msw-storybook-addon'
 import { AuthContext } from '../src/contexts/AuthContext'
+import { capabilitiesForRole } from '../src/permissions'
 import {
   DesignSystemProvider,
   type UiDensity,
@@ -64,7 +65,7 @@ const withAuth: Decorator = (Story, { parameters }) => {
     logout: () => {},
   }
   return (
-    <AuthContext.Provider value={auth}>
+    <AuthContext.Provider value={{ ...capabilitiesForRole(auth.user?.role), ...auth }}>
       <Story />
     </AuthContext.Provider>
   )
