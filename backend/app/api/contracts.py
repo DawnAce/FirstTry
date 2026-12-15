@@ -18,6 +18,7 @@ from app.database import get_db
 from app.models import ChannelDemand, ChannelSettlement, Contract, ContractStatus, Partner, User
 from app.schemas.contract import ContractCreate, ContractOut, ContractUpdate
 from app.services import attachment_service
+from app.services.operation_log_service import record_operation
 from app.upload import read_upload
 
 router = APIRouter(prefix="/api/contracts", tags=["contracts"])
@@ -39,6 +40,7 @@ def _to_out(contract: Contract) -> ContractOut:
     return ContractOut(
         id=contract.id,
         partner_id=contract.partner_id,
+        entity_code=contract.entity_code,
         partner_name=contract.partner.name if contract.partner else "",
         partner_type=contract.partner.partner_type if contract.partner else None,
         contract_no=contract.contract_no,
@@ -121,8 +123,9 @@ def create_contract(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    _require_partner(db, data.partner_id)
+    partner = _require_partner(db, data.partner_id)
     contract = Contract(**data.model_dump(), created_by=admin.id)
+    contract.entity_code = data.entity_code or partner.entity_code
     db.add(contract)
     db.commit()
     db.refresh(contract)
@@ -139,9 +142,16 @@ def update_contract(
     contract = _get_or_404(db, contract_id)
     patch = data.model_dump(exclude_unset=True)
     if "partner_id" in patch and patch["partner_id"] != contract.partner_id:
-        _require_partner(db, patch["partner_id"])
+        partner = _require_partner(db, patch["partner_id"])
+        if not patch.get("entity_code"):
+            patch["entity_code"] = partner.entity_code
+        if db.query(ChannelSettlement.id).filter_by(contract_id=contract_id).first():
+            raise HTTPException(409, "该合同已关联渠道结算，不能更换所属机构")
         if db.query(ChannelDemand.id).filter(ChannelDemand.contract_id == contract_id).first():
             raise HTTPException(409, "该合同已关联机构渠道需求，不能更换所属机构")
+    if "entity_code" in patch and patch["entity_code"] != contract.entity_code:
+        record_operation(db, user=_admin, table_name="contracts", record_id=contract.id,
+                         action="contract_entity_change", changes={"from": contract.entity_code, "to": patch["entity_code"]})
     for field, value in patch.items():
         setattr(contract, field, value)
     db.commit()

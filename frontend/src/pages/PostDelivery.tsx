@@ -1,6 +1,7 @@
 import { SOURCE_PLATFORM_OPTIONS, canonicalPlatform, sourceOptions } from '../api/salesSources';
 import { useEffect, useState } from 'react';
 import type { ComponentProps } from 'react';
+import { SLOT_STATUS_META } from './orderUtils';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -203,12 +204,6 @@ const DELIVERY_STATUS_OPTIONS: { label: string; value: DeliveryStatusFilter }[] 
   { label: '已完结', value: 'completed' },
 ];
 
-const SLOT_STATUS_META = {
-  normal: { label: '正常履约', tone: 'success' },
-  pending_replacement: { label: '待顶替', tone: 'warning' },
-  gift_kept: { label: '原读者收完', tone: 'info' },
-  replaced: { label: '已换人顶替', tone: 'neutral' },
-} as const satisfies Record<PostalSlotStatus, { label: string; tone: string }>;
 const SLOT_STATUS_OPTIONS = (Object.keys(SLOT_STATUS_META) as PostalSlotStatus[]).map((value) => ({
   value,
   label: SLOT_STATUS_META[value].label,
@@ -337,7 +332,7 @@ function ReaderImportModal({ open, onClose }: { open: boolean; onClose: () => vo
     mutationFn: () => commitPostalImport(preview!.session_id),
     onSuccess: (res) => {
       message.success(`成功导入 ${res.data.created} 条投递记录（跳过重复 ${res.data.skipped_duplicates}）`);
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
+      void invalidatePostalChangeDomain(qc);
       reset(); onClose();
     },
     onError: (err) => message.error(errText(err)),
@@ -517,7 +512,7 @@ function DeliveriesTab() {
   };
   const deleteMut = useMutation({
     mutationFn: (id: number) => deleteDelivery(id),
-    onSuccess: () => { message.success('已删除投递记录'); qc.invalidateQueries({ queryKey: ['postalDeliveries'] }); },
+    onSuccess: () => { message.success('已删除投递记录'); return invalidatePostalChangeDomain(qc); },
     onError: (e) => message.error(errText(e)),
   });
   const linkMut = useMutation({
@@ -542,8 +537,7 @@ function DeliveriesTab() {
   const bulkLinkMut = useMutation({
     mutationFn: linkExactPostalDeliveries,
     onSuccess: ({ data }) => {
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
-      qc.invalidateQueries({ queryKey: ['postalDelivery'] });
+      void invalidatePostalChangeDomain(qc);
       message.success(`已补齐 ${data.linked} 条来源订单关联${data.unresolved ? `，另有 ${data.unresolved} 条需人工核对` : ''}`);
     },
     onError: (e) => message.error(errText(e)),
@@ -848,7 +842,9 @@ type RenewalGenerationRequest = { targetMonth: string; selectedIds: number[]; co
 function RenewalsTab() {
   const now = dayjs();
   const defaultMonth = (now.month() === 0 ? now : now.add(1, 'year').startOf('year')).format('YYYY-MM');
-  const [targetMonth, setTargetMonth] = useState(defaultMonth);
+  const [params] = useSearchParams();
+  const month = params.get('target_month');
+  const [targetMonth, setTargetMonth] = useState(month && /^\d{4}-(0[1-9]|1[0-2])$/.test(month) ? month : defaultMonth);
   const [selected, setSelected] = useState<number[]>([]);
   const [review, setReview] = useState<{
     request: RenewalGenerationRequest;
@@ -907,7 +903,7 @@ function RenewalsTab() {
   const columns: TableColumnsType<PostalRenewalRow> = [
     { title: '状态', dataIndex: 'status', width: 100, render: (status) => status === 'pending'
       ? <Tag color="orange">待生成</Tag>
-      : <Tag color="red">待补关联</Tag> },
+      : <Tag color="red">待核对</Tag> },
     { title: '来源订单', key: 'order', width: 180, render: (_: unknown, row) => (
       <Space direction="vertical" size={0}>
         <Button type="link" className="postal-inline-link" onClick={() => navigate(`/orders/${row.order_id}`)}>{row.order_code || `订单 #${row.order_id}`}</Button>
@@ -932,7 +928,14 @@ function RenewalsTab() {
     { title: '建议新投递段', key: 'proposed', width: 220, render: (_: unknown, row) => (
       <Space direction="vertical" size={0}>
         <Text strong>{row.proposed_start_date} — {row.proposed_end_date}</Text>
-        <Text type="secondary" className="postal-cell-secondary">{row.product} · ¥{row.proposed_amount}</Text>
+        {row.review_reason
+          ? <Text type="danger">{row.review_reason}</Text>
+          : <Text type="secondary" className="postal-cell-secondary">{row.product} · ¥{row.proposed_amount}</Text>}
+        {row.overlap_delivery_id && (
+          <Button type="link" size="small" onClick={() => navigate(`/post-delivery/deliveries?delivery_id=${row.overlap_delivery_id}`)}>
+            查看投递段 {row.overlap_delivery_no}
+          </Button>
+        )}
         {row.has_period_mismatch && <StatusPill tone="warning">订期非整月对齐</StatusPill>}
       </Space>
     ) },
@@ -967,7 +970,7 @@ function RenewalsTab() {
       </Flex>}
       {!q.isError && (summary?.needs_link_count ?? 0) > 0 && (
         <Card size="small" className="postal-renewal-warning">
-          <Text type="danger">有 {summary?.needs_link_count} 条同源投递记录尚未正式关联，已阻止重复生成；请先“补齐现有来源关联”。</Text>
+          <Text type="danger">有 {summary?.needs_link_count} 条需核对，具体原因见建议投递段。</Text>
         </Card>
       )}
       {q.isError ? <Alert type="error" showIcon title="待续投列表加载失败" description={errText(q.error)}
@@ -1099,7 +1102,7 @@ function DeliveryFormDrawer({ open, editing, unitOpts, onClose }: {
       if (data.order_id) message.success(`${saved}，并已自动关联来源订单`);
       else if (data.external_order_no) message.warning(`${saved}；${data.link_message || '暂时无法唯一关联来源订单'}`);
       else message.success(saved);
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
+      void invalidatePostalChangeDomain(qc);
       onClose();
     },
     onError: (e) => message.error(errText(e)),
@@ -1987,7 +1990,9 @@ function AddressChangeFormModal({ open, editing, prefill, onClose }: {
               <DatePicker showTime={{ format: 'HH:mm' }} format="YYYY-MM-DD HH:mm" />
             </Form.Item>
             <Form.Item name="original_start_month" label="原起投时间（月日）"><Input placeholder="如 0101" /></Form.Item>
-            <Form.Item name="effective_start_month" label="变更后起投时间（月日）"><Input placeholder="如 0401" /></Form.Item>
+            <Form.Item name="effective_start_month" label="变更后起投日期">
+              <Input placeholder="如 0401，跨年填 2027-04-01" maxLength={10} />
+            </Form.Item>
           </div>
           <div className="complaint-form-source-note"><span aria-hidden>✓</span><span>已从投递明细带入当前名册信息；保存工单不会立即改写名册</span></div>
         </section>

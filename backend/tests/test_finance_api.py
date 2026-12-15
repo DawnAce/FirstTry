@@ -1002,3 +1002,61 @@ def test_delete_contract_blocked_by_settlement(client):
     c = client.post("/api/contracts", json={"partner_id": p["id"], "title": "合同X"}).json()
     client.post("/api/settlements", json={"partner_id": p["id"], "contract_id": c["id"], "period": "2026-Q1"})
     assert client.delete(f"/api/contracts/{c['id']}").status_code == 409
+
+
+def test_entity_profile_version_permissions_and_privacy(client):
+    endpoint = "/api/finance/entities"
+    assert {row["code"] for row in client.get(endpoint).json()} == {"press", "media"}
+    patch = {"version": 1, "bank_account": "0012345"}
+    client.set_user(OPERATOR)
+    assert client.get(endpoint).status_code == 403
+    assert client.put(endpoint + "/press", json=patch).status_code == 403
+    client.set_user(ADMIN)
+    assert client.put(endpoint + "/press", json=patch).json()["version"] == 2
+    assert client.put(endpoint + "/press", json=patch).status_code == 409
+    rows = {row["code"]: row for row in client.get(endpoint).json()}
+    assert rows["media"]["bank_account"] is None
+    assert rows["press"]["bank_account"] == "0012345"
+    from app.models import OperationLog
+    with client.session_factory() as db:
+        audit = db.query(OperationLog).filter_by(table_name="financial_entities").one()
+        assert audit.changes == {"fields": ["bank_account"], "version": 2}
+
+
+@pytest.mark.parametrize("name,code", [
+    ("北京市报刊发行局", "press"), ("北京报零", "media"), ("广州日报", "media"),
+    ("成都邮征天下信息技术有限公司", "media"), ("中通", "press"), ("合成渠道", None),
+])
+def test_partner_contract_settlement_entity_snapshot(client, name, code):
+    partner = _partner(client, name)
+    assert partner["entity_code"] == code
+    pid = partner["id"]
+    contract = client.post("/api/contracts", json={"partner_id": pid, "title": "测试合同"}).json()
+    assert contract["entity_code"] == code
+    changed = "media" if code == "press" else "press"
+    assert client.put(f"/api/partners/{pid}", json={"entity_code": changed}).status_code == 200
+    data = {"partner_id": pid, "period": "2026-Q4"}
+    assert client.post("/api/settlements", json=data).json()["entity_code"] == changed
+    historical = client.post("/api/settlements", json=dict(data, contract_id=contract["id"])).json()
+    assert historical["entity_code"] == (code or changed)
+
+
+def test_settlement_change_history_and_return_entity(client):
+    pid = client.post("/api/partners", json={"name": "广州日报", "has_return_business": True}).json()["id"]
+    s = client.post("/api/settlements", json={
+        "partner_id": pid, "amount_due": 100, "period": "2026-Q4", "paid_amount": 30,
+    }).json()
+    path = f"/api/settlements/{s['id']}"
+    change = {"expected_entity_code": "media", "entity_code": "press"}
+    assert client.put(path, json=change).status_code == 422
+    assert client.put(path, json=dict(change, entity_change_reason="核对原件")).status_code == 200
+    assert client.put(path, json=change).status_code == 409
+    history = client.get(path + "/history").json()
+    assert any(row["changes"].get("entity_change_reason") == "核对原件" for row in history)
+    assert len(client.get("/api/settlements?entity_code=press").json()) == 1
+    receipt = client.post("/api/finance/channel-returns", json={
+        "partner_id": pid, "settlement_id": s["id"], "amount": 5, "received_date": "2026-12-14",
+    }).json()
+    assert receipt["entity_code"] == "press"
+    assert client.get("/api/finance/channel-returns?entity_code=media").json()["total"] == 0
+    assert float(client.get("/api/finance/channel-returns?entity_code=press").json()["total_amount"]) == 5

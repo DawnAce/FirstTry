@@ -1,9 +1,18 @@
 """Unified order timeline assembled from order and postal audit sources."""
 
-from sqlalchemy.orm import Session
+from collections.abc import Iterator
+
+from sqlalchemy.orm import Session, lazyload, selectinload
 
 from app.models import (
+    Invoice,
+    InvoiceType,
     OrderEvent,
+    PostalDelivery,
+    ShippingDetail,
+    ShippingDetailSourceType,
+    ShippingPackage,
+    ShippingPackageAllocation,
     PostalComplaintHandlingRecord,
     PostalTicket,
     PostalTicketEventType,
@@ -94,6 +103,10 @@ def list_order_timeline(db: Session, order_id: int) -> list[dict]:
         for event in db.query(OrderEvent).filter(OrderEvent.order_id == order_id).all()
     ]
 
+    rows.extend(_shipment_records(db, order_id))
+    rows.extend(_invoice_records(db, order_id))
+    rows.extend(_postal_records(db, order_id))
+
     tickets = (
         db.query(PostalTicket)
         .filter(linked_to_order_clause(order_id))
@@ -144,3 +157,92 @@ def list_order_timeline(db: Session, order_id: int) -> list[dict]:
             )
 
     return sorted(rows, key=lambda row: (row["created_at"], row["stream_id"]), reverse=True)
+
+
+def _shipment_records(db: Session, order_id: int) -> Iterator[dict]:
+    """合寄按每条明细分摊的份数列示，老发货记录沿用原始实寄时间。"""
+    details = db.query(ShippingDetail).options(
+        lazyload("*"),
+        selectinload(ShippingDetail.packages).selectinload(ShippingPackage.allocations),
+        selectinload(ShippingDetail.package_allocations).joinedload(ShippingPackageAllocation.package),
+    ).filter(ShippingDetail.order_id == order_id)
+    for detail in details:
+        shipments = [
+            (package.id, package.shipped_at, package.tracking_no, package.quantity)
+            for package in detail.packages if not package.allocations
+        ]
+        shipments.extend(
+            (part.package.id, part.package.shipped_at, part.package.tracking_no, part.quantity)
+            for part in detail.package_allocations
+        )
+        if not shipments and detail.shipped_at:
+            quantity = detail.shipped_quantity if detail.shipped_quantity is not None else detail.quantity
+            shipments.append((None, detail.shipped_at, detail.tracking_no, quantity))
+        for package_id, shipped_at, tracking_no, quantity in shipments:
+            if quantity <= 0:
+                continue
+            makeup = detail.source_type == ShippingDetailSourceType.complaint_makeup
+            yield {
+                "id": detail.id,
+                "source": "shipment",
+                "source_id": detail.id,
+                "stream_id": f"shipment:{detail.id}:{package_id or 'legacy'}",
+                "event_type": "makeup_dispatched" if makeup else "shipment_dispatched",
+                "created_at": shipped_at,
+                "operator_id": None,
+                "payload_json": {
+                    "issue_number": detail.issue_number,
+                    "order_item_id": detail.order_item_id,
+                    "fulfillment_target_id": detail.fulfillment_target_id,
+                    "tracking_no": tracking_no,
+                    "shipped_quantity": quantity,
+                    "recipient_name": detail.actual_name or detail.name,
+                    "shipped_address": detail.actual_address or detail.address,
+                    "makeup_responsibility": detail.makeup_responsibility,
+                    "freight_exempt": detail.freight_exempt,
+                },
+            }
+
+
+def _invoice_records(db: Session, order_id: int) -> Iterator[dict]:
+    for invoice in db.query(Invoice).filter(Invoice.order_id == order_id):
+        yield {
+            "id": invoice.id,
+            "source": "invoice",
+            "source_id": invoice.id,
+            "stream_id": f"invoice:{invoice.id}",
+            "event_type": "invoice_registered" if invoice.invoice_type == InvoiceType.normal else "invoice_reversed",
+            "created_at": invoice.created_at,
+            "operator_id": invoice.created_by,
+            "payload_json": {
+                "invoice_no": invoice.invoice_no,
+                "amount": str(invoice.amount) if invoice.amount is not None else None,
+                "business_date": invoice.issued_date.isoformat() if invoice.issued_date else None,
+            },
+        }
+
+
+def _postal_records(db: Session, order_id: int) -> Iterator[dict]:
+    """展示当前投递段及顶替来源。登记日期不代表实际签收。"""
+    for delivery in db.query(PostalDelivery).filter(PostalDelivery.order_id == order_id):
+        yield {
+            "id": delivery.id,
+            "source": "postal_delivery",
+            "source_id": delivery.id,
+            "stream_id": f"postal-delivery:{delivery.id}",
+            "event_type": "postal_delivery_registered",
+            "created_at": delivery.created_at,
+            "operator_id": delivery.created_by,
+            "payload_json": {
+                "delivery_no": f"{delivery.year}-{delivery.delivery_no}",
+                "order_item_id": delivery.order_item_id,
+                "fulfillment_target_id": delivery.fulfillment_target_id,
+                "coverage_start": delivery.coverage_start_date.isoformat() if delivery.coverage_start_date else None,
+                "coverage_end": delivery.coverage_end_date.isoformat() if delivery.coverage_end_date else None,
+                "copies": delivery.copies,
+                "slot_status": delivery.slot_status,
+                "is_archived": delivery.is_archived,
+                "replaced_from_delivery_id": delivery.replaced_from_delivery_id,
+                "segment_kind": delivery.segment_kind,
+            },
+        }

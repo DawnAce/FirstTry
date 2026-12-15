@@ -9,7 +9,7 @@ from contextlib import suppress
 import json
 from datetime import date
 from decimal import Decimal
-from typing import List, Optional
+from typing import List, Literal, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -21,6 +21,9 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app.auth import get_current_user, require_admin
 from app.database import get_db
 from app.models import (
+    ChannelBillingBatch,
+    ZtoBillBatch,
+    ChannelReturnReceipt,
     ChannelSettlement,
     Contract,
     OperationLog,
@@ -36,17 +39,27 @@ from app.models import (
     SettlementType,
     User,
 )
+from app.schemas.financial_entity import EntityFilter
 from app.schemas.finance import (
     SettlementAttachmentOut,
     SettlementCreate,
+    SettlementDetailOut,
+    SettlementListOut,
     SettlementExcelPreviewOut,
     SettlementHistoryOut,
     SettlementInvoiceRegister,
     SettlementOut,
     SettlementPaymentRegister,
     SettlementUpdate,
+    SettlementVoid,
 )
-from app.services import attachment_service
+from app.services import attachment_service, settlement_ledger_service as ledger
+from app.services.channel_billing_service import billing_batch_id
+from app.services.zto_billing_query import settlement_source
+from app.services.settlement_ledger_service import (
+    log_operation as _log_operation, payment_status as _payment_status,
+    sync_legacy_status as _sync_legacy_status,
+)
 from app.services.settlement_excel_parser import (
     audit_result,
     parse_settlement_excel,
@@ -98,6 +111,7 @@ def _to_out(s: ChannelSettlement) -> SettlementOut:
     return SettlementOut(
         id=s.id,
         partner_id=s.partner_id,
+        entity_code=s.entity_code,
         partner_name=s.partner.name if s.partner else "",
         contract_id=s.contract_id,
         direction=s.direction,
@@ -144,22 +158,24 @@ def _to_out(s: ChannelSettlement) -> SettlementOut:
     )
 
 
-def _get_or_404(db: Session, settlement_id: int) -> ChannelSettlement:
-    s = (
+def _get_or_404(db: Session, settlement_id: int, *, lock: bool = False) -> ChannelSettlement:
+    query = (
         db.query(ChannelSettlement)
         .options(
             joinedload(ChannelSettlement.partner),
             selectinload(ChannelSettlement.attachments),
         )
         .filter(ChannelSettlement.id == settlement_id)
-        .first()
     )
+    if lock:
+        query = query.populate_existing().with_for_update()
+    s = query.first()
     if s is None:
         raise HTTPException(status_code=404, detail=f"结算记录 {settlement_id} 不存在")
     return s
 
 
-def _validate_refs(db: Session, partner_id: int, contract_id: Optional[int]) -> Partner:
+def _validate_refs(db: Session, partner_id: int, contract_id: Optional[int]) -> tuple[Partner, str | None]:
     partner = db.query(Partner).filter(Partner.id == partner_id).first()
     if partner is None:
         raise HTTPException(status_code=400, detail=f"合作渠道 {partner_id} 不存在")
@@ -169,21 +185,18 @@ def _validate_refs(db: Session, partner_id: int, contract_id: Optional[int]) -> 
             raise HTTPException(status_code=400, detail=f"合同 {contract_id} 不存在")
         if contract.partner_id != partner_id:
             raise HTTPException(status_code=400, detail="所选合同不属于当前合作渠道")
-    return partner
+    return partner, (contract.entity_code if contract_id is not None else None) or partner.entity_code
+
+
+def _has_return_receipt(db: Session, settlement_id: int) -> bool:
+    return db.query(ChannelReturnReceipt.id).filter(
+        ChannelReturnReceipt.settlement_id == settlement_id,
+    ).with_for_update().first() is not None
 
 
 def _system_no(party_type: SettlementPartyType, settlement_id: int) -> str:
     code = "GR" if party_type == SettlementPartyType.individual else "QD"
     return f"JS-{code}-{date.today():%Y%m}-{settlement_id:06d}"
-
-
-def _payment_status(amount_due: Optional[Decimal], paid_amount: Optional[Decimal]):
-    paid = paid_amount or Decimal("0")
-    if paid <= 0:
-        return SettlementPaymentStatus.unpaid
-    if amount_due is not None and paid >= amount_due:
-        return SettlementPaymentStatus.paid
-    return SettlementPaymentStatus.partial
 
 
 def _validate_partner_business(partner: Partner, payload: dict) -> None:
@@ -194,40 +207,10 @@ def _validate_partner_business(partner: Partner, payload: dict) -> None:
         payload["settlement_type"] = None
 
 
-def _sync_legacy_status(settlement: ChannelSettlement) -> None:
-    """兼容旧状态列；开票与收付款状态始终各自独立。"""
-    if settlement.status == SettlementStatus.archived:
-        return
-    if settlement.payment_status == SettlementPaymentStatus.paid:
-        settlement.status = SettlementStatus.paid
-    elif settlement.invoice_status == SettlementInvoiceStatus.issued:
-        settlement.status = SettlementStatus.invoiced
-    else:
-        settlement.status = SettlementStatus.pending
-
-
 def _clear_settlement_recognition(settlement: ChannelSettlement) -> None:
     settlement.recognition_source_filename = None
     settlement.recognition_parser_version = None
     settlement.recognition_result = None
-
-
-def _log_operation(
-    db: Session,
-    settlement: ChannelSettlement,
-    user: User,
-    action: str,
-    changes: Optional[dict] = None,
-) -> None:
-    db.add(OperationLog(
-        table_name="channel_settlements",
-        record_id=settlement.id,
-        record_name=settlement.system_no,
-        action=action,
-        changes=json.loads(json.dumps(changes or {}, default=str)),
-        user_id=user.id,
-        username=user.username,
-    ))
 
 
 def _validate_business(payload: dict, *, allow_legacy_period: bool = True) -> dict:
@@ -255,11 +238,17 @@ def _validate_business(payload: dict, *, allow_legacy_period: bool = True) -> di
         raise HTTPException(status_code=400, detail="填写退报扣款时必须选择退报周期")
     if gross is not None:
         payload["amount_due"] = gross - deduction
+    # 兼容旧版单据和手工累计额，先核对数据库分位精度，避免正额落库后变为零。
+    for key in ("gross_amount", "return_deduction_amount", "amount_due", "paid_amount"):
+        amount = payload.get(key)
+        if amount is not None and (
+            abs(amount) >= Decimal("10000000000") or amount != amount.quantize(Decimal("0.01"))
+        ):
+            raise HTTPException(422, "请核对结算金额，整数部分最多十位，精确到分")
 
-    quantity = payload.get("invoice_quantity")
-    unit_price = payload.get("invoice_unit_price")
-    if quantity is not None and unit_price is not None:
-        payload["invoice_amount"] = quantity * unit_price
+    estimate = ledger.invoice_line_amount(payload.get("invoice_quantity"), payload.get("invoice_unit_price"))
+    if estimate is not None:
+        payload["invoice_amount"] = estimate
     payload["payment_status"] = _payment_status(
         payload.get("amount_due"), payload.get("paid_amount")
     )
@@ -270,8 +259,10 @@ def _validate_business(payload: dict, *, allow_legacy_period: bool = True) -> di
 
 
 def _new_settlement(data: SettlementCreate, db: Session, admin: User) -> ChannelSettlement:
-    partner = _validate_refs(db, data.partner_id, data.contract_id)
+    partner, default_entity = _validate_refs(db, data.partner_id, data.contract_id)
     payload = _normalize_strings(data.model_dump())
+    ledger.validate_initial_payment(payload)
+    payload["entity_code"] = data.entity_code or default_entity
     if not payload.get("external_no") and payload.get("settlement_no"):
         payload["external_no"] = payload["settlement_no"]
     payload = _validate_business(payload)
@@ -283,9 +274,11 @@ def _new_settlement(data: SettlementCreate, db: Session, admin: User) -> Channel
         "invoice_type": partner.default_invoice_type,
         "invoice_item_name": partner.default_invoice_content,
         "invoice_unit": partner.default_invoice_unit,
-        "invoice_unit_price": partner.default_invoice_unit_price,
         "invoice_tax_rate": partner.default_tax_rate,
     }
+    # 显式留空可能是多种单价，只有未提供该字段时才取渠道默认值。
+    if "invoice_unit_price" not in data.model_fields_set:
+        defaults["invoice_unit_price"] = partner.default_invoice_unit_price
     for field, value in defaults.items():
         if payload.get(field) is None:
             payload[field] = value
@@ -298,7 +291,9 @@ def _new_settlement(data: SettlementCreate, db: Session, admin: User) -> Channel
     db.add(settlement)
     db.flush()
     settlement.system_no = _system_no(settlement.party_type, settlement.id)
-    _log_operation(db, settlement, admin, "create", {"system_no": settlement.system_no})
+    _log_operation(db, settlement, admin, "create", {"system_no": settlement.system_no, "entity_code": settlement.entity_code})
+    if settlement.paid_amount:
+        ledger.record_legacy_payment(db, settlement, admin)
     return settlement
 
 
@@ -322,8 +317,17 @@ async def preview_settlement_excel(
     return parse_settlement_excel(content, filename)
 
 
-@router.get("", response_model=List[SettlementOut])
+def _listed(s: ChannelSettlement, month: str | None, cbj_id: int | None) -> SettlementListOut:
+    result = SettlementListOut.model_validate(_to_out(s))
+    if month:
+        result.zto_month = month
+        result.zto_publication = "cbj" if s.id == cbj_id else "bs"
+    return result
+
+
+@router.get("", response_model=List[SettlementListOut])
 def list_settlements(
+    entity_code: EntityFilter | None = None,
     partner_id: Optional[int] = None,
     direction: Optional[SettlementDirection] = None,
     party_type: Optional[SettlementPartyType] = None,
@@ -337,10 +341,18 @@ def list_settlements(
     db: Session = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
-    query = db.query(ChannelSettlement).options(
+    """筛选结算单，关联中通月结的应付单同时返回账期和开票刊别。"""
+    query = db.query(ChannelSettlement, ZtoBillBatch.month, ZtoBillBatch.cbj_settlement_id).outerjoin(
+        ZtoBillBatch, or_(
+            ZtoBillBatch.cbj_settlement_id == ChannelSettlement.id,
+            ZtoBillBatch.bs_settlement_id == ChannelSettlement.id,
+        ),
+    ).options(
         joinedload(ChannelSettlement.partner),
         selectinload(ChannelSettlement.attachments),
     )
+    if entity_code:
+        query = query.filter(ChannelSettlement.entity_code == (None if entity_code == "pending" else entity_code))
     if partner_id is not None:
         query = query.filter(ChannelSettlement.partner_id == partner_id)
     if direction is not None:
@@ -373,13 +385,13 @@ def list_settlements(
         ChannelSettlement.period.desc(),
         ChannelSettlement.id.desc(),
     ).all()
-    return [_to_out(s) for s in rows]
+    return [_listed(s, month, cbj_id) for s, month, cbj_id in rows]
 
 
 @router.post("", response_model=SettlementOut, status_code=201)
 def create_settlement(
     data: SettlementCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
     settlement = _new_settlement(data, db, admin)
@@ -392,7 +404,7 @@ async def create_settlement_with_attachments(
     categories_json: str = Form("[]"),
     primary_attachment_index: Optional[int] = Form(default=None),
     files: Optional[List[UploadFile]] = File(default=None),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
     try:
@@ -447,6 +459,7 @@ async def create_settlement_with_attachments(
             )
             db.add(attachment)
             if category == SettlementAttachmentCategory.invoice:
+                ledger.guard_invoice_upload(settlement)
                 settlement.invoice_received = True
                 settlement.invoice_status = SettlementInvoiceStatus.issued
                 _sync_legacy_status(settlement)
@@ -463,23 +476,25 @@ async def create_settlement_with_attachments(
                 "category": category.value,
                 "is_primary": attachment.is_primary,
             })
-        return _commit_created(db, settlement)
+        db.commit()
     except Exception:
         with suppress(Exception):
             db.rollback()
         for stored_path in stored_paths:
             attachment_service.delete_file(stored_path)
         raise
+    db.refresh(settlement)
+    return _to_out(settlement)
 
 
 @router.put("/{settlement_id}", response_model=SettlementOut)
 def update_settlement(
     settlement_id: int,
     data: SettlementUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
-    s = _get_or_404(db, settlement_id)
+    s = _get_or_404(db, settlement_id, lock=True)
     patch = _normalize_strings(data.model_dump(exclude_unset=True))
     if "party_type" in patch and patch["party_type"] != s.party_type:
         raise HTTPException(status_code=400, detail="结算对象类型生成编号后不可修改")
@@ -487,13 +502,38 @@ def update_settlement(
         patch["external_no"] = patch["settlement_no"]
     new_partner = patch.get("partner_id", s.partner_id)
     new_contract = patch.get("contract_id", s.contract_id)
-    partner = _validate_refs(db, new_partner, new_contract)
-    sales_mode_payload = {
-        "settlement_type": patch.get("settlement_type", s.settlement_type)
-    }
-    _validate_partner_business(partner, sales_mode_payload)
-    if partner.sales_mode_policy == SalesModePolicy.not_applicable:
-        patch["settlement_type"] = None
+    if new_partner != s.partner_id and _has_return_receipt(db, settlement_id):
+        raise HTTPException(409, "该结算单已关联退报款实收，不能更换合作机构")
+    partner, default_entity = _validate_refs(db, new_partner, new_contract)
+    reason = (patch.pop("entity_change_reason", None) or "").strip()
+    expected = patch.pop("expected_entity_code", None)
+    if "expected_entity_code" in data.model_fields_set and expected != s.entity_code:
+        raise HTTPException(409, "主体已更新，请刷新结算记录后重试")
+    batch_id = billing_batch_id(db, settlement_id)
+    zto_source = settlement_source(db, settlement_id, lock=True)
+    if zto_source and patch.get("entity_code", s.entity_code) != "press":
+        raise HTTPException(409, "中通两刊运费统一归报社，不能更换主体")
+    initial_payment = ledger.guard_update(db, s, patch, linked=batch_id is not None or zto_source is not None)
+    # 主体显式选为原值也应优先于新合同和机构的默认值。
+    if (new_partner, new_contract) != (s.partner_id, s.contract_id) and not patch.get("entity_code"):
+        patch["entity_code"] = default_entity
+    patch = {field: value for field, value in patch.items() if value != getattr(s, field)}
+    audit = {}
+    if s.period and "period" not in patch and not s.settlement_start_date and patch.get("settlement_start_date"):
+        audit["period"] = s.period
+    if "entity_code" in patch:
+        if not patch["entity_code"]:
+            raise HTTPException(422, "请指定结算主体")
+        if batch_id and patch["entity_code"] != "media":
+            batch = db.get(ChannelBillingBatch, batch_id, with_for_update=True)
+            if batch.category == "guangzhou":
+                raise HTTPException(422, "广州日报报款与上摊服务费均由营报传媒结算")
+        if (batch_id or s.paid_amount or s.invoice_received or s.invoice_status == SettlementInvoiceStatus.issued) and not reason:
+            raise HTTPException(422, "已收付款或开票的结算单调整主体必须填写原因")
+        audit.update(previous_entity_code=s.entity_code, entity_change_reason=reason)
+    if "partner_id" in patch or "settlement_type" in patch:
+        patch.setdefault("settlement_type", s.settlement_type)
+        _validate_partner_business(partner, patch)
     merged = {
         field: patch.get(field, getattr(s, field))
         for field in (
@@ -511,30 +551,25 @@ def update_settlement(
             "paid_amount",
         )
     }
+    invoice_basis_changed = "invoice_quantity" in patch or "invoice_unit_price" in patch
+    if invoice_basis_changed:
+        merged["invoice_amount"] = None
     _validate_business(merged)
     patch["payment_status"] = merged["payment_status"]
-    if "gross_amount" in patch or "return_deduction_amount" in patch:
+    if "gross_amount" in patch or "return_deduction_amount" in patch or "amount_due" in patch:
         patch["amount_due"] = (
             merged["gross_amount"] - (merged["return_deduction_amount"] or Decimal("0"))
             if merged["gross_amount"] is not None
-            else None
+            else patch.get("amount_due")
         )
-    if "invoice_quantity" in patch or "invoice_unit_price" in patch:
-        patch["invoice_amount"] = (
-            merged["invoice_quantity"] * merged["invoice_unit_price"]
-            if merged["invoice_quantity"] is not None
-            and merged["invoice_unit_price"] is not None
-            else None
-        )
-    if patch.get("invoice_received"):
-        patch["invoice_status"] = SettlementInvoiceStatus.issued
-        patch["status"] = SettlementStatus.invoiced
-    elif patch.get("invoice_received") is False:
-        patch["invoice_status"] = SettlementInvoiceStatus.unissued
+    if invoice_basis_changed:
+        patch["invoice_amount"] = merged["invoice_amount"]
     for field, value in patch.items():
         setattr(s, field, value)
+    if initial_payment:
+        ledger.record_legacy_payment(db, s, admin)
     _sync_legacy_status(s)
-    _log_operation(db, s, admin, "update", patch)
+    _log_operation(db, s, admin, "update", {**patch, **audit})
     try:
         db.commit()
     except IntegrityError:
@@ -547,13 +582,21 @@ def update_settlement(
 @router.delete("/{settlement_id}", status_code=204)
 def delete_settlement(
     settlement_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     _admin: User = Depends(require_admin),
 ):
-    s = _get_or_404(db, settlement_id)
+    s = _get_or_404(db, settlement_id, lock=True)
+    if settlement_source(db, settlement_id, lock=True):
+        raise HTTPException(409, "结算单已关联中通月结，不能删除")
+    if billing_batch_id(db, settlement_id) is not None:
+        raise HTTPException(409, "该结算单已关联渠道结算批次，不能删除")
+    if _has_return_receipt(db, settlement_id):
+        raise HTTPException(409, "该结算单已关联退报款实收，不能删除")
+    ledger.guard_delete(db, s, _admin)
     stored_paths = {item.path for item in s.attachments}
     if s.attachment_path:
         stored_paths.add(s.attachment_path)
+    _log_operation(db, s, _admin, "delete", {"entity_code": s.entity_code, "amount_due": s.amount_due})
     db.delete(s)
     db.commit()
     for stored_path in stored_paths:
@@ -581,6 +624,8 @@ async def _store_attachment(
     is_primary: bool = False,
 ) -> None:
     filename = _validate_filename(file)
+    if category == SettlementAttachmentCategory.invoice:
+        ledger.guard_invoice_upload(settlement)
     content = await read_upload(file, label="附件")
     digest = attachment_service.sha256_hex(content)
     duplicate = db.query(SettlementAttachment).filter(
@@ -670,10 +715,10 @@ async def upload_typed_attachment(
     category: SettlementAttachmentCategory = SettlementAttachmentCategory.other,
     is_primary: bool = False,
     file: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
-    s = _get_or_404(db, settlement_id)
+    s = _get_or_404(db, settlement_id, lock=True)
     await _store_attachment(
         settlement=s, category=category, file=file, admin=admin, db=db,
         is_primary=is_primary,
@@ -703,10 +748,11 @@ def download_typed_attachment(
 def delete_typed_attachment(
     settlement_id: int,
     attachment_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
-    s = _get_or_404(db, settlement_id)
+    s = _get_or_404(db, settlement_id, lock=True)
+    ledger.guard_attachment(db, settlement_id, attachment_id)
     attachment = _get_attachment_or_404(db, settlement_id, attachment_id)
     old_path = attachment.path
     was_primary = attachment.is_primary
@@ -732,13 +778,16 @@ def update_typed_attachment(
     attachment_id: int,
     category: Optional[SettlementAttachmentCategory] = None,
     is_primary: Optional[bool] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
-    s = _get_or_404(db, settlement_id)
+    s = _get_or_404(db, settlement_id, lock=True)
+    ledger.guard_attachment(db, settlement_id, attachment_id)
     attachment = _get_attachment_or_404(db, settlement_id, attachment_id)
     old_category = attachment.category
     new_category = category or old_category
+    if new_category == SettlementAttachmentCategory.invoice and old_category != new_category:
+        ledger.guard_invoice_upload(s)
     if is_primary is True and new_category != SettlementAttachmentCategory.settlement_sheet:
         raise HTTPException(status_code=400, detail="只有结算单附件可设为主结算单")
     attachment.category = new_category
@@ -796,61 +845,81 @@ def update_typed_attachment(
 def register_settlement_invoice(
     settlement_id: int,
     data: SettlementInvoiceRegister,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
-):
-    s = _get_or_404(db, settlement_id)
-    has_invoice_file = db.query(SettlementAttachment.id).filter(
-        SettlementAttachment.settlement_id == settlement_id,
-        SettlementAttachment.category == SettlementAttachmentCategory.invoice,
-    ).first()
-    if has_invoice_file is None:
-        raise HTTPException(status_code=400, detail="登记开票前必须先上传发票文件")
-    payload = data.model_dump()
-    note = payload.pop("notes", None)
-    if payload.get("invoice_amount") is None:
-        quantity = payload.get("invoice_quantity")
-        unit_price = payload.get("invoice_unit_price")
-        if quantity is not None and unit_price is not None:
-            payload["invoice_amount"] = quantity * unit_price
-    for field, value in payload.items():
-        setattr(s, field, value)
-    s.invoice_received = True
-    s.invoice_status = SettlementInvoiceStatus.issued
-    _sync_legacy_status(s)
-    _log_operation(db, s, admin, "invoice_register", {**payload, "notes": note})
-    db.commit()
-    db.refresh(s)
-    return _to_out(s)
+) -> SettlementOut:
+    """兼容已上传发票的旧客户端，复用逐笔登记规则。"""
+    settlement = _get_or_404(db, settlement_id, lock=True)
+    ledger.register(db, settlement, data, admin)
+    return _to_out(settlement)
 
 
 @router.post("/{settlement_id}/payment", response_model=SettlementOut)
 def register_settlement_payment(
     settlement_id: int,
     data: SettlementPaymentRegister,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
-):
-    s = _get_or_404(db, settlement_id)
-    previous = s.paid_amount or Decimal("0")
-    total = previous + data.amount
-    if s.amount_due is not None and total > s.amount_due:
-        raise HTTPException(status_code=400, detail="本次金额加累计已结金额不能超过应结金额")
-    s.paid_amount = total
-    s.paid_date = data.paid_date
-    s.on_time = data.on_time
-    s.payment_status = _payment_status(s.amount_due, total)
-    _sync_legacy_status(s)
-    _log_operation(db, s, admin, "payment_register", {
-        "amount": data.amount,
-        "paid_amount": total,
-        "paid_date": data.paid_date,
-        "on_time": data.on_time,
-        "notes": data.notes,
-    })
-    db.commit()
-    db.refresh(s)
-    return _to_out(s)
+) -> SettlementOut:
+    """旧版 JSON 收付款入口，同样生成独立流水。"""
+    settlement = _get_or_404(db, settlement_id, lock=True)
+    ledger.register(db, settlement, data, admin)
+    return _to_out(settlement)
+
+
+def _detail(db: Session, settlement: ChannelSettlement) -> SettlementDetailOut:
+    source = settlement_source(db, settlement.id)
+    return SettlementDetailOut(
+        **_listed(settlement, *(source or (None, None))).model_dump(),
+        ledger=ledger.entries(db, settlement.id),
+        billing_batch_id=billing_batch_id(db, settlement.id),
+    )
+
+
+@router.get("/{settlement_id:int}", response_model=SettlementDetailOut)
+def get_settlement(
+    settlement_id: int, db: Session = Depends(get_db), _user: User = Depends(get_current_user),
+) -> SettlementDetailOut:
+    """返回原单、附件、来源批次和全部历史流水。"""
+    return _detail(db, _get_or_404(db, settlement_id))
+
+
+@router.post("/{settlement_id}/ledger/{kind}", response_model=SettlementDetailOut)
+async def register_ledger_entry(
+    settlement_id: int,
+    kind: Literal["invoice", "payment"],
+    payload_json: str = Form(...),
+    file: UploadFile | None = File(None),
+    db: Session = Depends(get_db, use_cache=False),
+    admin: User = Depends(require_admin),
+) -> SettlementDetailOut:
+    """原子写入发票或收付款流水与文件；更正同时作废原记录。"""
+    model = SettlementPaymentRegister if kind == "payment" else SettlementInvoiceRegister
+    try:
+        data = model.model_validate_json(payload_json)
+    except ValueError as exc:
+        raise HTTPException(422, "请核对金额精度、日期、编号及更正原因") from exc
+    if not data.request_id:
+        raise HTTPException(422, "请提供请求编号")
+    voucher = None
+    if file:
+        filename = _validate_filename(file)
+        content = await read_upload(file, label="票款凭证")
+        voucher = ledger.Voucher(filename, file.content_type, content, attachment_service.sha256_hex(content))
+    settlement = _get_or_404(db, settlement_id, lock=True)
+    ledger.register(db, settlement, data, admin, voucher)
+    return _detail(db, settlement)
+
+
+@router.post("/{settlement_id}/ledger/{entry_id}/void", response_model=SettlementDetailOut)
+def void_ledger_entry(
+    settlement_id: int, entry_id: int, data: SettlementVoid,
+    db: Session = Depends(get_db, use_cache=False), admin: User = Depends(require_admin),
+) -> SettlementDetailOut:
+    """作废指定流水，保留原凭证与原因，重算单据状态。"""
+    settlement = _get_or_404(db, settlement_id, lock=True)
+    ledger.void_entry(db, settlement, entry_id, data.reason, admin)
+    return _detail(db, settlement)
 
 
 @router.get("/{settlement_id}/history", response_model=List[SettlementHistoryOut])
@@ -871,10 +940,10 @@ def settlement_history(
 async def upload_attachment(
     settlement_id: int,
     file: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
-    s = _get_or_404(db, settlement_id)
+    s = _get_or_404(db, settlement_id, lock=True)
     await _store_attachment(
         settlement=s,
         category=SettlementAttachmentCategory.other,
@@ -913,10 +982,11 @@ def download_attachment(
 @router.delete("/{settlement_id}/attachment", response_model=SettlementOut)
 def delete_attachment(
     settlement_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ):
-    s = _get_or_404(db, settlement_id)
+    s = _get_or_404(db, settlement_id, lock=True)
+    ledger.guard_attachment(db, settlement_id)
     paths = {item.path for item in s.attachments}
     if s.attachment_path:
         paths.add(s.attachment_path)

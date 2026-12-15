@@ -500,7 +500,7 @@ class ReportShippingChainTests(unittest.TestCase):
         self.assertEqual(snapshot.delta, 0)
         self.assertEqual(snapshot.is_match, True)
 
-    def test_viewer_export_does_not_write_audit_state(self):
+    def test_read_only_report_export_does_not_write_audit_state(self):
         db = self.SessionLocal()
         issue = Issue(issue_number=3006, publish_date=date(2026, 6, 29), status=IssueStatus.confirmed)
         db.add(issue)
@@ -511,11 +511,11 @@ class ReportShippingChainTests(unittest.TestCase):
         ])
         db.commit()
 
-        response = export_report(issue.id, db=db, user=_viewer_user())
-
-        self.assertIn("spreadsheetml.sheet", response.media_type)
+        for user in (_viewer_user(), User(id=3, username="operator", role=UserRole.operator)):
+            response = export_report(issue.id, db=db, user=user)
+            self.assertIn("spreadsheetml.sheet", response.media_type)
         self.assertEqual(db.query(IssueAuditSnapshot).filter_by(issue_id=issue.id).count(), 0)
-        self.assertEqual(db.query(OperationLog).filter_by(username="viewer").count(), 0)
+        self.assertEqual(db.query(OperationLog).count(), 0)
 
     def test_report_export_header_includes_annual_sequence_label(self):
         db = self.SessionLocal()

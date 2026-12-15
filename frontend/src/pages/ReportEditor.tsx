@@ -254,7 +254,7 @@ export default function ReportEditor() {
     ? parsedIssueId : 0;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { isAdmin, canMutate } = useAuth();
+  const { isAdmin, canMutate, canExportSensitive } = useAuth();
   const [saving, setSaving] = useState(false);
   const [flushingDraft, setFlushingDraft] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
@@ -1191,6 +1191,7 @@ export default function ReportEditor() {
             {isConfirmed && isAdmin && (
               <Button danger icon={<UndoOutlined />} onClick={() => setRevokeModalVisible(true)}>作废</Button>
             )}
+            {!isDraft && <Button onClick={() => navigate(`/circulation/${numericIssueId}`)}>发行核对</Button>}
             <Button icon={<DownloadOutlined />} onClick={handleExport}>导出</Button>
             {canMutate && isConfirmed && (
               <IssueDeleteConfirmButton
@@ -1581,9 +1582,9 @@ export default function ReportEditor() {
                                   <div className="report-editor-source-card-head">
                                     <button
                                       type="button"
-                                      disabled={!document.file_available}
+                                      disabled={!canExportSensitive || !document.file_available}
                                       onClick={() => { void handleSourceDownload(document.id, document.original_filename); }}
-                                      title={document.file_available ? `下载 ${document.original_filename}` : '归档文件不存在，请联系管理员'}
+                                      title={!canExportSensitive ? '原件由管理员下载' : document.file_available ? `下载 ${document.original_filename}` : '归档文件不存在，请联系管理员'}
                                     >
                                       <FileSearchOutlined />
                                       <span>
@@ -1674,7 +1675,12 @@ export default function ReportEditor() {
               </div>
               <div className="report-editor-trace-grid">
                 <div><small>确认时快照</small><span>报数中通：{formatCount(confirmationSummary.confirmed_report_total)} 份</span><span>发货明细：{formatCount(confirmationSummary.confirmed_shipping_total)} 份</span><span>差值：{formatCount(confirmationSummary.confirmed_delta)} 份</span></div>
-                <div><small>当前中通明细</small><span>当前发货明细：{formatCount(confirmationSummary.current_shipping_total)} 份</span><span>相对报数差值：{formatCount(confirmationSummary.current_delta)} 份</span><span>{confirmationSummary.has_shipping_drift ? '当前数量已偏离确认快照' : '当前数量与确认快照一致'}</span></div>
+                <div>
+                  <small>当前中通明细</small>
+                  <span>计划总数：{shippingCheck ? formatCount(shippingCheck.shipping_total) : '—'} 份</span>
+                  <span>停发后应发：{formatCount(confirmationSummary.current_shipping_total)} 份</span>
+                  <span>{confirmationSummary.has_shipping_drift ? '计划总数已偏离确认快照' : '计划总数与确认快照一致'}</span>
+                </div>
               </div>
             </section>
           )}

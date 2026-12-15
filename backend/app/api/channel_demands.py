@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 
-from app.auth import get_current_user, require_mutation_permission
+from app.auth import get_current_user, require_admin, require_mutation_permission
 from app.database import get_db
 from app.models import ChannelDemand, ChannelDemandAttachment, User
 from app.schemas.channel_demand import (
@@ -133,8 +133,9 @@ async def upload_attachment(demand_id: int, version: int = Form(...), file: Uplo
     return service.output(service.get_demand(db, demand_id))
 
 
-@router.get('/{demand_id}/attachments/{attachment_id}/download')
+@router.get('/{demand_id}/attachments/{attachment_id}/download', dependencies=[Depends(require_admin)])
 def download(demand_id: int, attachment_id: int, db: Session = Depends(get_db)):
+    """管理员下载渠道需求原件。"""
     doc = service.get_demand(db, demand_id)
     attachment = next((a for a in doc.attachments if a.id == attachment_id), None)
     if attachment is None:

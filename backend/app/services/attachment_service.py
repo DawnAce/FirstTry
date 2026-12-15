@@ -54,7 +54,13 @@ def store_file(category: str, filename: str, content: bytes) -> str:
     cat_dir = UPLOAD_ROOT / safe_category
     cat_dir.mkdir(parents=True, exist_ok=True)
     stored_file = cat_dir / _safe_filename(filename)
-    stored_file.write_bytes(content)
+    try:
+        if stored_file.write_bytes(content) != len(content):
+            raise OSError("附件未写入完整")
+    except OSError:
+        with suppress(OSError):
+            stored_file.unlink(missing_ok=True)
+        raise
     return stored_file.relative_to(UPLOAD_ROOT.parent).as_posix()
 
 

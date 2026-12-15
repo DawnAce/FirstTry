@@ -3,6 +3,7 @@ from io import BytesIO
 
 from openpyxl import Workbook
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -15,6 +16,7 @@ from app.models import (
     IssueStatus,
     PublicationSchedule,
     ShippingDetail,
+    ShippingDetailSyncStatus,
     ShippingDeferral,
     ShippingFulfillmentAdjustment,
     ShippingPackage,
@@ -585,6 +587,66 @@ def test_preview_marks_shipping_detail_rows_as_missing_tracking_without_counting
     assert all(row.match_status == "invalid" for row in batch.rows)
     assert all(row.match_reason == "缺少运单号" for row in batch.rows)
     assert {row.recipient_name for row in batch.rows} == {"张三", "李四", "王五", "赵六"}
+
+
+def test_waybill_preview_excludes_orphans_and_confirmation_rechecks_live_matches():
+    db = _db()
+    user = User(username="stage-plan", password_hash="x", role=UserRole.admin)
+    issue = Issue(issue_number=2638, publish_date=date(2026, 1, 26), status=IssueStatus.confirmed)
+    identity = dict(issue_number=2638, sheet_name="每周", channel="个人订阅", name="张三",
+                    phone="13800000000", address="北京市测试路1号", quantity=3)
+    current = ShippingDetail(**identity)
+    orphan = ShippingDetail(**identity, sync_status=ShippingDetailSyncStatus.orphaned)
+    db.add_all([user, issue, current, orphan])
+    db.commit()
+    preview = preview_import(db, issue.id, "合成.xlsx", _workbook_bytes(), user)
+    assert preview.expected_quantity == preview.matched_quantity == 3
+    assert {row.shipping_detail_id for row in preview.rows if row.shipping_detail_id} == {current.id}
+    current.sync_status = ShippingDetailSyncStatus.orphaned
+    db.commit()
+    with pytest.raises(HTTPException) as error:
+        confirm_import(db, preview.id, user)
+    assert error.value.status_code == 409
+    assert db.query(ShippingPackage).count() == 0
+    assert preview.status == WaybillImportStatus.previewed.value
+    db.close()
+
+
+def test_waybill_batch_and_summary_keep_historical_shipments_and_legacy_adjustments():
+    db = _db()
+    user = User(username="stage-reconciliation", password_hash="x", role=UserRole.admin)
+    issue = Issue(issue_number=2638, publish_date=date(2026, 1, 26), status=IssueStatus.confirmed)
+    current = ShippingDetail(
+        issue_number=2638, sheet_name="每周", channel="个人订阅", name="张三",
+        phone="13800000000", address="北京市测试路1号", quantity=3,
+    )
+    historical = ShippingDetail(
+        issue_number=2638, sheet_name="每周", channel="个人订阅", name="已失效",
+        quantity=5, shipped_quantity=1, sync_status=ShippingDetailSyncStatus.orphaned,
+    )
+    db.add_all([user, issue, current, historical])
+    db.flush()
+    db.add_all([
+        IssueAuditSnapshot(
+            issue_id=issue.id, snapshot_type="confirm", report_total=4, shipping_total=4,
+            delta=0, is_match=True,
+        ),
+        ShippingFulfillmentAdjustment(
+            issue_id=issue.id, issue_number=issue.issue_number, quantity=1,
+            reason="历史期级调整", created_by=user.id,
+        ),
+    ])
+    db.commit()
+
+    preview = preview_import(db, issue.id, "合成.xlsx", _workbook_bytes(), user)
+    assert preview.matched_quantity == 3
+    assert (preview.pending_quantity, preview.extra_quantity) == (0, 1)
+    confirmed = confirm_import(db, preview.id, user)
+    summary = fulfillment_summary(db, issue.id)
+    assert summary.handled_quantity == 5
+    assert confirmed.pending_quantity == summary.pending_quantity == 0
+    assert confirmed.extra_quantity == summary.extra_quantity == 1
+    db.close()
 
 
 def test_preview_confirm_keeps_one_copy_pending_and_supports_multiple_packages():

@@ -30,6 +30,7 @@ export const businessCenters: BusinessCenter[] = [
     path: '/business/planning',
     modules: [
       { key: 'print', title: '印数管理', description: '管理各期印刷数量与调整记录', icon: '🖨️', path: '/print', matches: ['/print', '/report', '/history', '/templates'] },
+      { key: 'circulation', title: '本期发行工作台', description: '核对印数、渠道交付、发行分类和两地库存', icon: '📰', path: '/circulation', matches: ['/circulation'] },
       { key: 'schedule', title: '刊期表管理', description: '维护出版日期、期号与发行安排', icon: '🗓️', path: '/schedule', matches: ['/schedule'] },
     ],
   },
@@ -67,7 +68,7 @@ export const businessCenters: BusinessCenter[] = [
     path: '/business/finance',
     modules: [
       { key: 'contracts', title: '合同管理', description: '管理合同签订与执行', icon: '📄', path: '/contracts', matches: ['/contracts'] },
-      { key: 'finance', title: '财务管理', description: '处理收款、开票与结算', icon: '💰', path: '/finance', matches: ['/finance'] },
+      { key: 'finance', title: '财务管理', description: '按主体核对应收应付、开票与渠道结算', icon: '💰', path: '/finance?tab=overview', matches: ['/finance'] },
     ],
   },
   {
@@ -78,6 +79,7 @@ export const businessCenters: BusinessCenter[] = [
     color: '#e04e73',
     path: '/business/analytics',
     modules: [
+      { key: 'operations', title: '成本及经营分析', description: '按刊期、月和年核对发行量、已核实成本与渠道收支', icon: '📈', path: '/operations', matches: ['/operations'] },
       { key: 'campaigns', title: '活动订单统计', description: '查看活动、期数与回款统计', icon: '📊', path: '/analytics', matches: ['/analytics'] },
     ],
   },

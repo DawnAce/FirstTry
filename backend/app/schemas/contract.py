@@ -10,6 +10,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from app.models.financial_entity import EntityCode
 from app.models.contract import ContractStatus
 from app.models.partner import PartnerType, SalesModePolicy
 
@@ -18,6 +19,7 @@ from app.models.partner import PartnerType, SalesModePolicy
 # 合作渠道 Partner
 # --------------------------------------------------------------------------- #
 class PartnerBase(BaseModel):
+    entity_code: EntityCode | None = None
     name: str = Field(min_length=1, max_length=128)
     partner_type: PartnerType = PartnerType.other
     contact_person: Optional[str] = Field(default=None, max_length=64)
@@ -42,6 +44,7 @@ class PartnerCreate(PartnerBase):
 
 
 class PartnerUpdate(BaseModel):
+    entity_code: EntityCode | None = None
     name: Optional[str] = Field(default=None, min_length=1, max_length=128)
     partner_type: Optional[PartnerType] = None
     contact_person: Optional[str] = Field(default=None, max_length=64)
@@ -73,6 +76,7 @@ class PartnerOut(PartnerBase):
 # 渠道合同 Contract
 # --------------------------------------------------------------------------- #
 class ContractBase(BaseModel):
+    entity_code: EntityCode | None = None
     partner_id: int
     contract_no: Optional[str] = Field(default=None, max_length=128)
     title: str = Field(min_length=1, max_length=255)
@@ -90,6 +94,7 @@ class ContractCreate(ContractBase):
 
 
 class ContractUpdate(BaseModel):
+    entity_code: EntityCode | None = None
     partner_id: Optional[int] = None
     contract_no: Optional[str] = Field(default=None, max_length=128)
     title: Optional[str] = Field(default=None, min_length=1, max_length=255)

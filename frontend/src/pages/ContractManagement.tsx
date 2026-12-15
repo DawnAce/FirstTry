@@ -1,3 +1,6 @@
+import { invalidateSettlementDomain } from '../api/invalidation';
+import type { EntityCode } from '../api/financialEntities';
+import { entityOptions, entityLabel } from '../utils/displayDictionary';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -120,6 +123,7 @@ function partnerTypeTag(t: PartnerType | null | undefined) {
 // 合作渠道 Tab
 // =========================================================================== //
 interface PartnerFormValues {
+  entity_code?: EntityCode;
   name: string;
   partner_type: PartnerType;
   sales_mode_policy: SalesModePolicy;
@@ -156,6 +160,7 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
     onSuccess: () => {
       message.success(editing ? '渠道已更新' : '渠道已新增');
       queryClient.invalidateQueries({ queryKey: partnerQueryKeys.all });
+      void invalidateSettlementDomain(queryClient);
       setModalOpen(false);
       setEditing(null);
     },
@@ -167,6 +172,7 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
     onSuccess: () => {
       message.success('已删除');
       queryClient.invalidateQueries({ queryKey: partnerQueryKeys.all });
+      void invalidateSettlementDomain(queryClient);
     },
     onError: (err) => message.error(getApiErrorMessage(err, '删除失败')),
   });
@@ -182,6 +188,7 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
     form.resetFields();
     form.setFieldsValue({
       name: p.name,
+      entity_code: p.entity_code ?? undefined,
       partner_type: p.partner_type,
       sales_mode_policy: p.sales_mode_policy ?? 'not_applicable',
       contact_person: p.contact_person ?? undefined,
@@ -203,6 +210,7 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
   };
 
   const columns: TableColumnsType<Partner> = [
+    { title: '默认我方主体', dataIndex: 'entity_code', width: 118, render: entityLabel },
     { title: '渠道名称', dataIndex: 'name', key: 'name', render: (v) => <Text strong>{v}</Text> },
     { title: '类型', dataIndex: 'partner_type', key: 'partner_type', width: 90, render: (v: PartnerType) => partnerTypeTag(v) },
     { title: '销售模式', dataIndex: 'sales_mode_policy', key: 'sales_mode_policy', width: 100, render: (v?: SalesModePolicy) => SALES_MODE_POLICY_LABELS[v ?? 'not_applicable'] },
@@ -307,8 +315,11 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
           <Form.Item name="settlement_account" label="结算账户 / 开户信息">
             <Input placeholder="给财务渠道结算用（可空）" />
           </Form.Item>
+          <Form.Item name="entity_code" label="默认我方主体">
+            <Select options={entityOptions} placeholder="新建时按已知渠道名称匹配" />
+          </Form.Item>
           <Divider titlePlacement="start" plain>开票档案（结算时自动带出）</Divider>
-          <Space style={{ display: 'flex' }} align="start">
+          <Space style={{ display: 'flex' }} align="start" wrap>
             <Form.Item name="invoice_title" label="发票抬头" style={{ width: 330 }}>
               <Input />
             </Form.Item>
@@ -361,6 +372,7 @@ function PartnersPanel({ isAdmin }: { isAdmin: boolean }) {
 // 合同 Tab
 // =========================================================================== //
 interface ContractFormValues {
+  entity_code?: EntityCode;
   partner_id: number;
   title: string;
   contract_no?: string;
@@ -377,6 +389,7 @@ function buildContractPayload(v: ContractFormValues): ContractPayload {
   const fmt = (d?: Dayjs | null) => (d ? d.format('YYYY-MM-DD') : null);
   return {
     partner_id: v.partner_id,
+    entity_code: v.entity_code,
     title: v.title,
     contract_no: v.contract_no || null,
     sign_year: v.sign_year ?? null,
@@ -407,7 +420,9 @@ function ContractsPanel({ isAdmin }: { isAdmin: boolean }) {
     queryFn: async () => (await listContracts(filters)).data,
   });
 
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: contractQueryKeys.all });
+  const invalidate = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: contractQueryKeys.all }), invalidateSettlementDomain(queryClient),
+  ]);
 
   const saveMutation = useMutation({
     mutationFn: async (values: ContractFormValues) => {
@@ -452,6 +467,7 @@ function ContractsPanel({ isAdmin }: { isAdmin: boolean }) {
     form.resetFields();
     form.setFieldsValue({
       partner_id: c.partner_id,
+      entity_code: c.entity_code ?? undefined,
       title: c.title,
       contract_no: c.contract_no ?? undefined,
       sign_year: c.sign_year ?? undefined,
@@ -481,6 +497,7 @@ function ContractsPanel({ isAdmin }: { isAdmin: boolean }) {
         <Space size={4}>{row.partner_name}{partnerTypeTag(row.partner_type)}</Space>
       ),
     },
+    { title: '我方主体', dataIndex: 'entity_code', width: 105, render: entityLabel },
     { title: '签署年度', dataIndex: 'sign_year', key: 'sign_year', width: 90, render: (v) => v ?? <Text type="secondary">—</Text> },
     {
       title: '有效期', key: 'period', width: 200,
@@ -593,7 +610,11 @@ function ContractsPanel({ isAdmin }: { isAdmin: boolean }) {
       >
         <Form<ContractFormValues> form={form} layout="vertical" onFinish={(v) => saveMutation.mutate(v)}>
           <Form.Item name="partner_id" label="合作渠道" rules={[{ required: true, message: '请选择合作渠道' }]}>
-            <Select options={partnerOptions} placeholder="选择渠道（在「合作渠道」页维护）" showSearch optionFilterProp="label" />
+            <Select options={partnerOptions} placeholder="选择渠道（在「合作渠道」页维护）" showSearch optionFilterProp="label"
+              onChange={id => form.setFieldValue('entity_code', partnersQuery.data?.find(p => p.id === id)?.entity_code)} />
+          </Form.Item>
+          <Form.Item name="entity_code" label="我方签约主体">
+            <Select options={entityOptions} placeholder="沿用合作渠道的默认主体" />
           </Form.Item>
           <Form.Item name="title" label="合同标题" rules={[{ required: true, message: '请填写合同标题' }]}>
             <Input placeholder="如：2026 年度中通物流配送合作合同" />

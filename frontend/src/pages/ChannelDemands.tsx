@@ -161,7 +161,7 @@ const toFormValues = (demand: Demand): FormValues => ({ ...demand, received_date
 function DemandEditor({ initial, options }: { initial?: Demand; options: DemandOptions }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { canMutate } = useAuth();
+  const { canMutate, canExportSensitive } = useAuth();
   const [doc, setDoc] = useState(initial);
   const [form] = Form.useForm<FormValues>();
   const [lines, setLines] = useState<DemandLine[]>(initial?.lines ?? []);
@@ -262,19 +262,35 @@ function DemandEditor({ initial, options }: { initial?: Demand; options: DemandO
       <p className="channel-demand-muted">固定订阅也按正式刊期展开；可分年补入跨年需求。空值保留为待确认，明确不订记录为零。北京邮发数量请按现有本市／外埠及损失分摊口径核对。</p>
       <Table rowKey={lineKey} columns={lineColumns} dataSource={lines} pagination={lines.length > 20 ? { pageSize: 20 } : false} scroll={{ x: 640 }} locale={{ emptyText: <Empty description="请先选择机构，再从正式刊期展开需求" /> }} />
       </Card>
-      <Card title="3 · 交付安排"><div className="channel-demand-fields"><Form.Item name="transport" label="实际运输方式"><Select disabled={!!readonly || busy || !!partner?.chengdu} options={[{ value: 'pending', label: '交付待配置' }, { value: 'zto', label: '中通寄送' }, { value: 'channel', label: '渠道交付' }]} /></Form.Item>{transport === 'zto' && <><Form.Item name="recipient_name" label="收件人"><Input maxLength={128} /></Form.Item><Form.Item name="recipient_phone" label="联系电话"><Input maxLength={64} /></Form.Item><Form.Item name="recipient_address" label="收件地址"><Input maxLength={500} /></Form.Item></>}</div><Alert type="info" title={partner?.chengdu ? '成都每期中通寄送，运费由报社承担，不计入成都货款。本阶段保存安排，尚不生成发货计划。' : '交付待配置也可归档需求；本阶段保存安排，尚不生成发货计划。'} /></Card>
+      <Card title="3 · 交付安排"><div className="channel-demand-fields"><Form.Item name="transport" label="实际运输方式"><Select disabled={!!readonly || busy || !!partner?.chengdu} options={[{ value: 'pending', label: '交付待配置' }, { value: 'zto', label: '中通寄送' }, { value: 'channel', label: '渠道交付' }]} /></Form.Item>{transport === 'zto' && <><Form.Item name="recipient_name" label="收件人"><Input maxLength={128} /></Form.Item><Form.Item name="recipient_phone" label="联系电话"><Input maxLength={64} /></Form.Item><Form.Item name="recipient_address" label="收件地址"><Input maxLength={500} /></Form.Item></>}</div><Alert type="info" title={partner?.chengdu ? '成都每期由中通寄送，报社承担运费。填写完整收件信息后，可在本期发行工作台预览排发。' : '可先归档待配置的需求。请按报数去向核对交付方式。'} /></Card>
       <Card title="4 · 原始凭证与人工核对">
         {!readonly && <Upload accept=".pdf,.png,.jpg,.jpeg" showUploadList={false} disabled={!doc || busy || dirty} beforeUpload={file => { setError(null); upload.mutate(file); return false; }}><Button loading={upload.isPending} disabled={!doc || busy || dirty}>上传并识别凭证</Button></Upload>}
         <p className="channel-demand-muted">先保存草稿再上传。原件和识别建议始终保留；请对照原件修改上方正式刊期明细，识别建议不会直接写入数量。</p>
-        {doc?.attachments.map(a => <div key={a.id} className="channel-demand-attachment"><Space wrap><Button type="link" onClick={() => void download(a.id, a.filename)}>{a.filename}</Button><StatusPill tone={a.reviewed_version === doc.version ? 'success' : 'warning'}>{a.reviewed_version === doc.version ? '已随当前版本核对' : '待人工核对'}</StatusPill></Space><details><summary>查看识别建议与原文</summary>{a.extraction?.warnings?.map((w, i) => <p key={i}>{w}</p>)}<pre>{JSON.stringify(a.extraction?.suggestions ?? [], null, 2)}</pre><p>{a.extraction?.raw_text || '未提取到文字，请下载原件核对。'}</p></details></div>)}
+        {doc?.attachments.map(a => <div key={a.id} className="channel-demand-attachment">
+          <Space wrap>
+            {canExportSensitive
+              ? <Button type="link" disabled={false} onClick={() => void download(a.id, a.filename)}>{a.filename}</Button>
+              : <span>{a.filename}</span>}
+            <StatusPill tone={a.reviewed_version === doc.version ? 'success' : 'warning'}>{a.reviewed_version === doc.version ? '已随当前版本核对' : '待人工核对'}</StatusPill>
+          </Space>
+          <details>
+            <summary>查看识别建议与原文</summary>
+            {a.extraction?.warnings?.map((w, i) => <p key={i}>{w}</p>)}
+            <pre>{JSON.stringify(a.extraction?.suggestions ?? [], null, 2)}</pre>
+            <p>{a.extraction?.raw_text || '未提取到文字，请管理员核对原件。'}</p>
+          </details>
+        </div>)}
       </Card>
       <Card title="5 · 价格依据与备注">{type === 'order' ? <Form.Item name="pricing_mode" label="计价依据"><Select options={[{ value: 'unpriced', label: '暂未定价，后续核对' }, ...(partner?.chengdu ? [{ value: 'chengdu_annual', label: '成都年度折算：240 ÷ 正式年度期数 × 48%' }] : [])]} /></Form.Item> : <Alert type="info" title="渠道报数不填写销售金额。" />}<Form.Item name="notes" label="备注"><Input.TextArea rows={3} maxLength={2000} /></Form.Item></Card>
     </Form></main>
     <aside><Card title="本单摘要"><Descriptions column={1} items={[{ key: 'quantity', label: '已核对数量', children: `${summary.quantity.toLocaleString()} 份` }, { key: 'pending', label: '待确认', children: `${summary.pending} 项` }, { key: 'none', label: '明确不订', children: `${summary.none} 项` }, { key: 'type', label: '单据类型', children: kindLabel[type ?? 'order'] }]} />{doc?.pricing ? Object.values(doc.pricing).map(p => <p key={p.year}>已保存依据 · {p.year}年：240 ÷ {p.issue_count} × 48% = <strong>{formatMoney(p.unit_price)}／份</strong>（单价先取分）</p>) : <p className="channel-demand-muted">{type === 'report' ? '不形成销售应收。' : '尚无已保存价格，金额待核对。'}</p>}{doc?.estimated_amount != null && type === 'order' && <p>已保存已核对部分预计货款：<strong>{formatMoney(doc.estimated_amount)}</strong><small className="channel-demand-muted">不含报社自付运费，不作为已确认应收。</small></p>}{dirty && <StatusPill tone="warning">有未保存修改</StatusPill>}</Card>
-      <Card title="确认后的流向"><p><strong>印数</strong> · 对应期数中预览差异后采用，已锁定印数受保护。</p><p><strong>交付</strong> · 安排已留存；排发衔接将在下一阶段提供。</p><p><strong>财务</strong> · 价格仅供核对，当前不生成应收、收款或发票。</p></Card>
+      <Card title="确认后的流向"><p><strong>印数</strong> · 对应期数中预览差异后采用，已锁定印数受保护。</p><p><strong>交付</strong> · 报数确认后，按期进入发行工作台核对交付。</p><p><strong>财务</strong> · 价格仅供核对，当前不生成应收、收款或发票。</p></Card>
       {!readonly && <Space orientation="vertical" className="channel-demand-actions"><Button block loading={save.isPending} disabled={busy} onClick={() => { if (!lines.length) { setError('请先从正式刊期表展开至少一期明细'); return; } setError(null); save.mutate(); }}>保存草稿</Button><Button block type="primary" disabled={!doc || busy || dirty || !lines.some(l => l.review_status !== 'pending')} onClick={showPreview}>核对并确认需求</Button><small className="channel-demand-muted">保存后核对当前版本。待定条目会保留，并阻断对应刊期的印数采用。</small></Space>}
     </aside></div>
-    {doc && <Card title="按期追溯"><Table<DemandTrace> rowKey="line_id" loading={trace.isLoading} dataSource={trace.data ?? []} scroll={{ x: 650 }} columns={[{ title: '刊期', render: (_, r) => r.issue_id ? <Link to={`/report/${r.issue_id}`}>第{r.issue_number}期</Link> : `第${r.issue_number}期（尚未创建印数）` }, { title: '分项', dataIndex: 'sub_category' }, { title: '印数采用数量', render: (_, r) => r.adopted_quantity === null ? '尚未采用' : <span>{r.adopted_quantity} 份 · 来源 <Link to={`/orders/channel-demands/${r.adopted_demand_id ?? doc.id}`}>#{r.adopted_demand_id ?? doc.id}</Link> · v{r.adopted_version}</span> }, { title: '印数状态', render: (_, r) => ({ draft: '草稿', confirmed: '已锁定', exported: '已导出', not_created: '尚未创建' })[r.print_status] ?? r.print_status }]} />{trace.isError && <Alert type="error" title="追溯记录加载失败" description={getApiErrorMessage(trace.error, '追溯记录加载失败')} action={<Button loading={trace.isFetching} onClick={() => void trace.refetch()}>重试</Button>} />}</Card>}
+    {doc && <Card title="按期追溯"><Table<DemandTrace> rowKey="line_id" loading={trace.isLoading} dataSource={trace.data ?? []} scroll={{ x: 650 }} columns={[{ title: '刊期', render: (_, r) => r.issue_id ? <Link to={`/report/${r.issue_id}`}>第{r.issue_number}期</Link> : `第${r.issue_number}期（尚未创建印数）` }, { title: '分项', dataIndex: 'sub_category' }, { title: '印数采用数量', render: (_, r) => r.adopted_quantity === null ? '尚未采用' : <span>{r.adopted_quantity} 份 · 来源 <Link to={`/orders/channel-demands/${r.adopted_demand_id ?? doc.id}`}>#{r.adopted_demand_id ?? doc.id}</Link> · v{r.adopted_version}</span> }, { title: '印数状态', render: (_, r) => ({ draft: '草稿', confirmed: '已锁定', exported: '已导出', not_created: '尚未创建' })[r.print_status] ?? r.print_status },
+      { title: '实际交付', render: (_, r) => r.issue_id && r.adopted_quantity !== null
+        ? <Link to={`/circulation/${r.issue_id}?tab=channels`}>核对交付</Link> : '—' },
+    ]} />{trace.isError && <Alert type="error" title="追溯记录加载失败" description={getApiErrorMessage(trace.error, '追溯记录加载失败')} action={<Button loading={trace.isFetching} onClick={() => void trace.refetch()}>重试</Button>} />}</Card>}
     <Modal title="核对当前需求版本" open={!!preview} onCancel={() => { if (!confirm.isPending) { setPreview(null); setReviewed(false); } }} onOk={() => confirm.mutate()} confirmLoading={confirm.isPending} okButtonProps={{ disabled: !reviewed }} cancelButtonProps={{ disabled: confirm.isPending }} okText="确认已核对需求" destroyOnHidden>
       <p>{preview?.display_name} · v{preview?.version} · 已核对 {summary.quantity} 份，{summary.pending} 项待确认。</p><Alert type={summary.pending ? 'warning' : 'info'} title={summary.pending ? '待定行继续保留，对应刊期暂不能采用印数。' : '确认后请在印数管理中预览并采用。'} /><p>本次不会生成发货计划或财务应收。</p><Checkbox checked={reviewed} onChange={e => setReviewed(e.target.checked)}>我已对照原件核对当前刊期、分项、数量及计价依据；待定项已明确保留。</Checkbox>{error && <Alert type="error" title={error} />}
     </Modal>

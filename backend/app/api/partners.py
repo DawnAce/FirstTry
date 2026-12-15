@@ -21,9 +21,11 @@ from app.models import (
     Partner,
     PostalComplaint,
     PostalDelivery,
+    ZtoBillBatch,
     User,
 )
 from app.schemas.contract import PartnerCreate, PartnerOut, PartnerUpdate
+from app.services.financial_entity_service import partner_entity
 from app.services.operation_log_service import record_operation
 
 router = APIRouter(prefix="/api/partners", tags=["partners"])
@@ -56,6 +58,7 @@ def create_partner(
     if db.query(Partner).filter(Partner.name == data.name).first() is not None:
         raise HTTPException(status_code=409, detail=f"合作渠道「{data.name}」已存在")
     partner = Partner(**data.model_dump())
+    partner.entity_code = data.entity_code or partner_entity(data.name)
     db.add(partner)
     db.commit()
     db.refresh(partner)
@@ -78,6 +81,9 @@ def update_partner(
     if new_name is not None and new_name != partner.name:
         if db.query(Partner).filter(Partner.name == new_name).first() is not None:
             raise HTTPException(status_code=409, detail=f"合作渠道「{new_name}」已存在")
+    if "entity_code" in patch and patch["entity_code"] != partner.entity_code:
+        record_operation(db, user=admin, table_name="partners", record_id=partner.id,
+                         action="partner_entity_change", changes={"from": partner.entity_code, "to": patch["entity_code"]})
     if "has_return_business" in patch and patch["has_return_business"] != partner.has_return_business:
         record_operation(db, user=admin, table_name="partners", record_id=partner.id,
                          action="partner_return_business_change", changes={"has_return_business": patch["has_return_business"]})
@@ -124,6 +130,8 @@ def delete_partner(
     )
     demand_count = db.query(ChannelDemand).filter(ChannelDemand.partner_id == partner_id).count()
     receipt_count = db.query(ChannelReturnReceipt.id).filter(ChannelReturnReceipt.partner_id == partner_id).count()
+    if db.query(ZtoBillBatch.id).filter_by(partner_id=partner_id).with_for_update().first():
+        raise HTTPException(409, "该渠道已关联中通月度账单，不能删除")
     if contract_count or settlement_count or target_count or delivery_count or complaint_count or demand_count or receipt_count:
         parts = []
         if receipt_count:

@@ -111,6 +111,15 @@ def test_commit_response_needs_no_database_reads_after_success(env, order_count)
     assert db.query(Order).count() == order_count
 
 
+def test_imported_bonus_months_remain_available_for_circulation(env):
+    client, db, _ = env
+    data = preview(client, [('PROMO', NATIVE, 195, '卖家已发货')],
+                   settings={'zto_start_month': '2026-03', 'bonus_months': 2})
+    assert data['rows'][0]['items'][0]['coverage_end_date'] == '2026-10-31'
+    assert commit(client, data).status_code == 200
+    assert '促销赠期2个月' in db.query(Order).one().items[0].notes
+
+
 def test_native_zto_has_no_review_and_fee_transfer_must_be_confirmed(env):
     client, db, _ = env
     data = preview(client, [('NATIVE', NATIVE, 195, '卖家已发货'), ('TRANSFER', POSTAL + '\n' + FEE, 150, '卖家已发货')])
@@ -313,7 +322,7 @@ def test_review_permissions_owner_and_expired_session(env, monkeypatch):
     from app import order_import_cache
     client, _, user = env
     data = preview(client, [('SUB', POSTAL, 120, '卖家已发货')])
-    user.role = UserRole.operator
+    user.role = UserRole.viewer
     assert review(client, data, 'SUB', 'status', value='paid').status_code == 403
     user.role = UserRole.admin
     client.app.dependency_overrides[get_current_user] = lambda: User(id=999, username='synthetic-other', role=UserRole.admin)
@@ -322,6 +331,39 @@ def test_review_permissions_owner_and_expired_session(env, monkeypatch):
     client.app.dependency_overrides[get_current_user] = lambda: user
     monkeypatch.setattr(order_import_cache, '_TTL_SECONDS', 0)
     assert review(client, data, 'SUB', 'status', value='paid').status_code == 400
+
+
+def test_operator_import_can_review_new_orders_but_not_replace_source_history(env):
+    client, db, user = env
+    user.role = UserRole.operator
+    db.commit()
+    data = preview(client, [('SUB', POSTAL, 120, '合成未知状态')])
+    result = review(client, data, 'SUB', 'status', value='paid')
+    assert result.status_code == 200, result.text
+    assert commit(client, result.json()).status_code == 200
+    assert db.query(Order).one().paid_amount == Decimal('120')
+    assert db.query(Order).one().entity_code == "press"
+    changes = preview(client, [('SUB', POSTAL, 120, '卖家已发货'), ('NEW', POSTAL, 120, '卖家已发货')])
+    assert changes['counts']['source_update'] == 1
+    assert commit(client, changes, confirmed_source_updates=['SUB']).status_code == 403
+    assert db.query(Order).count() == 1
+    assert db.query(OrderSourceVersion).count() == 1
+    user.role = UserRole.admin
+    db.commit()
+    assert commit(client, changes, confirmed_source_updates=['SUB']).status_code == 200
+    assert db.query(Order).count() == 2
+
+
+def test_operator_cannot_apply_fee_links_even_from_an_earlier_admin_draft(env):
+    client, db, user = env
+    data = preview(client, [('SUB', POSTAL, 120, '卖家已发货'), ('FEE', FEE, 30, '卖家已发货')])
+    candidate = fee_candidates(client, data)[0]
+    saved = save_fee(client, data, candidate).json()
+    user.role = UserRole.operator
+    db.commit()
+    assert save_fee(client, saved, candidate).status_code == 403
+    assert commit(client, saved).status_code == 403
+    assert db.query(Order).count() == db.query(OrderSource).count() == 0
 
 
 def test_product_config_change_blocks_stale_draft(env):

@@ -11,7 +11,7 @@ const TS = '2026-06-01T00:00:00Z'
 const invoiceOrders = {
   rows: [
     {
-      order_id: 1, order_code: 'CBJ-2026-0001', payer_name: '北京某公司', order_date: '2026-06-01',
+      entity_code: 'press', order_id: 1, order_code: 'CBJ-2026-0001', payer_name: '北京某公司', order_date: '2026-06-01',
       total_amount: '360.00', refunded_amount: '0.00', invoice_required: true,
       invoice_title: '北京某公司', invoice_tax_no: '91110000XXXXXX',
       invoice_recipient_email: 'billing@example.com', invoices: [],
@@ -19,7 +19,7 @@ const invoiceOrders = {
       invoice_state: 'pending', needs_red_reversal: false, order_voided: false,
     },
     {
-      order_id: 2, order_code: 'CBJ-2026-0002', payer_name: '上海某单位', order_date: '2026-05-20',
+      entity_code: 'media', order_id: 2, order_code: 'CBJ-2026-0002', payer_name: '上海某单位', order_date: '2026-05-20',
       total_amount: '240.00', refunded_amount: '60.00', invoice_required: true,
       invoice_title: '上海某单位', invoice_tax_no: null, invoice_recipient_email: null,
       normal_invoiced_amount: '240.00', remaining_invoice_amount: '0.00',
@@ -41,6 +41,7 @@ const partners = [
 ]
 const configuredPartners = partners.map((partner, index) => ({
   ...partner,
+  entity_code: 'press',
   sales_mode_policy: index === 1 ? 'required' : 'not_applicable',
 }))
 
@@ -70,12 +71,20 @@ const adminAuth = { user: { id: 1, username: 'admin', role: 'admin' }, isAdmin: 
 const operatorAuth = { user: { id: 2, username: 'op', role: 'operator' }, isAdmin: false, isLoggedIn: true, setAuth: () => {}, logout: () => {} }
 
 const dataHandlers = [
+  http.get('/api/finance/entities', () => HttpResponse.json([
+    { code: 'press', name: '《中国经营报》社有限公司', version: 1 },
+    { code: 'media', name: '北京营报传媒文化发展有限责任公司', version: 1 },
+  ])),
   http.get('/api/invoices/orders', () => HttpResponse.json(invoiceOrders)),
   http.get('/api/invoices/:invoiceId/attachment', () => new HttpResponse(
     '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="100%" height="100%" fill="#fff"/><text x="50%" y="50%" text-anchor="middle" font-size="32">电子发票预览</text></svg>',
     { headers: { 'Content-Type': 'image/svg+xml' } },
   )),
   http.get('/api/settlements', () => HttpResponse.json(settlements)),
+  http.get('/api/settlements/:settlementId', ({ params }) => HttpResponse.json({
+    ...settlements.find(row => row.id === Number(params.settlementId)),
+    entity_code: 'press', billing_batch_id: 7, ledger: [],
+  })),
   http.get('/api/settlements/:settlementId/history', () => HttpResponse.json([
     { id: 1, action: 'create', changes: {}, username: 'admin', created_at: TS },
   ])),
@@ -110,6 +119,21 @@ export const Loaded: Story = {
     await expect(await canvas.findByText('CBJ-2026-0001')).toBeVisible()
     expect((await canvas.findAllByRole('button', { name: /登记发票/ })).length).toBe(1)
     await expect(await canvas.findByText('待开 ¥360.00')).toBeVisible()
+  },
+}
+
+export const EntityProfiles: Story = {
+  name: '我方主体档案 · 暗色紧凑',
+  globals: { theme: 'dark', density: 'compact' },
+  parameters: { auth: adminAuth, msw: { handlers: dataHandlers } },
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole('tab', { name: '我方主体' }))
+    await expect(await canvas.findByText('《中国经营报》社有限公司')).toBeVisible()
+    await expect(await canvas.findByText('北京营报传媒文化发展有限责任公司')).toBeVisible()
+    await userEvent.click((await canvas.findAllByRole('button', { name: '编辑资料' }))[0])
+    const dialog = await within(document.body).findByRole('dialog')
+    await waitFor(() => expect(within(dialog).getByLabelText('银行账号')).toBeVisible())
+    await userEvent.keyboard('{Escape}')
   },
 }
 
@@ -311,5 +335,178 @@ export const Loading: Story = {
         http.get('/api/partners', () => HttpResponse.json(configuredPartners)),
       ],
     },
+  },
+}
+
+const linkedSettlement = reactRouterParameters({
+  location: { path: '/finance', searchParams: { tab: 'settlements', settlement_id: '2' } },
+  routing: { path: '/finance' },
+})
+
+export const PendingInvoice: Story = {
+  name: '待开票定位至首张发票',
+  parameters: {
+    auth: adminAuth, msw: { handlers: dataHandlers },
+    reactRouter: reactRouterParameters({
+      location: { path: '/finance', searchParams: { tab: 'invoices', invoice_order_id: '1' } },
+      routing: { path: '/finance' },
+    }),
+  },
+  play: async ({ canvasElement, userEvent }) => {
+    const body = within(canvasElement.ownerDocument.body)
+    const record = await body.findByRole('dialog')
+    await userEvent.click(await within(record).findByRole('button', { name: '登记发票' }))
+    await waitFor(() => expect(body.getByDisplayValue('billing@example.com')).toBeVisible())
+  },
+}
+
+export const SettlementReadonly: Story = {
+  name: '结算来源和操作员只读视图',
+  parameters: { auth: operatorAuth, reactRouter: linkedSettlement, msw: { handlers: dataHandlers } },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body)
+    await expect(await page.findByRole('link', { name: /查看结算来源/ })).toHaveAttribute('href', '/finance?tab=billing&batch_id=7')
+    await expect(page.queryByRole('button', { name: '登记收款' })).not.toBeInTheDocument()
+    await expect(page.queryByRole('button', { name: '登记我方开票' })).not.toBeInTheDocument()
+  },
+}
+
+export const ZtoSettlementSource: Story = {
+  name: '从报社应付追溯中通月账',
+  parameters: {
+    auth: operatorAuth,
+    reactRouter: reactRouterParameters({
+      location: { path: '/finance', searchParams: { tab: 'settlements', settlement_id: '1' } },
+      routing: { path: '/finance' },
+    }),
+    msw: { handlers: [
+      http.get('/api/settlements/1', () => HttpResponse.json({
+        ...settlements[0], settlement_start_date: '2026-03-01', entity_code: 'press', zto_month: '2026-03', zto_publication: 'bs',
+        billing_batch_id: null, ledger: [],
+      })),
+      http.get('/api/zto-billing/2026-03', () => HttpResponse.json({
+        partners: [{ id: 1, name: '中通' }], batch: null, total: 0, rows: [], weights: [], existing: [],
+      })),
+      ...dataHandlers,
+    ] },
+  },
+  play: async ({ canvasElement, userEvent }) => {
+    const body = within(canvasElement.ownerDocument.body)
+    const link = await body.findByRole('link', { name: /2026-03 中通月结 · 商学院/ })
+    await expect(link).toHaveAttribute('href', '/finance?tab=zto-billing&month=2026-03')
+    await userEvent.click(link)
+    await expect(await body.findByDisplayValue('2026-03')).toBeVisible()
+    await expect(body.getByRole('tab', { name: '中通月结' })).toHaveAttribute('aria-selected', 'true')
+    await expect(body.queryByRole('button', { name: '上传中通账单' })).not.toBeInTheDocument()
+  },
+}
+
+export const SettlementPosting: Story = {
+  name: '收款凭证一次提交与冲突核对',
+  parameters: {
+    auth: adminAuth, reactRouter: linkedSettlement,
+    msw: { handlers: [
+      http.post('/api/settlements/2/ledger/payment', async ({ request }) => {
+        const data = await request.formData()
+        const payload = JSON.parse(String(data.get('payload_json')))
+        if (!payload.request_id || payload.amount !== 643.5 || payload.reference !== 'TEST-7'
+          || payload.expected_entity_code !== 'press' || (data.get('file') as File)?.name !== 'sample.pdf') {
+          return HttpResponse.json({ detail: '流水与凭证不完整' }, { status: 422 })
+        }
+        return HttpResponse.json({ detail: '另一位管理员已登记，请核对余额' }, { status: 409 })
+      }),
+      ...dataHandlers,
+    ] },
+  },
+  play: async ({ canvasElement, userEvent }) => {
+    const page = within(canvasElement.ownerDocument.body)
+    await userEvent.click(await page.findByRole('button', { name: '登记收款' }))
+    const dialog = (await page.findByLabelText('收付款流水号')).closest<HTMLElement>('[role=dialog]')!
+    await userEvent.type(await within(dialog).findByLabelText('收付款流水号'), 'TEST-7')
+    await userEvent.upload(dialog.querySelector<HTMLInputElement>('input[type=file]')!, new File(['sample'], 'sample.pdf', { type: 'application/pdf' }))
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认保存' }))
+    await waitFor(() => expect(within(dialog).getByText('另一位管理员已登记，请核对余额')).toBeVisible())
+    await expect(within(dialog).getByText('sample.pdf')).toBeVisible()
+  },
+}
+
+const ledgerEntry = {
+  id: 41, kind: 'payment', legacy: true, amount: '120.00', entity_code: 'press',
+  event_date: '2026-06-18', reference: 'TEST-REF', created_by: 1, created_at: TS,
+}
+
+export const SettlementAdjustment: Story = {
+  name: '历史到账流水更正与作废',
+  parameters: {
+    auth: adminAuth, reactRouter: linkedSettlement,
+    msw: { handlers: [
+      http.get('/api/settlements/2', () => HttpResponse.json({
+        ...settlements[1], entity_code: 'press', paid_amount: '120.00', ledger: [ledgerEntry], billing_batch_id: 7,
+      })),
+      http.post('/api/settlements/2/ledger/41/void', async ({ request }) => {
+        const body = await request.json() as { reason: string }
+        return HttpResponse.json({ detail: body.reason === '重复入账' ? '流水已更正，请重新核对' : '请填写原因' }, { status: 409 })
+      }),
+      ...dataHandlers,
+    ] },
+  },
+  play: async ({ canvasElement, userEvent }) => {
+    const page = within(canvasElement.ownerDocument.body)
+    await expect(await page.findByText('历史结转')).toBeVisible()
+    await userEvent.click(page.getByRole('button', { name: /更\s*正/ }))
+    const edit = (await page.findByLabelText('更正原因')).closest<HTMLElement>('[role=dialog]')!
+    await waitFor(() => expect(within(edit).getByDisplayValue('TEST-REF')).toBeVisible())
+    await userEvent.click(within(edit).getByRole('button', { name: /取\s*消/ }))
+    await userEvent.click(page.getByRole('button', { name: /作\s*废/ }))
+    const dialog = (await page.findByLabelText('作废原因')).closest<HTMLElement>('[role=dialog]')!
+    await userEvent.type(within(dialog).getByLabelText('作废原因'), '重复入账')
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认作废' }))
+    await waitFor(() => expect(within(dialog).getByText('流水已更正，请重新核对')).toBeVisible())
+  },
+}
+
+let bookedInvoice = false
+
+function invoiceDetail() {
+  const initial = { ...settlements[1], entity_code: 'press', billing_batch_id: 7 }
+  if (!bookedInvoice) return { ...initial, ledger: [] }
+  return {
+    ...initial, invoice_no: 'SAMPLE-41', invoice_status: 'issued', invoice_date: '2026-06-18',
+    ledger: [{ ...ledgerEntry, kind: 'invoice', legacy: false, amount: '643.50', reference: 'SAMPLE-41', attachment_id: 4 }],
+    attachments: [{ id: 4, filename: 'example.pdf', category: 'invoice' }],
+  }
+}
+
+export const InvoiceBeforePayment: Story = {
+  name: '先票后款与原始凭证',
+  beforeEach: () => { bookedInvoice = false },
+  parameters: {
+    auth: adminAuth, reactRouter: linkedSettlement,
+    msw: { handlers: [
+      http.get('/api/settlements/2', () => HttpResponse.json(invoiceDetail())),
+      http.post('/api/settlements/2/ledger/invoice', async ({ request }) => {
+        const data = await request.formData()
+        const body = JSON.parse(String(data.get('payload_json')))
+        if (body.invoice_no !== 'SAMPLE-41' || body.invoice_amount !== 643.5 || body.invoice_quantity !== 234
+          || body.invoice_unit_price !== 2.75 || (data.get('file') as File)?.name !== 'example.pdf') {
+          return HttpResponse.json({ detail: '发票凭证不完整' }, { status: 422 })
+        }
+        bookedInvoice = true
+        return HttpResponse.json(invoiceDetail())
+      }),
+      ...dataHandlers,
+    ] },
+  },
+  play: async ({ canvasElement, userEvent }) => {
+    const page = within(canvasElement.ownerDocument.body)
+    await userEvent.click(await page.findByRole('button', { name: '登记我方开票' }))
+    const number = await page.findByLabelText('发票号')
+    const dialog = number.closest<HTMLElement>('[role=dialog]')!
+    await userEvent.type(number, 'SAMPLE-41')
+    await userEvent.upload(dialog.querySelector<HTMLInputElement>('input[type=file]')!, new File(['sample'], 'example.pdf', { type: 'application/pdf' }))
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认保存' }))
+    await waitFor(() => expect(page.getByRole('button', { name: '下载凭证' })).toBeVisible())
+    await expect(page.getByRole('button', { name: '登记收款' })).toBeVisible()
+    await expect(page.queryByRole('button', { name: '登记我方开票' })).not.toBeInTheDocument()
   },
 }

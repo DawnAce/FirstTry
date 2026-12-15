@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from datetime import date
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, noload, selectinload
 
 from app.models import (
     Issue,
@@ -25,6 +25,7 @@ from app.models import (
     PublicationSchedule,
     ShippingDetail,
     ShippingDetailSourceType,
+    ShippingFulfillmentAdjustment,
     ShippingPackage,
 )
 from app.schemas.analytics import (
@@ -36,6 +37,7 @@ from app.schemas.analytics import (
     PeriodRowOut,
 )
 from app.services.issue_service import compute_zt_report_totals
+from app.services.shipping_plan import valid_shipping_plan_row
 
 _RECENT_LIMIT = 5
 _UPCOMING_LIMIT = 5
@@ -95,8 +97,10 @@ def _compute_waybill_status(
     has_drift: bool,
 ) -> str:
     """实际发货维度描述履约进度；计划变化只在已有履约时要求复核。"""
-    if issue_id is None or detail_count == 0:
+    if issue_id is None:
         return "未开始"
+    if detail_count == 0:
+        return "需核对" if handled_total else "未开始"
     if has_drift and handled_total > 0:
         return "需核对"
     if pending_quantity <= 0:
@@ -118,7 +122,7 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
             func.count(ShippingDetail.id).label("detail_count"),
             func.max(ShippingDetail.updated_at).label("shipping_updated_at"),
         )
-        .filter(ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup)
+        .filter(valid_shipping_plan_row())
         .group_by(ShippingDetail.issue_number)
         .subquery()
     )
@@ -131,8 +135,8 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
         .group_by(OperationLog.issue_number)
         .subquery()
     )
-    latest_confirm_shipping = (
-        select(IssueAuditSnapshot.shipping_total)
+    latest_confirm_id = (
+        select(IssueAuditSnapshot.id)
         .where(
             IssueAuditSnapshot.issue_id == Issue.id,
             IssueAuditSnapshot.snapshot_type == "confirm",
@@ -151,10 +155,12 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
             func.coalesce(shipping_totals.c.shipping_total, 0).label("shipping_total"),
             func.coalesce(shipping_totals.c.detail_count, 0).label("detail_count"),
             shipping_totals.c.shipping_updated_at,
-            latest_confirm_shipping.label("confirmed_shipping_total"),
+            IssueAuditSnapshot.shipping_total.label("confirmed_shipping_total"),
+            IssueAuditSnapshot.report_total.label("confirmed_report_total"),
             operation_updates.c.operation_updated_at,
         )
         .outerjoin(Issue, Issue.issue_number == PublicationSchedule.issue_number)
+        .outerjoin(IssueAuditSnapshot, IssueAuditSnapshot.id == latest_confirm_id)
         .outerjoin(
             shipping_totals,
             shipping_totals.c.issue_number == PublicationSchedule.issue_number,
@@ -180,6 +186,7 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
     issue_map: dict[int, tuple] = {}
     ship_map: dict[int, tuple] = {}
     confirm_ship: dict[int, int] = {}
+    confirm_report: dict[int, int] = {}
     op_updated: dict[int, object] = {}
     for (
         schedule,
@@ -190,6 +197,7 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
         detail_count,
         shipping_updated_at,
         confirmed_shipping_total,
+        confirmed_report_total,
         operation_updated_at,
     ) in joined_rows:
         number = schedule.issue_number
@@ -201,6 +209,8 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
             )
             if confirmed_shipping_total is not None:
                 confirm_ship[issue_id] = int(confirmed_shipping_total)
+            if confirmed_report_total is not None:
+                confirm_report[issue_id] = int(confirmed_report_total)
         ship_map[number] = (
             int(shipping_total or 0),
             int(detail_count or 0),
@@ -224,20 +234,36 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
             .options(
                 selectinload(ShippingDetail.packages).selectinload(ShippingPackage.allocations),
                 selectinload(ShippingDetail.package_allocations),
-                selectinload(ShippingDetail.fulfillment_adjustments),
+                noload(ShippingDetail.fulfillment_adjustments),
+                noload(ShippingDetail.deferrals),
             )
             .filter(
                 ShippingDetail.issue_number.in_(schedule_numbers),
-                ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
+                ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
             )
             .all()
         )
         for detail in fulfillment_details:
             actual, handled = fulfillment_map.get(detail.issue_number, (0, 0))
+            shipped = detail.physical_shipped_quantity
             fulfillment_map[detail.issue_number] = (
-                actual + detail.physical_shipped_quantity,
-                handled + detail.handled_quantity,
+                actual + shipped,
+                handled + shipped,
             )
+        # 只统计有效计划的核销归因，同时兼容未关联明细的历史核销记录。
+        adjustments = db.query(
+            ShippingFulfillmentAdjustment.issue_number,
+            func.sum(ShippingFulfillmentAdjustment.quantity),
+        ).outerjoin(
+            ShippingDetail, ShippingDetail.id == ShippingFulfillmentAdjustment.shipping_detail_id,
+        ).filter(
+            ShippingFulfillmentAdjustment.issue_id.in_(issue_ids),
+            or_(ShippingFulfillmentAdjustment.shipping_detail_id.is_(None), valid_shipping_plan_row()),
+            ShippingFulfillmentAdjustment.quantity > 0,
+        ).group_by(ShippingFulfillmentAdjustment.issue_number)
+        for number, quantity in adjustments:
+            actual, handled = fulfillment_map.get(number, (0, 0))
+            fulfillment_map[number] = (actual, handled + int(quantity))
 
     rows: list[PeriodRowOut] = []
     for s in schedule_rows:
@@ -259,12 +285,14 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
         plan_status = _compute_plan_status(issue_id, issue_status, detail_count, delta, has_drift)
         actual_shipped_total, handled_total = fulfillment_map.get(num, (0, 0))
         pending_quantity = max(shipping_total - handled_total, 0)
+        expected_quantity = confirm_report.get(issue_id, shipping_total)
+        reconciliation_pending = max(expected_quantity - handled_total, 0)
         waybill_status = _compute_waybill_status(
             issue_id,
             detail_count,
             handled_total,
-            pending_quantity,
-            has_drift,
+            reconciliation_pending,
+            has_drift or handled_total > expected_quantity,
         )
 
         last_updated_at = op_updated.get(num) or ship_updated or issue_updated
@@ -283,6 +311,8 @@ def build_overview(db: Session, scope: str = "workbench", year: int | None = Non
                 actual_shipped_total=actual_shipped_total,
                 handled_total=handled_total,
                 pending_quantity=pending_quantity,
+                expected_quantity=expected_quantity,
+                reconciliation_pending_quantity=reconciliation_pending,
                 delta=delta,
                 is_match=delta == 0,
                 detail_count=detail_count,

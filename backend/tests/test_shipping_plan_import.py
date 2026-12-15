@@ -18,6 +18,7 @@ from app.models import (
     ShippingDetail,
     ShippingFulfillmentAdjustment,
     ShippingDetailSourceType,
+    ShippingDetailSyncStatus,
     ShippingPackage,
     ShippingWaybillImportBatch,
     ShippingWaybillImportRow,
@@ -418,6 +419,24 @@ def test_preview_rejects_another_issue_file(db):
 
     assert preview.can_commit is False
     assert any("文件期号为 2639" in error for error in preview.errors)
+
+
+def test_reimport_does_not_count_makeups_or_orphans_in_preserved_plan(db):
+    issue = add_issue(db)
+    db.add_all([
+        ShippingDetail(issue_number=2638, sheet_name="合成", channel="合成", name="孤立", quantity=8,
+                       source_type=ShippingDetailSourceType.order_generated, sync_status=ShippingDetailSyncStatus.orphaned),
+        ShippingDetail(issue_number=2638, sheet_name="合成", channel="合成", name="补发", quantity=6,
+                       source_type=ShippingDetailSourceType.complaint_makeup),
+    ])
+    db.commit()
+    preview = preview_shipping_plan_import(db, issue_id=issue.id, filename="合成.xlsx", content=shipping_file(2638))
+    assert preview.preserved_quantity == 0
+    assert preview.resulting_quantity == 10
+    result = commit_shipping_plan_import(db, issue_id=issue.id, import_session_id=preview.import_session_id,
+                                         reason="合成计划", user=admin())
+    assert result.resulting_quantity == fulfillment_summary(db, issue.id).planned_quantity == 10
+    assert db.query(ShippingDetail).count() == 4
 
 
 def test_preview_blocks_replacement_of_shipped_history(db):

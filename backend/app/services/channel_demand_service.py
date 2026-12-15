@@ -1,5 +1,4 @@
 """逐期需求只在人工确认后可被采用；采用是替换对应报数项，不是追加。"""
-from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
@@ -365,16 +364,21 @@ def revise_demand(db: Session, demand_id: int, version: int, user: User) -> Chan
 
 
 def demand_groups(db: Session, issue_number: int, *, lock: bool = False) -> dict:
+    return demand_groups_by_issue(db, [issue_number], lock=lock)[issue_number]
+
+
+def demand_groups_by_issue(db: Session, issue_numbers: list[int], *, lock: bool = False) -> dict[int, dict]:
     query = db.query(ChannelDemand, ChannelDemandLine).join(ChannelDemandLine, ChannelDemandLine.demand_id == ChannelDemand.id).filter(
-        ChannelDemand.status == "confirmed", ChannelDemandLine.issue_number == issue_number
+        ChannelDemand.status == "confirmed", ChannelDemandLine.issue_number.in_(issue_numbers)
     ).order_by(ChannelDemand.id, ChannelDemandLine.id)
     rows = (query.with_for_update().populate_existing() if lock else query).all()
-    groups: dict = defaultdict(list)
+    groups: dict[int, dict] = {number: {} for number in issue_numbers}
     for doc, line in rows:
-        groups[(doc.category, line.sub_category)].append(dict(demand_id=doc.id, version=doc.version,
+        key = (doc.category, line.sub_category)
+        groups[line.issue_number].setdefault(key, []).append(dict(demand_id=doc.id, version=doc.version,
             partner_id=doc.partner_id, display_name=doc.display_name, line_id=line.id,
             quantity=line.quantity, review_status=line.review_status))
-    return dict(groups)
+    return groups
 
 
 def print_preview(

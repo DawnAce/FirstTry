@@ -333,7 +333,7 @@ def test_duplicate_upload_refreshes_legacy_monthly_display_name(db, user):
     assert duplicate.display_name == "2026年01月_成都杂志铺_月度报数.png"
 
 
-def test_operator_can_withdraw_own_pending_upload(db, monkeypatch):
+def test_operator_cannot_withdraw_own_pending_upload(db, monkeypatch):
     operator = User(username="source-operator", password_hash="x", role=UserRole.operator)
     db.add(operator)
     db.flush()
@@ -343,10 +343,12 @@ def test_operator_can_withdraw_own_pending_upload(db, monkeypatch):
     deleted_paths = []
     monkeypatch.setattr(report_source_service.attachment_service, "delete_file", deleted_paths.append)
 
-    report_source_service.delete_source_document(db, document=document, user=operator)
+    with pytest.raises(HTTPException) as error:
+        report_source_service.delete_source_document(db, document=document, user=operator)
 
-    assert db.query(ReportSourceDocument).count() == 0
-    assert deleted_paths == ["uploads/report_sources/source-1.jpg"]
+    assert error.value.status_code == 403
+    assert db.query(ReportSourceDocument).count() == 1
+    assert not deleted_paths
 
 
 def test_operator_cannot_delete_confirmed_source(db):

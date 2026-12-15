@@ -128,6 +128,7 @@ class DeliveryListOut(BaseModel):
 
 class PostalRenewalRow(BaseModel):
     status: Literal["pending", "needs_link"]
+    review_reason: Optional[str] = None
     order_id: int
     order_code: Optional[str] = None
     external_order_no: Optional[str] = None

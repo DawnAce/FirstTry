@@ -6,7 +6,7 @@ from datetime import date
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.models import FulfillmentTarget, Order, OrderCommercialStatus, OrderEvent, OrderEventType, OrderItem, PublicationSchedule, Refund, ShippingDetail
+from app.models import FulfillmentAllocation, FulfillmentTarget, Order, OrderCommercialStatus, OrderEvent, OrderEventType, OrderItem, PublicationSchedule, Refund, ShippingDetail
 from app.models.fulfillment_target import ShippingChannel
 from app.models.order_item import DeliveryMethod
 from app.models.order_source import OrderSource, OrderSourceDeliveryChange
@@ -100,6 +100,67 @@ def postal_target_clause():
     return or_(FulfillmentTarget.shipping_channel == ShippingChannel.post_office, ~managed)
 
 
+def applies_to_issue(row: FulfillmentAllocation | FulfillmentTarget, number: int | None) -> bool:
+    if number is None:
+        # 缺刊期表时保留无起始限制的原版，不能猜测新版已生效。
+        return row.effective_from_issue is None
+    return ((row.effective_from_issue is None or row.effective_from_issue <= number)
+            and (row.effective_until_issue is None or number <= row.effective_until_issue))
+
+
+def targets_by_date(
+    db: Session, keys: Iterable[tuple[int, date]],
+) -> dict[tuple[int, date], list[FulfillmentTarget]]:
+    """一次解析多条邮局记录。两次出版之间沿用前一期，首期前交接保留原版。"""
+    result = {key: [] for key in keys}
+    if not result:
+        return result
+    rows = db.query(FulfillmentAllocation, FulfillmentTarget, OrderItem.coverage_start_date,
+                    OrderItem.coverage_end_date, postal_target_clause()).select_from(OrderItem).join(
+        FulfillmentAllocation, FulfillmentAllocation.order_item_id == OrderItem.id,
+    ).join(FulfillmentTarget, FulfillmentTarget.allocation_id == FulfillmentAllocation.id).filter(
+        OrderItem.id.in_({item_id for item_id, _ in result}),
+    ).order_by(FulfillmentTarget.id).all()
+    by_item = defaultdict(list)
+    dates = {day for _, day in result}
+    for allocation, target, start, end, postal in rows:
+        by_item[allocation.order_item_id].append((allocation, target, start, end, postal))
+        dates.update(day for day in (start, end) if day)
+    needs_schedule = any(allocation.effective_from_issue or allocation.effective_until_issue
+                         or target.effective_from_issue or target.effective_until_issue
+                         for allocation, target, *_ in rows)
+    schedule = []
+    if needs_schedule:
+        schedule = db.query(PublicationSchedule.publish_date, PublicationSchedule.issue_number).filter(
+            PublicationSchedule.issue_number.isnot(None), PublicationSchedule.is_suspended.is_(False),
+            PublicationSchedule.publish_date.between(min(dates), max(dates)),
+        ).order_by(PublicationSchedule.publish_date).all()
+    for item_id, day in result:
+        versions = by_item[item_id]
+        if not versions:
+            continue
+        _, _, start, end, _ = versions[0]
+        issues = [(when, number) for when, number in schedule
+                  if (not start or when >= start) and (not end or when <= end)]
+        number = next((n for when, n in reversed(issues) if when <= day), None)
+        if number is None:
+            # 刊期表可能只录入了换址后的期次，不能拿未来首条记录倒推旧址。
+            active = [row for row in versions if row[0].version_no == 1]
+        else:
+            active = [row for row in versions if applies_to_issue(row[0], number)]
+        version = max((row[0].version_no for row in active), default=None)
+        result[item_id, day] = [
+            target for allocation, target, _, _, postal in active
+            if allocation.version_no == version and postal and target.status == "active"
+            and applies_to_issue(target, number)
+        ]
+    return result
+
+
+def targets_on_date(db: Session, item_id: int, on_date: date) -> list[FulfillmentTarget]:
+    return targets_by_date(db, [(item_id, on_date)])[item_id, on_date]
+
+
 def candidate_options(db: Session, values: list[tuple[Order, OrderItem, FulfillmentTarget]]) -> dict[int, dict]:
     """一次读取候选订期内刊期；key 使用对象身份，也支持未入库的导入目标。"""
     eligible = [(order, item, target) for order, item, target in values
@@ -111,10 +172,9 @@ def candidate_options(db: Session, values: list[tuple[Order, OrderItem, Fulfillm
     if not eligible:
         return {}
     managed = managed_target_ids(db, [item.id for _, item, _ in eligible if item.id is not None])
-    from app.models import FulfillmentAllocation
     allocation_ids = {target.allocation_id for _, _, target in eligible if target.allocation_id is not None}
-    closed_allocations = {row.id for row in db.query(FulfillmentAllocation.id).filter(
-        FulfillmentAllocation.id.in_(allocation_ids), FulfillmentAllocation.effective_until_issue.isnot(None)).all()} if allocation_ids else set()
+    allocations = {row.id: row for row in db.query(FulfillmentAllocation).filter(
+        FulfillmentAllocation.id.in_(allocation_ids)).all()} if allocation_ids else {}
     schedules = db.query(PublicationSchedule).filter(PublicationSchedule.issue_number.isnot(None),
         PublicationSchedule.is_suspended.is_(False),
         PublicationSchedule.publish_date >= min(item.coverage_start_date for _, item, _ in eligible),
@@ -122,19 +182,21 @@ def candidate_options(db: Session, values: list[tuple[Order, OrderItem, Fulfillm
         PublicationSchedule.publish_date).all()
     result = {}
     for _, item, target in eligible:
-        if target.allocation_id in closed_allocations or target_channel(item, target, managed) != ShippingChannel.post_office:
+        allocation = allocations.get(target.allocation_id)
+        if allocation and allocation.effective_until_issue is not None:
+            continue
+        if target_channel(item, target, managed) != ShippingChannel.post_office:
             continue
         rows = [row for row in schedules if item.coverage_start_date <= row.publish_date <= item.coverage_end_date]
         if not rows:
             continue
+        available = [row for row in rows if row.publish_date > date.today()
+                     and (allocation is None or applies_to_issue(allocation, row.issue_number))
+                     and applies_to_issue(target, row.issue_number)]
         result[id(target)] = {"full_period_issue": rows[0].issue_number,
-            "full_period_available": rows[0].publish_date > date.today()
-                and (target.effective_from_issue is None or rows[0].issue_number >= target.effective_from_issue)
-                and (target.effective_until_issue is None or rows[0].issue_number <= target.effective_until_issue),
+            "full_period_available": rows[0] in available,
             "issues": [{"issue_number": row.issue_number, "publish_date": row.publish_date.isoformat()}
-                       for row in rows if row.publish_date > date.today()
-                       and (target.effective_from_issue is None or row.issue_number >= target.effective_from_issue)
-                       and (target.effective_until_issue is None or row.issue_number <= target.effective_until_issue)]}
+                       for row in available]}
     return result
 
 
@@ -156,14 +218,12 @@ def item_segments(db: Session, items: list[OrderItem], managed: set[int]) -> dic
             number = schedule.issue_number
             if not item.coverage_start_date <= schedule.publish_date <= item.coverage_end_date:
                 continue
-            allocations = [a for a in item.allocations if (a.effective_from_issue is None or a.effective_from_issue <= number)
-                           and (a.effective_until_issue is None or number <= a.effective_until_issue)]
+            allocations = [a for a in item.allocations if applies_to_issue(a, number)]
             if not allocations:
                 continue
             allocation = max(allocations, key=lambda a: a.version_no)
             for target in allocation.targets:
-                if (target.status != "active" or (target.effective_from_issue is not None and number < target.effective_from_issue)
-                        or (target.effective_until_issue is not None and number > target.effective_until_issue)):
+                if target.status != "active" or not applies_to_issue(target, number):
                     continue
                 if target.id not in segments:
                     segments[target.id] = {"target_id": target.id, "shipping_channel": target_channel(item, target, managed).value,

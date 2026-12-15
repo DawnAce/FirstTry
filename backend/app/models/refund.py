@@ -17,6 +17,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     Numeric,
+    String,
     Text,
 )
 from sqlalchemy.orm import relationship
@@ -29,6 +30,7 @@ class Refund(Base):
     __tablename__ = "refunds"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    commercial_status_before = Column(String(32))
     order_id = Column(
         Integer,
         ForeignKey("orders.id", ondelete="CASCADE"),
@@ -47,3 +49,4 @@ class Refund(Base):
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
     order = relationship("Order", back_populates="refunds")
+    adjustments = relationship("OrderCashAdjustment", order_by="OrderCashAdjustment.version", viewonly=True)

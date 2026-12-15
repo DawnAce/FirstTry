@@ -24,6 +24,9 @@ from app.seeds.products import seed_products
 from app.seeds.bs_issues import seed_bs_issues
 from app.api.schedule import router as schedule_router
 from app.api.issues import router as issues_router
+from app.api.issue_inventory import router as inventory_router
+from app.api.channel_delivery import router as channel_delivery_router
+from app.api.circulation import router as circulation_router
 from app.api.reports import router as reports_router
 from app.api.recipients import router as recipients_router
 from app.api.shipping import router as shipping_router
@@ -34,6 +37,7 @@ from app.api.shipping_details import makeup_freight_router, router as shipping_d
 from app.api.operation_logs import router as operation_logs_router
 from app.api.history_import import router as history_import_router
 from app.api.orders import router as orders_router
+from app.api.subscription_reminders import router as subscription_reminders_router
 from app.api.products import router as products_router
 from app.api.order_import import router as order_import_router
 from app.api.order_sources import router as order_sources_router
@@ -43,8 +47,13 @@ from app.api.analytics import router as analytics_router
 from app.api.customers import router as customers_router
 from app.api.partners import router as partners_router
 from app.api.contracts import router as contracts_router
+from app.api.financial_entities import router as financial_entities_router
 from app.api.invoices import router as invoices_router
 from app.api.settlements import router as settlements_router
+from app.api.channel_billing import router as channel_billing_router
+from app.api.zto_billing import router as zto_billing_router
+from app.api.finance_overview import router as finance_overview_router
+from app.api.operations import router as operations_router
 from app.api.channel_returns import router as channel_returns_router
 from app.api.postal import router as postal_router
 from app.api.postal_finance import router as postal_finance_router
@@ -112,6 +121,9 @@ app.add_middleware(
 
 app.include_router(schedule_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(issues_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(inventory_router, prefix="/api", dependencies=[Depends(require_mutation_permission)])
+app.include_router(channel_delivery_router, prefix="/api", dependencies=[Depends(require_mutation_permission)])
+app.include_router(circulation_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(reports_router, dependencies=[Depends(require_mutation_permission)])
 # 已封存：只返回 410 迁移提示，无需鉴权或数据库查询。
 app.include_router(recipients_router)
@@ -123,18 +135,25 @@ app.include_router(shipping_details_router, dependencies=[Depends(require_mutati
 app.include_router(makeup_freight_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(operation_logs_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(history_import_router, dependencies=[Depends(require_mutation_permission)])
-app.include_router(orders_router, dependencies=[Depends(require_mutation_permission)])
+# 订单录入相关写操作逐接口声明 require_order_editor 或 require_admin。
+app.include_router(orders_router, dependencies=[Depends(get_current_user)])
+app.include_router(subscription_reminders_router, dependencies=[Depends(get_current_user)])
 app.include_router(products_router, dependencies=[Depends(require_mutation_permission)])
-app.include_router(order_import_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(order_import_router, dependencies=[Depends(get_current_user)])
 app.include_router(order_sources_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(channel_demands_router, dependencies=[Depends(require_mutation_permission)])
-app.include_router(order_coverage_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(order_coverage_router, dependencies=[Depends(get_current_user)])
 app.include_router(analytics_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(customers_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(partners_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(contracts_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(financial_entities_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(invoices_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(settlements_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(channel_billing_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(zto_billing_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(finance_overview_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(operations_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(channel_returns_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(postal_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(postal_finance_router, dependencies=[Depends(require_mutation_permission)])

@@ -5,6 +5,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     Enum as SAEnum,
+    ForeignKey,
     Integer,
     Numeric,
     String,
@@ -45,6 +46,7 @@ class Partner(Base):
     __tablename__ = "partners"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    entity_code = Column(String(16), ForeignKey("financial_entities.code"), nullable=True)
     name = Column(String(128), nullable=False)
     partner_type = Column(
         SAEnum(PartnerType),

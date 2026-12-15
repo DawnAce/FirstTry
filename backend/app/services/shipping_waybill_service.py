@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from hashlib import sha256
@@ -19,12 +18,9 @@ from sqlalchemy.orm import Session, joinedload, noload
 from app.models import (
     Issue,
     IssueAuditSnapshot,
-    Order,
-    OrderStatus,
     PublicationSchedule,
     ShippingDetail,
     ShippingDetailSourceType,
-    ShippingDetailSyncStatus,
     ShippingDeferral,
     ShippingFulfillmentAdjustment,
     ShippingPackage,
@@ -51,15 +47,14 @@ from app.schemas.shipping_waybill import (
     WaybillImportRowUpdate,
 )
 from app.services.operation_log_service import record_operation
-from app.services.order_delivery_policy import (
-    NON_SHIPPABLE_COMMERCIAL_STATUSES,
-    refund_delivery_stops,
-    refund_stops_issue,
-)
 from app.services.original_zto_shipping_import_service import is_original_zto_shipping_workbook
+from app.services.shipping_plan import require_unlinked_shipping, shipping_plan_total, valid_shipping_plan_row
 from app.services.shipping_suspension_service import (
     MANUAL_ADJUSTMENT_SOURCE,
     PLAN_STATUS_ADJUSTMENT_SOURCE,
+    ORDER_STOP_ADJUSTMENT_SOURCE,
+    dispatchable_detail_ids,
+    require_dispatchable,
     sync_plan_status_adjustment,
 )
 
@@ -584,6 +579,70 @@ def _contact_key_matches(
     )
 
 
+@dataclass
+class _IssueFulfillment:
+    details: list[ShippingDetail]
+    adjustments: list[ShippingFulfillmentAdjustment]
+    tracked: int
+    no_tracking: int
+    package_count: int
+
+    @property
+    def adjustment_quantity(self) -> int:
+        return sum(max(adjustment.quantity or 0, 0) for adjustment in self.adjustments)
+
+    @property
+    def handled_quantity(self) -> int:
+        return self.tracked + self.no_tracking + self.adjustment_quantity
+
+
+def _issue_fulfillment(db: Session, issue_id: int, issue_number: int) -> _IssueFulfillment:
+    """运单预览、确认及核销共用期级实寄与调整，超额实寄不按计划封顶。"""
+    fulfillment_rows = (
+        db.query(ShippingDetail, valid_shipping_plan_row())
+        .options(
+            joinedload(ShippingDetail.packages),
+            joinedload(ShippingDetail.package_allocations),
+            joinedload(ShippingDetail.fulfillment_adjustments),
+            noload(ShippingDetail.deferrals),
+        )
+        .filter(
+            ShippingDetail.issue_number == issue_number,
+            ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
+        )
+        .order_by(ShippingDetail.id)
+        .all()
+    )
+    # 订单作废或旧明细失效后，历史实寄仍参与运费核对，但不能产生待发缺口。
+    details = [detail for detail, in_plan in fulfillment_rows if in_plan]
+    plan_ids = {detail.id for detail in details}
+    tracked = sum(
+        detail.physical_shipped_quantity
+        for detail, _ in fulfillment_rows
+        if detail.shipping_requirement != "no_tracking_required"
+    )
+    no_tracking = sum(
+        detail.quantity or 0 for detail, _ in fulfillment_rows if detail.shipping_requirement == "no_tracking_required"
+    )
+    adjustments = db.query(ShippingFulfillmentAdjustment).filter(
+        ShippingFulfillmentAdjustment.issue_id == issue_id,
+        or_(
+            ShippingFulfillmentAdjustment.shipping_detail_id.is_(None),
+            ShippingFulfillmentAdjustment.shipping_detail_id.in_(plan_ids),
+        ),
+    ).order_by(ShippingFulfillmentAdjustment.created_at, ShippingFulfillmentAdjustment.id).all()
+    return _IssueFulfillment(
+        details=details,
+        adjustments=adjustments,
+        tracked=tracked,
+        no_tracking=no_tracking,
+        package_count=len({
+            *(package.id for detail, _ in fulfillment_rows for package in detail.packages),
+            *(allocation.shipping_package_id for detail, _ in fulfillment_rows for allocation in detail.package_allocations),
+        }),
+    )
+
+
 def _expected_quantity(db: Session, issue: Issue) -> int:
     snapshot = (
         db.query(IssueAuditSnapshot)
@@ -593,16 +652,13 @@ def _expected_quantity(db: Session, issue: Issue) -> int:
     )
     if snapshot:
         return snapshot.report_total
-    return int(db.query(func.coalesce(func.sum(ShippingDetail.quantity), 0)).filter(
-        ShippingDetail.issue_number == issue.issue_number,
-        ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
-    ).scalar() or 0)
+    return shipping_plan_total(db, issue.issue_number)
 
 
 def _details_for_issue(db: Session, issue_number: int) -> list[ShippingDetail]:
     return db.query(ShippingDetail).filter(
         ShippingDetail.issue_number == issue_number,
-        ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
+        valid_shipping_plan_row(),
     ).order_by(ShippingDetail.id).all()
 
 
@@ -634,43 +690,6 @@ def _deferral_targets_issue(deferral: ShippingDeferral, issue: Issue) -> bool:
     )
 
 
-def _deferrable_detail_ids(db: Session, detail_ids: Iterable[int], *, lock: bool = False) -> set[int]:
-    ids = set(detail_ids)
-    if not ids:
-        return set()
-    details_query = db.query(
-        ShippingDetail.id, ShippingDetail.order_id, ShippingDetail.order_item_id,
-        ShippingDetail.issue_number, ShippingDetail.sync_status,
-    ).filter(ShippingDetail.id.in_(ids)).order_by(ShippingDetail.id)
-    if lock:
-        # 和订单停发共用锁序：订单 → 发货明细 → 合寄记录。
-        order_ids = {row.order_id for row in details_query.all() if row.order_id is not None}
-    else:
-        details = details_query.all()
-        order_ids = {row.order_id for row in details if row.order_id is not None}
-    order_query = db.query(Order.id, Order.status, Order.commercial_status).filter(
-        Order.id.in_(order_ids),
-    ).order_by(Order.id)
-    orders = (order_query.with_for_update() if lock else order_query).all() if order_ids else []
-    eligible_orders = {
-        row.id for row in orders
-        if row.status != OrderStatus.void and row.commercial_status not in NON_SHIPPABLE_COMMERCIAL_STATUSES
-    }
-    if lock:
-        details = details_query.with_for_update().all()
-    refund_stops = refund_delivery_stops(db, eligible_orders, lock=lock)
-    return {
-        detail.id for detail in details
-        if detail.sync_status != ShippingDetailSyncStatus.orphaned
-        and (
-            detail.order_id is None
-            or (detail.order_id in eligible_orders and not refund_stops_issue(
-                refund_stops.get(detail.order_id, ()), detail.order_item_id, detail.issue_number,
-            ))
-        )
-    }
-
-
 def _locked_deferrals(
     db: Session, ids: list[int], *, extra_detail_id: int | None = None,
 ) -> tuple[list[ShippingDeferral], set[int]]:
@@ -681,7 +700,7 @@ def _locked_deferrals(
     }
     if extra_detail_id is not None:
         detail_ids.add(extra_detail_id)
-    eligible_ids = _deferrable_detail_ids(db, detail_ids, lock=True)
+    eligible_ids = dispatchable_detail_ids(db, detail_ids, lock=True)
     deferrals = query.order_by(ShippingDeferral.issue_number, ShippingDeferral.id).populate_existing().with_for_update().all()
     return deferrals, eligible_ids
 
@@ -707,7 +726,7 @@ def _matching_month_end_deferrals(
             ShippingDeferral.target_publish_date == issue.publish_date,
         ),
     ).order_by(ShippingDeferral.issue_number, ShippingDeferral.id).all()
-    eligible_ids = _deferrable_detail_ids(db, {item.shipping_detail_id for item in candidates if item.shipping_detail_id is not None})
+    eligible_ids = dispatchable_detail_ids(db, {item.shipping_detail_id for item in candidates if item.shipping_detail_id is not None})
     candidates = [
         item for item in candidates if _deferral_targets_issue(item, issue)
         and (item.shipping_detail_id is None or item.shipping_detail_id in eligible_ids)
@@ -907,7 +926,9 @@ def preview_import(
 
     payload = _parse_waybill_workbook_payload(content)
     parsed = payload.rows
-    details = _details_for_issue(db, issue.issue_number)
+    totals = _issue_fulfillment(db, issue.id, issue.issue_number)
+    eligible = dispatchable_detail_ids(db, (row.id for row in totals.details))
+    details = [row for row in totals.details if row.id in eligible]
     by_id = {detail.id: detail for detail in details}
     full: dict[tuple[str, str, str], list[ShippingDetail]] = defaultdict(list)
     phone_address: dict[tuple[str, str], list[ShippingDetail]] = defaultdict(list)
@@ -1017,8 +1038,7 @@ def preview_import(
         row.quantity for row, status, *_ in row_results
         if status == WaybillMatchStatus.matched.value
     )
-    current_handled = sum(detail.handled_quantity for detail in details)
-    projected_handled = current_handled + matched_quantity
+    projected_handled = totals.handled_quantity + matched_quantity
     warning_count = sum(
         1 for _, status, *_ in row_results
         if status != WaybillMatchStatus.matched.value
@@ -1288,6 +1308,7 @@ def _match_draft_row(
     candidates = [preferred] if preferred else _candidate_details(details, row)
     if len(candidates) == 1:
         detail = candidates[0]
+        require_dispatchable(db, [detail.id])
         row.shipping_detail_id = detail.id
         if detail.is_mafei_warehouse_retention:
             row.match_status = WaybillMatchStatus.invalid.value
@@ -1320,13 +1341,11 @@ def _recalculate_batch(db: Session, batch: ShippingWaybillImportBatch) -> None:
     batch.matched_quantity = sum(max(row.quantity or 0, 0) for row in matched)
     batch.matched_rows = len(matched)
     batch.unmatched_rows = len(unresolved)
-    details = _details_for_issue(db, batch.issue_number)
-    current_handled = sum(detail.handled_quantity for detail in details)
-    projected = (
-        current_handled
-        if batch.status == WaybillImportStatus.confirmed.value
-        else current_handled + batch.matched_quantity
-    )
+    totals = _issue_fulfillment(db, batch.issue_id, batch.issue_number)
+    details = totals.details
+    projected = totals.handled_quantity
+    if batch.status != WaybillImportStatus.confirmed.value:
+        projected += batch.matched_quantity
     batch.pending_quantity = max(batch.expected_quantity - projected, 0)
     batch.extra_quantity = max(projected - batch.expected_quantity, 0)
 
@@ -2046,6 +2065,21 @@ def confirm_import(db: Session, batch_id: int, user: User) -> ShippingWaybillImp
                 row=row,
             )
 
+    # 预览和确认之间订单可能已作废或停发。先一次性核验全部关联，再生成任何运单。
+    matched_ids = {
+        row.shipping_detail_id for row in batch.rows
+        if row.match_status == WaybillMatchStatus.matched.value and row.shipping_detail_id is not None
+    }
+    if matched_ids:
+        require_dispatchable(db, matched_ids)
+        live_ids = db.query(ShippingDetail.id).filter(
+            ShippingDetail.issue_number == batch.issue_number,
+            ShippingDetail.id.in_(matched_ids),
+            valid_shipping_plan_row(),
+        ).order_by(ShippingDetail.id).with_for_update().all()
+        if {detail_id for (detail_id,) in live_ids} != matched_ids:
+            raise HTTPException(status_code=409, detail="运单关联的计划已失效，请重新解析运单文件")
+
     now = datetime.now()
     for row in batch.rows:
         if row.match_status != WaybillMatchStatus.matched.value or row.shipping_detail_id is None:
@@ -2104,38 +2138,17 @@ def fulfillment_summary(db: Session, issue_id: int) -> FulfillmentSummaryOut:
     if not issue_row:
         raise HTTPException(status_code=404, detail="刊期不存在")
     issue, confirmed_report_total = issue_row
-    details = (
-        db.query(ShippingDetail)
-        .options(
-            joinedload(ShippingDetail.packages),
-            joinedload(ShippingDetail.package_allocations),
-            noload(ShippingDetail.fulfillment_adjustments),
-            noload(ShippingDetail.deferrals),
-        )
-        .filter(
-            ShippingDetail.issue_number == issue.issue_number,
-            ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
-        )
-        .order_by(ShippingDetail.id)
-        .all()
-    )
+    totals = _issue_fulfillment(db, issue.id, issue.issue_number)
+    details = totals.details
+    plan_ids = {detail.id for detail in details}
     planned = sum(detail.quantity or 0 for detail in details)
     expected = int(confirmed_report_total) if confirmed_report_total is not None else planned
-    tracked = sum(
-        detail.physical_shipped_quantity
-        for detail in details
-        if detail.shipping_requirement != "no_tracking_required"
-    )
-    no_tracking = sum(
-        detail.quantity or 0 for detail in details if detail.shipping_requirement == "no_tracking_required"
-    )
-    adjustments = db.query(ShippingFulfillmentAdjustment).filter(
-        ShippingFulfillmentAdjustment.issue_id == issue.id
-    ).order_by(ShippingFulfillmentAdjustment.created_at, ShippingFulfillmentAdjustment.id).all()
+    adjustments = totals.adjustments
     deferrals = db.query(ShippingDeferral).filter(
-        ShippingDeferral.issue_id == issue.id
+        ShippingDeferral.issue_id == issue.id,
+        or_(ShippingDeferral.status != "pending", ShippingDeferral.shipping_detail_id.in_(plan_ids)),
     ).order_by(ShippingDeferral.created_at, ShippingDeferral.id).all()
-    adjustment_quantity = sum(max(adjustment.quantity or 0, 0) for adjustment in adjustments)
+    adjustment_quantity = totals.adjustment_quantity
     warehouse_stock_in_quantity = sum(
         max(adjustment.quantity or 0, 0)
         for adjustment in adjustments
@@ -2159,8 +2172,8 @@ def fulfillment_summary(db: Session, issue_id: int) -> FulfillmentSummaryOut:
         max(adjustment.quantity or 0, 0) for adjustment in adjustments if adjustment.is_attributed
     )
     unattributed_adjustment_quantity = adjustment_quantity - attributed_adjustment_quantity
-    actual_shipped = tracked + no_tracking
-    handled = tracked + no_tracking + adjustment_quantity
+    actual_shipped = totals.tracked + totals.no_tracking
+    handled = totals.handled_quantity
     pending = max(expected - handled, 0)
     unexplained_pending = max(pending - deferred_quantity, 0)
     extra = max(handled - expected, 0)
@@ -2256,8 +2269,8 @@ def fulfillment_summary(db: Session, issue_id: int) -> FulfillmentSummaryOut:
         expected_quantity=expected,
         planned_quantity=planned,
         handled_quantity=handled,
-        tracked_quantity=tracked,
-        no_tracking_quantity=no_tracking,
+        tracked_quantity=totals.tracked,
+        no_tracking_quantity=totals.no_tracking,
         actual_shipped_quantity=actual_shipped,
         adjustment_quantity=adjustment_quantity,
         no_shipment_quantity=no_shipment_quantity,
@@ -2270,10 +2283,7 @@ def fulfillment_summary(db: Session, issue_id: int) -> FulfillmentSummaryOut:
         unattributed_adjustment_quantity=unattributed_adjustment_quantity,
         pending_quantity=pending,
         extra_quantity=extra,
-        package_count=len({
-            *(package.id for detail in details for package in detail.packages),
-            *(allocation.shipping_package_id for detail in details for allocation in detail.package_allocations),
-        }),
+        package_count=totals.package_count,
         pending_detail_count=sum(
             1
             for detail in details
@@ -2300,7 +2310,7 @@ def _detail_for_adjustment(
     detail = db.query(ShippingDetail).filter(
         ShippingDetail.id == shipping_detail_id,
         ShippingDetail.issue_number == issue.issue_number,
-        ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
+        valid_shipping_plan_row(),
     ).first()
     if not detail:
         raise HTTPException(status_code=400, detail="所选发货明细不属于本期确认版计划")
@@ -2353,7 +2363,7 @@ def create_fulfillment_adjustment(
     automatic_stop_exists = bool(
         db.query(ShippingFulfillmentAdjustment.id)
         .filter(ShippingFulfillmentAdjustment.shipping_detail_id == detail.id)
-        .filter(ShippingFulfillmentAdjustment.source == PLAN_STATUS_ADJUSTMENT_SOURCE)
+        .filter(ShippingFulfillmentAdjustment.source.in_([PLAN_STATUS_ADJUSTMENT_SOURCE, ORDER_STOP_ADJUSTMENT_SOURCE]))
         .first()
     )
     if automatic_stop_exists:
@@ -2361,6 +2371,7 @@ def create_fulfillment_adjustment(
             status_code=400,
             detail="该明细已由计划停发自动核销，不能重复登记",
         )
+    require_dispatchable(db, [detail.id])
     adjustment = ShippingFulfillmentAdjustment(
         issue_id=issue.id,
         issue_number=issue.issue_number,
@@ -2424,6 +2435,7 @@ def convert_import_row_to_warehouse_stock_in(
     detail = db.query(ShippingDetail).filter(
         ShippingDetail.id == row.shipping_detail_id,
         ShippingDetail.issue_number == batch.issue_number,
+        valid_shipping_plan_row(),
     ).with_for_update().first()
     if not detail or not detail.is_mafei_warehouse_retention:
         raise HTTPException(status_code=400, detail="“转库留存/库存入库”仅适用于马飞—库房留存")
@@ -2574,6 +2586,8 @@ def attribute_fulfillment_adjustment(
     ).first()
     if not adjustment:
         raise HTTPException(status_code=404, detail="无需发货核销记录不存在")
+    if adjustment.source == ORDER_STOP_ADJUSTMENT_SOURCE:
+        raise HTTPException(409, "订单停发核销保留在原实寄明细上，不能改绑")
     if adjustment.source == PLAN_STATUS_ADJUSTMENT_SOURCE:
         raise HTTPException(status_code=409, detail="计划停发自动归因不能改绑，请在发货计划中调整停发状态")
     issue = db.query(Issue).filter(Issue.id == adjustment.issue_id).first()
@@ -2624,6 +2638,8 @@ def delete_fulfillment_adjustment(
     ).first()
     if not adjustment:
         raise HTTPException(status_code=404, detail="无需发货核销记录不存在")
+    if adjustment.source == ORDER_STOP_ADJUSTMENT_SOURCE:
+        raise HTTPException(409, "订单停发核销不能单独撤销")
     if adjustment.source == PLAN_STATUS_ADJUSTMENT_SOURCE:
         raise HTTPException(status_code=409, detail="计划停发自动归因不能单独撤销，请先恢复该发货计划")
     issue_id = adjustment.issue_id
@@ -2728,11 +2744,11 @@ def create_shipping_deferrals(
     requested_ids = [item.shipping_detail_id for item in body.items]
     if len(requested_ids) != len(set(requested_ids)):
         raise HTTPException(status_code=400, detail="同一发货明细不能重复选择")
-    eligible_ids = _deferrable_detail_ids(db, requested_ids, lock=True)
+    eligible_ids = dispatchable_detail_ids(db, requested_ids, lock=True)
     details = db.query(ShippingDetail).filter(
         ShippingDetail.id.in_(requested_ids),
         ShippingDetail.issue_number == issue.issue_number,
-        ShippingDetail.source_type != ShippingDetailSourceType.complaint_makeup,
+        valid_shipping_plan_row(),
     ).all()
     by_id = {detail.id: detail for detail in details}
     if len(by_id) != len(requested_ids):
@@ -2800,7 +2816,7 @@ def list_pending_shipping_deferrals(db: Session) -> list[ShippingDeferral]:
         ShippingDeferral.issue_number,
         ShippingDeferral.id,
     ).all()
-    eligible_ids = _deferrable_detail_ids(db, {item.shipping_detail_id for item in pending if item.shipping_detail_id is not None})
+    eligible_ids = dispatchable_detail_ids(db, {item.shipping_detail_id for item in pending if item.shipping_detail_id is not None})
     return [item for item in pending if item.shipping_detail_id in eligible_ids]
 
 
@@ -2927,6 +2943,9 @@ def transfer_shipping_plan_quantity(
     if not issue:
         raise HTTPException(status_code=404, detail="刊期不存在")
     source = _detail_for_adjustment(db, issue=issue, shipping_detail_id=body.source_detail_id)
+    selected_ids = [source.id, body.target_detail_id] if body.target_detail_id else [source.id]
+    require_unlinked_shipping(db, selected_ids)
+    require_dispatchable(db, selected_ids)
     if source.quantity - body.quantity < source.handled_quantity + source.deferred_quantity:
         raise HTTPException(status_code=409, detail="转出后份数不能少于已经发出、核销或待合寄的份数")
     if body.target_detail_id:

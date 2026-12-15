@@ -32,7 +32,6 @@ from app.models import (
     PublicationSchedule,
     ShippingDetail,
     ShippingDetailSourceType,
-    ShippingDetailSyncStatus,
     User,
 )
 from app.models.order_item import FulfillmentType, PublicationFormat
@@ -56,6 +55,8 @@ from app.services.order_shipping_sync_service import (
     preview_order_shipping_sync,
 )
 from app.services.operation_log_service import record_operation
+from app.services.shipping_plan import valid_shipping_plan_row
+from app.services.shipping_suspension_service import dispatchable_detail_ids
 
 _SINGLE_ISSUE_TYPES = (FulfillmentType.single_issue, FulfillmentType.makeup)
 
@@ -261,13 +262,12 @@ def apply_all_issues_for_order(
 
 
 def _order_generated_rows_for_issue(db: Session, issue_number: int):
-    """This issue's non-orphaned order_generated shipping_details (= 应发清单)."""
+    """订单排发只统计订单生成明细，历史实寄另计。"""
     return (
-        db.query(ShippingDetail)
+        db.query(ShippingDetail, valid_shipping_plan_row())
         .filter(
             ShippingDetail.issue_number == issue_number,
             ShippingDetail.source_type == ShippingDetailSourceType.order_generated,
-            ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned,
         )
         .order_by(ShippingDetail.id)
         .all()
@@ -284,11 +284,13 @@ def ship_all_for_issue(
     _get_issue(db, issue_number)  # 404 if not exist
     ship_date = shipped_at or date.today()
     when = datetime.combine(ship_date, time())
-    rows = [
+    candidates = [
         r
-        for r in _order_generated_rows_for_issue(db, issue_number)
-        if not has_actual_shipment(r)
+        for r, in_plan in _order_generated_rows_for_issue(db, issue_number)
+        if in_plan and r.status != "停发" and not has_actual_shipment(r)
     ]
+    eligible = dispatchable_detail_ids(db, [r.id for r in candidates], lock=True)
+    rows = [r for r in candidates if r.id in eligible]
     for r in rows:
         r.shipped_at = when
         if r.shipped_quantity is None:
@@ -326,16 +328,19 @@ def reconcile_issue(db: Session, issue_number: int) -> IssueReconciliation:
     rows = _order_generated_rows_for_issue(db, issue_number)
 
     planned_qty = 0
+    planned_rows = 0
     shipped_qty = 0
     shipped_rows = 0
     unshipped = []
-    for r in rows:
-        planned_qty += r.quantity or 0
+    for r, in_plan in rows:
+        if in_plan:
+            planned_qty += r.quantity or 0
+            planned_rows += 1
         actual_quantity = actual_shipment_quantity(r)
         if r.shipped_at is not None or actual_quantity > 0:
             shipped_rows += 1
             shipped_qty += actual_quantity
-        else:
+        elif in_plan and r.status != "停发":
             unshipped.append(r)
 
     code_map = _order_code_map(
@@ -355,7 +360,7 @@ def reconcile_issue(db: Session, issue_number: int) -> IssueReconciliation:
     return IssueReconciliation(
         issue_number=issue_number,
         publish_date=issue.publish_date,
-        planned_rows=len(rows),
+        planned_rows=planned_rows,
         planned_quantity=planned_qty,
         shipped_rows=shipped_rows,
         shipped_quantity=shipped_qty,

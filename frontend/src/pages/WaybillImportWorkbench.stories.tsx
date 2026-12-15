@@ -4,6 +4,7 @@ import { HttpResponse, http } from 'msw';
 import { reactRouterParameters, withRouter } from 'storybook-addon-remix-react-router';
 import WaybillImportWorkbench from './WaybillImportWorkbench';
 import type { ShippingGapDetail, WaybillImportBatch, WaybillImportRow } from '../api/shippingWaybills';
+import { designTokens } from '../theme';
 import { warehouseStockInImportReason } from './waybillImportUtils';
 
 const issue = {
@@ -308,6 +309,9 @@ export const Unresolved: Story = {
   play: async ({ canvas }) => {
     await expect(await canvas.findByText('运单核对工作台')).toBeVisible();
     await expect(await canvas.findByText('发货计划对账')).toBeVisible();
+    await expect(await canvas.findByText('计划总数')).toBeVisible();
+    await expect(await canvas.findByText('应发 1,320 份')).toBeVisible();
+    await expect(await canvas.findByText('核销基准')).toBeVisible();
     await expect(await canvas.findByText('未解释待补')).toBeVisible();
     await expect(await canvas.findByRole('button', { name: /^待核对\s*4行/ })).toHaveAttribute('aria-pressed', 'true');
     await expect(await canvas.findByRole('button', { name: /待人工匹配\s*4行/ })).toBeVisible();
@@ -338,7 +342,7 @@ export const ConfirmedWithPending: Story = {
     const returnButton = returnButtons.find((button) => button.classList.contains('waybill-return-button'))!;
     await expect(returnButton).toBeVisible();
     await expect(getComputedStyle(returnButton).color).toBe('rgb(255, 255, 255)');
-    await expect(getComputedStyle(returnButton).backgroundColor).toBe('rgb(0, 113, 227)');
+    await expect(returnButton).toHaveStyle({ backgroundColor: designTokens.color.brand });
   },
 };
 

@@ -4,7 +4,7 @@ from datetime import date
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.auth import require_admin
+from app.auth import require_order_editor
 from app.database import get_db
 from app.models import User
 from app.models.order_item import DeliveryMethod, Publication
@@ -27,7 +27,7 @@ def candidates(
     order_date_end: date | None = None,
     missing_only: bool = True,
     skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
-    db: Session = Depends(get_db), user: User = Depends(require_admin),
+    db: Session = Depends(get_db), user: User = Depends(require_order_editor),
 ):
     """按明细分页，仅列生效订阅/续订；总订单数按去重后的订单计算。"""
     return list_candidates(db, user.id, import_session_id=import_session_id, order_ids=order_ids,
@@ -37,12 +37,12 @@ def candidates(
 
 
 @router.post("/preview", response_model=CoveragePreviewOut)
-def preview(body: CoveragePreviewIn, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+def preview(body: CoveragePreviewIn, db: Session = Depends(get_db), user: User = Depends(require_order_editor)):
     """验证完整选中集合，返回前后日期及逐行错误，预览有效期 30 分钟。"""
     return preview_coverage(db, body, user.id)
 
 
 @router.post("/apply", response_model=CoverageApplyOut)
-def apply(body: CoverageApplyIn, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+def apply(body: CoverageApplyIn, db: Session = Depends(get_db), user: User = Depends(require_order_editor)):
     """重新检查权限和冲突，仅写入预览通过的日期；任一冲突整批不写。"""
     return apply_coverage(db, body.preview_id, user.id)

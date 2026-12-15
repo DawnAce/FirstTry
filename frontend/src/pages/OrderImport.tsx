@@ -108,7 +108,7 @@ function suggestCode(): string {
 }
 
 export default function OrderImport() {
-  const { isAdmin, canMutate } = useAuth();
+  const { isAdmin, canEditOrders } = useAuth();
   const queryClient = useQueryClient();
   const [modal, modalContext] = Modal.useModal();
   const [coverageOpen, setCoverageOpen] = useState(false);
@@ -240,7 +240,7 @@ export default function OrderImport() {
   };
 
   const handleRowClick = (row: ImportPreviewRow) => {
-    if (canMutate && row.decision === 'unresolved' && row.unresolved_product) {
+    if (isAdmin && row.decision === 'unresolved' && row.unresolved_product) {
       setAliasName(row.unresolved_product);
     } else {
       setDetailRow(row);
@@ -296,7 +296,7 @@ export default function OrderImport() {
     if (item.issue_review) return <OrderImportIssueReview review={item.issue_review} index={index}
       options={preview?.issue_review_options ?? []} value={value}
       confirmed={value != null && confirmedIssueNumbers[key] === value}
-      disabled={!isAdmin || previewMutation.isPending || commitMutation.isPending}
+      disabled={!canEditOrders || previewMutation.isPending || commitMutation.isPending}
       onChange={number => {
         setIssueSelections(previous => ({ ...previous, [key]: number }));
         setConfirmedIssueNumbers(previous => {
@@ -315,7 +315,7 @@ export default function OrderImport() {
           <InputNumber
             size="small"
             min={1}
-            disabled={!isAdmin || previewMutation.isPending || commitMutation.isPending}
+            disabled={!canEditOrders || previewMutation.isPending || commitMutation.isPending}
             placeholder="选填"
             aria-label={`明细 ${index + 1} 补期号`}
             style={{ width: 100 }}
@@ -338,7 +338,7 @@ export default function OrderImport() {
             size="small"
             placeholder="选填，如 2026-06"
             aria-label={`明细 ${index + 1} 补期次`}
-            disabled={!isAdmin || previewMutation.isPending || commitMutation.isPending}
+            disabled={!canEditOrders || previewMutation.isPending || commitMutation.isPending}
             style={{ width: 130 }}
             status={labelOverrides[key] && !isValidImportIssueLabel(labelOverrides[key]) ? 'error' : undefined}
             value={labelOverrides[key] ?? ''}
@@ -378,7 +378,7 @@ export default function OrderImport() {
       {!!row.reviews?.length && <Tag color={row.reviews.some(review => review.status === 'pending') ? 'orange' : 'green'}>
         {row.reviews.some(review => review.status === 'pending') ? `待核对 ${row.reviews.filter(review => review.status === 'pending').length} 项` : '识别已核对'}
       </Tag>}
-      <Button size="small" disabled={!isAdmin || previewMutation.isPending || commitMutation.isPending} onClick={() => setWorkflow({ number: row.external_order_no, kind: 'review' })}>核对／修改识别</Button>
+      <Button size="small" disabled={!canEditOrders || previewMutation.isPending || commitMutation.isPending} onClick={() => setWorkflow({ number: row.external_order_no, kind: 'review' })}>核对／修改识别</Button>
     </>}
   </Space>;
 
@@ -399,7 +399,7 @@ export default function OrderImport() {
             <Space direction="vertical">
               <Text type="secondary">{importReason(r) || '—'}</Text>
               {workflowActions(r)}
-              {r.decision === 'unresolved' && r.unresolved_product && (
+              {isAdmin && r.decision === 'unresolved' && r.unresolved_product && (
                 <Button type="link" size="small" icon={<PlusOutlined />} onClick={(e) => { e.stopPropagation(); openQuickAdd(r.unresolved_product!); }}>
                   加入商品库
                 </Button>
@@ -443,6 +443,7 @@ export default function OrderImport() {
   const pendingIssueCount = [...pendingIssueReviews.values()].reduce((sum, count) => sum + count, 0);
   const pendingReviewCount = preview?.pending_review_count ?? 0;
   const feeRows = preview?.rows.filter(row => row.is_shipping_fee && !row.source_id) ?? [];
+  const needsAdmin = !isAdmin && preview?.rows.some(row => row.decision === 'source_update' || !!row.fee_link_count);
   const previewBusy = previewMutation.isPending || commitMutation.isPending || refreshDraft.isPending;
   const commitResultUnknown = commitMutation.isError && isApiConnectionError(commitMutation.error);
   const isTaskFilter = previewFilter === 'issue_review' || previewFilter === 'review' || previewFilter === 'fee';
@@ -464,11 +465,11 @@ export default function OrderImport() {
       <PageHeader title="电商订单导入" description="预览、校验并导入各平台订单" actions={<Button href="/orders/sources">查看来源交易</Button>} />
       {modalContext}
       {preview && workflowRow && workflow && (workflow.kind === 'review' ? <OrderImportReviewEditor key={`${preview.session_id}:${workflowRow.external_order_no}`} row={workflowRow}
-        sessionId={preview.session_id} version={preview.version ?? 1} disabled={!isAdmin || commitMutation.isPending || previewMutation.isPending}
+        sessionId={preview.session_id} version={preview.version ?? 1} disabled={!canEditOrders || commitMutation.isPending || previewMutation.isPending}
         onApplied={acceptDraft} onClose={() => setWorkflow(null)} /> : <OrderImportFeeEditor key={`${preview.session_id}:${workflowRow.external_order_no}`} row={workflowRow}
         sessionId={preview.session_id} version={preview.version ?? 1} disabled={!isAdmin || commitMutation.isPending || previewMutation.isPending}
         onApplied={acceptDraft} onClose={() => setWorkflow(null)} />)}
-      {aliasName && <LinkProductAliasModal alias={aliasName} orderCount={unresolvedSummary.find(row => row.name === aliasName)?.count ?? 0}
+      {isAdmin && aliasName && <LinkProductAliasModal alias={aliasName} orderCount={unresolvedSummary.find(row => row.name === aliasName)?.count ?? 0}
         onClose={() => setAliasName(null)} onCreate={() => { openQuickAdd(aliasName); setAliasName(null); }}
         onLinked={() => { setAliasName(null); message.success('已关联到现有商品，原别名和参考价保留'); runPreview(); }} />}
 
@@ -477,7 +478,9 @@ export default function OrderImport() {
       {feeResults.length > 0 && <Card size="small" title={`本批运费后续处理 · ${feeResults.length} 笔`} style={{ marginBottom: 16 }}>
         <Space direction="vertical">{feeResults.map(fee => <Space key={fee.id} wrap><Text>{fee.external_order_no}</Text>
           <Tag color={fee.linked ? 'green' : 'orange'}>{fee.linked ? '已关联订阅' : '待关联订阅'}</Tag>
-          <Button href={`/orders/sources?source=${fee.id}${fee.linked ? '' : '&action=link'}`}>{fee.linked ? '查看关联并核对投递' : '继续关联此笔运费'}</Button>
+          <Button href={`/orders/sources?source=${fee.id}${isAdmin && !fee.linked ? '&action=link' : ''}`}>
+            {!isAdmin ? '查看运费记录' : fee.linked ? '查看关联并核对投递' : '继续关联此笔运费'}
+          </Button>
         </Space>)}<Text type="secondary">运费原件已保存；关联完成后，按实际需求另行核对邮局停投与中通生效刊期。</Text></Space>
       </Card>}
       {coverageOpen && (preview || importedOrderIds) && <OrderCoverageDrawer
@@ -570,10 +573,10 @@ export default function OrderImport() {
                 {unresolvedSummary.map((u) => (
                   <Space key={u.name} wrap style={{ justifyContent: 'space-between', width: '100%' }}>
                     <Text>{u.name} <Text type="secondary">× {u.count} 单</Text></Text>
-                    {canMutate ? <Space wrap>
+                    {isAdmin ? <Space wrap>
                       <Button type="primary" size="small" disabled={previewMutation.isPending || commitMutation.isPending} onClick={() => setAliasName(u.name)}>关联已有商品</Button>
                       <Button size="small" icon={<PlusOutlined />} disabled={previewMutation.isPending || commitMutation.isPending} onClick={() => openQuickAdd(u.name)}>新增商品</Button>
-                    </Space> : <Text type="secondary">只读账号不能修改商品关联</Text>}
+                    </Space> : <Text type="secondary">请管理员维护商品关联</Text>}
                   </Space>
                 ))}
                 <Text type="secondary" style={{ fontSize: 12 }}>同款促销可关联已有商品的别名；刊物、期限或投递规则不同时再新增商品。保存后同名订单一起重新识别，保留实际成交金额。</Text>
@@ -589,12 +592,12 @@ export default function OrderImport() {
               <Text type="secondary">共 {preview.rows.length} 笔 · 新建 {counts.import ?? 0} 单 · 仅保存交易 {counts.retain ?? 0} 笔{counts.source_update ? ` · 来源更新 ${counts.source_update} 笔` : ''}</Text>
             </div>}
             extra={
-              isAdmin ? (
+              canEditOrders && !needsAdmin ? (
                 <Button className="order-import-commit" type="primary" onClick={() => commitMutation.mutate()} loading={commitMutation.isPending} disabled={commitMutation.isPending || commitResultUnknown || !preview.can_commit || pendingIssueCount > 0 || pendingReviewCount > 0 || previewMutation.isPending || previewMutation.isError || refreshDraft.isPending}>
                   确认导入 {importableCount} 笔{counts.source_update ? `，更新 ${counts.source_update} 笔来源` : ''}
                 </Button>
               ) : (
-                <Text type="secondary">确认导入需管理员权限</Text>
+                <Text type="secondary">{needsAdmin ? '本批涉及来源更新或运费关联，请管理员重新预览并确认导入。' : '只读账号不能确认导入'}</Text>
               )
             }
           >
@@ -606,7 +609,7 @@ export default function OrderImport() {
                 {commitResultUnknown && <div>请到订单管理和来源交易核对；确认处理结果后再重新预览。</div>}</>} />}
             <div className="order-import-preview-tools" role="group" aria-label="批次工具">
               <Button type="text" size="small" href="/orders/sources">来源交易 <ExportOutlined aria-hidden /></Button>
-              {isAdmin && <>
+              {canEditOrders && <>
                 <Button type="text" size="small" icon={<ReloadOutlined aria-hidden />} onClick={() => refreshDraft.mutate()}
                   loading={refreshDraft.isPending} disabled={previewBusy}>刷新草稿</Button>
                 <Button type="text" size="small" onClick={() => setCoverageOpen(true)} disabled={previewBusy}>批量补订期</Button>
@@ -640,7 +643,7 @@ export default function OrderImport() {
             </section>}
             <div className="order-import-preview-scope">
               <Text type="secondary">{previewFilter === 'all' ? '全部记录' : previewFilterLabel}</Text>
-              {previewFilter === 'review' && pendingReviewCount > 0 && <Button type="link" size="small" disabled={previewBusy || !isAdmin} onClick={() => {
+              {previewFilter === 'review' && pendingReviewCount > 0 && <Button type="link" size="small" disabled={previewBusy || !canEditOrders} onClick={() => {
                 const row = preview.rows.find(row => row.decision === 'import' && row.reviews?.some(review => review.status === 'pending'));
                 if (row) setWorkflow({ number: row.external_order_no, kind: 'review' });
               }}>处理下一条</Button>}
@@ -687,7 +690,7 @@ export default function OrderImport() {
             )}
           />
         )}
-        open={drawerMode !== null}
+        open={drawerMode === 'detail' || (isAdmin && drawerMode === 'quick')}
         onClose={() => setDrawerMode(null)}
         size={drawerMode === 'detail' ? 640 : 560}
         rootClassName={`app-drawer-root${drawerMode === 'detail' ? ' order-import-detail-drawer' : ''}`}

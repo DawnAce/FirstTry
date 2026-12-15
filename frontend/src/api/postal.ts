@@ -109,6 +109,7 @@ export function replacePostalDelivery(id: number, body: PostalDeliveryReplacePay
 
 export interface PostalRenewalRow {
   status: 'pending' | 'needs_link';
+  review_reason?: string | null;
   order_id: number;
   order_code: string | null;
   external_order_no: string | null;
@@ -144,6 +145,10 @@ export interface PostalRenewalListOut {
     covered_count: number;
     needs_link_count: number;
   };
+}
+
+export function getPostalRenewalSummary(targetMonth: string) {
+  return api.get<PostalRenewalListOut['summary']>('/postal/renewals/summary', { params: { target_month: targetMonth } });
 }
 
 export function listPostalRenewals(targetMonth: string): Promise<AxiosResponse<PostalRenewalListOut>> {

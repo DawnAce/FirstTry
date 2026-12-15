@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.models.invoice import Invoice, InvoiceType
 from app.models.order import Order, OrderCommercialStatus, OrderStatus
+from app.schemas.financial_entity import EntityFilter
 from app.schemas.finance import InvoiceOrderRow, InvoiceOrdersOut, InvoiceOut
 
 # 工作台状态排序：需冲红最紧急 → 待开票 → 已开票。
@@ -108,13 +109,20 @@ def list_invoice_orders(
     db: Session,
     status: Optional[str] = None,
     q: Optional[str] = None,
+    entity_code: EntityFilter | None = None,
 ) -> InvoiceOrdersOut:
     """发票工作台：相关订单 + 每单发票登记 + 派生状态。
 
     ``status`` ∈ {pending, issued, needs_red_reversal} 过滤显示行；``q`` 模糊匹配
     订单号 / 付款方。``pending_count`` / ``needs_red_reversal_count`` 为全量汇总，不随筛选变化。
     """
-    invoices = db.query(Invoice).order_by(Invoice.id).all()
+    invoice_query = db.query(Invoice)
+    order_query = db.query(Order)
+    if entity_code:
+        condition = Order.entity_code == (None if entity_code == "pending" else entity_code)
+        order_query = order_query.filter(condition)
+        invoice_query = invoice_query.join(Order).filter(condition)
+    invoices = invoice_query.order_by(Invoice.id).all()
     by_order: dict[int, list[Invoice]] = {}
     for inv in invoices:
         by_order.setdefault(inv.order_id, []).append(inv)
@@ -124,7 +132,7 @@ def list_invoice_orders(
         conds.append(Order.id.in_(by_order.keys()))
     # 含 void：作废不会清退款 / 删正票，已开正票+退款仍需冲红是合规待办，不能因作废而消失。
     orders = (
-        db.query(Order)
+        order_query
         .filter(Order.status.in_((OrderStatus.active, OrderStatus.void)))
         .filter(or_(*conds))
         .all()
@@ -157,6 +165,7 @@ def list_invoice_orders(
             InvoiceOrderRow(
                 order_id=o.id,
                 order_code=o.order_code,
+                entity_code=o.entity_code,
                 payer_name=o.payer_name,
                 order_date=o.order_date,
                 total_amount=order_total,

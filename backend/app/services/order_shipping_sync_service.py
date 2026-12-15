@@ -17,6 +17,7 @@ from app.models import (
     Order,
     OrderCommercialStatus,
     OrderStatus,
+    PostalAddressChange,
     PublicationSchedule,
     ShippingDetail,
 )
@@ -39,13 +40,18 @@ from app.schemas.order import (
     OrderShippingSyncSummary,
 )
 from app.services.address_service import normalize_address
+from app.cache import invalidate_overview_cache
+from app.services.shipping_plan import valid_shipping_plan_row
 from app.services.order_event_logger import log_event
 from app.services.order_delivery_policy import (
+    applies_to_issue,
+    has_actual_shipment,
     managed_target_ids,
     refund_delivery_stops,
     refund_stops_issue,
     target_channel,
 )
+from app.services.postal_delivery_service import address_histories, postal_recipient_on
 
 
 SYNC_FIELDS = (
@@ -124,12 +130,28 @@ def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = F
         )
 
     stops = refund_delivery_stops(db, [order_id], lock=lock).get(order_id, ())
-    candidates, items = _build_candidates(
-        order, issue_number, issue.publish_date,
-        managed_target_ids(db, [item.id for item in order.items], lock=lock), stops,
-    )
+    item_ids = [item.id for item in order.items]
+    managed = managed_target_ids(db, item_ids, lock=lock)
+    histories = address_histories(db, item_ids, lock=lock) if managed else {}
+    candidates, items = _build_candidates(order, issue_number, issue.publish_date, managed, stops, histories)
     writes: list[PlannedShippingWrite] = []
     summary = OrderShippingSyncSummary(skipped=len(items))
+    # 历史换版可能只关闭了旧分配，已有计划仍绑定旧目标。整单一次核对。
+    old_targets = {
+        target.id for candidate in candidates
+        for allocation in candidate.item.allocations if allocation.id != candidate.target.allocation_id
+        for target in allocation.targets
+    }
+    prior_plans = {}
+    if old_targets:
+        query = db.query(ShippingDetail).filter(
+            ShippingDetail.issue_number == issue_number,
+            ShippingDetail.order_id == order.id,
+            ShippingDetail.fulfillment_target_id.in_(old_targets),
+            valid_shipping_plan_row(),
+        ).order_by(ShippingDetail.id)
+        for row in (query.populate_existing().with_for_update() if lock else query):
+            prior_plans.setdefault(row.order_item_id, row)
 
     for candidate in candidates:
         summary.candidates += 1
@@ -139,6 +161,11 @@ def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = F
             continue
         linked = _find_linked_detail(db, issue_number, candidate, lock=lock)
         if linked is None:
+            if candidate.item.id in prior_plans:
+                summary.conflicts += 1
+                items.append(_preview_item("conflict", candidate, prior_plans[candidate.item.id],
+                                           "本期已有旧履约版本的发货明细，请先核对"))
+                continue
             possible_duplicate = _find_possible_manual_duplicate(db, issue_number, candidate, lock=lock)
             if possible_duplicate is not None:
                 summary.conflicts += 1
@@ -154,6 +181,11 @@ def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = F
                 summary.to_create += 1
                 writes.append(PlannedShippingWrite(candidate, None, len(items)))
                 items.append(_preview_item("create", candidate, None, None))
+            continue
+
+        if has_actual_shipment(linked):
+            summary.skipped += 1
+            items.append(_preview_item("skip", candidate, linked, "已实寄，保留当期原记录"))
             continue
 
         if linked.sync_status == ShippingDetailSyncStatus.orphaned:
@@ -262,6 +294,8 @@ def apply_order_shipping_sync_with_counts(
             preview.summary.to_create = preview.summary.to_update = 0
             preview.summary.skipped += len(written)
         db.commit()
+        if written:
+            invalidate_overview_cache()
     except IntegrityError as exc:
         db.rollback()
         if _is_order_target_issue_unique_violation(exc):
@@ -324,6 +358,7 @@ def _build_candidates(
     publish_date: date,
     managed: set[int],
     stops: Iterable[tuple[int | None, int | None]],
+    histories: dict[int, list[PostalAddressChange]],
 ) -> tuple[list[SyncCandidate], list[OrderShippingSyncItem]]:
     candidates: list[SyncCandidate] = []
     skipped: list[OrderShippingSyncItem] = []
@@ -362,9 +397,10 @@ def _build_candidates(
             if target_channel(item, target, managed) != ShippingChannel.zto_outsource:
                 skipped.append(_skip_item(order.id, item.id, target.id, "非中通外包目标"))
                 continue
-            if not _target_applies_to_issue(target, issue_number):
+            if not applies_to_issue(target, issue_number):
                 continue
-            if not target.recipient_name or not target.recipient_address:
+            recipient = postal_recipient_on(target, publish_date, histories.get(target.id, []))
+            if not recipient[0] or not recipient[2]:
                 skipped.append(_skip_item(order.id, item.id, target.id, "收件人姓名或地址缺失"))
                 continue
             candidates.append(
@@ -372,7 +408,7 @@ def _build_candidates(
                     order=order,
                     item=item,
                     target=target,
-                    data=_candidate_data(order, item, target, issue_number),
+                    data=_candidate_data(order, item, target, issue_number, recipient),
                 )
             )
     return candidates, skipped
@@ -405,14 +441,6 @@ def _is_order_target_issue_unique_violation(exc: IntegrityError) -> bool:
     return "uq_shipping_detail_order_target_issue" in text
 
 
-def _target_applies_to_issue(target: FulfillmentTarget, issue_number: int) -> bool:
-    if target.effective_from_issue is not None and issue_number < target.effective_from_issue:
-        return False
-    if target.effective_until_issue is not None and issue_number > target.effective_until_issue:
-        return False
-    return True
-
-
 def _select_allocation(
     allocations: Iterable[FulfillmentAllocation],
     issue_number: int,
@@ -420,8 +448,7 @@ def _select_allocation(
     candidates = [
         alloc
         for alloc in allocations
-        if (alloc.effective_from_issue is None or alloc.effective_from_issue <= issue_number)
-        and (alloc.effective_until_issue is None or alloc.effective_until_issue >= issue_number)
+        if applies_to_issue(alloc, issue_number)
     ]
     if not candidates:
         return None
@@ -433,8 +460,12 @@ def _candidate_data(
     item: OrderItem,
     target: FulfillmentTarget,
     issue_number: int,
+    recipient: tuple[str, str | None, str, str | None] | None = None,
 ) -> dict:
-    parsed_address = _normalize_address(target.recipient_address)
+    name, phone, address, _ = recipient or (
+        target.recipient_name, target.recipient_phone, target.recipient_address, target.recipient_postal_code,
+    )
+    parsed_address = _normalize_address(address)
     notes = f"订单 {order.order_code or order.id}；明细 {item.id}；履约类型 {item.fulfillment_type.value}"
     platform, store = normalize_source(order.source_platform, order.source_store)
     if platform:
@@ -453,9 +484,9 @@ def _candidate_data(
         "transport": "中通物流",
         "frequency": "周",
         "status": "正常",
-        "name": target.recipient_name,
+        "name": name,
         "address": parsed_address,
-        "phone": target.recipient_phone,
+        "phone": phone,
         "quantity": target.quantity,
         "notes": notes,
         "extra_info": f"order_item_id={item.id}; fulfillment_target_id={target.id}",
@@ -475,6 +506,40 @@ def _normalize_address(address: str) -> str:
     if isinstance(parsed, dict) and parsed.get("address"):
         return parsed["address"]
     return address
+
+
+def rebind_unshipped_plans(
+    db: Session, item: OrderItem, effective_from_issue: int,
+    replacements: dict[int, FulfillmentTarget], *, can_manage_shipping: bool,
+) -> list[int]:
+    """一对一换址保留原计划行 ID；实发、人工调整或份数拆合都不能被自动重写。"""
+    plans = db.query(ShippingDetail).filter(
+        ShippingDetail.order_item_id == item.id, ShippingDetail.issue_number >= effective_from_issue,
+        ShippingDetail.complaint_makeup_item_id.is_(None),
+        ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
+        ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned,
+    ).order_by(ShippingDetail.id).populate_existing().with_for_update().all()
+    if plans and not can_manage_shipping:
+        raise HTTPException(403, "换址范围内已有发货计划，请由管理员处理")
+    for row in plans:
+        if has_actual_shipment(row):
+            raise HTTPException(409, f"第 {row.issue_number} 期已实寄，请选择尚未发货的后续生效期")
+        if (row.source_type != ShippingDetailSourceType.order_generated
+                or row.sync_status != ShippingDetailSyncStatus.synced
+                or row.actual_adjusted_at or row.actual_address or row.actual_name or row.actual_phone
+                or row.tracking_no or row.deferrals or row.fulfillment_adjustments):
+            raise HTTPException(409, f"第 {row.issue_number} 期已有人工调整或合寄安排，请先核对发货计划")
+        target = replacements.get(row.fulfillment_target_id)
+        if (not target or target.quantity != row.quantity
+                or target.shipping_channel != ShippingChannel.zto_outsource
+                or not applies_to_issue(target, row.issue_number)):
+            raise HTTPException(409, f"第 {row.issue_number} 期已有计划，无法一一对应新收件目标，请先核对")
+        row.fulfillment_target_id = target.id
+        row.extra_info = f"order_item_id={item.id}; fulfillment_target_id={target.id}"
+        row.name = target.recipient_name
+        row.phone = target.recipient_phone
+        row.address = _normalize_address(target.recipient_address)
+    return [row.id for row in plans]
 
 
 def _find_linked_detail(
@@ -503,8 +568,9 @@ def _find_possible_manual_duplicate(
     query = db.query(ShippingDetail).filter(
         ShippingDetail.issue_number == issue_number,
         ShippingDetail.order_id.is_(None),
-        ShippingDetail.name == candidate.target.recipient_name,
-        ShippingDetail.phone == candidate.target.recipient_phone,
+        valid_shipping_plan_row(),
+        ShippingDetail.name == candidate.data["name"],
+        ShippingDetail.phone == candidate.data["phone"],
     )
     return (query.populate_existing().with_for_update() if lock else query).first()
 
@@ -532,7 +598,7 @@ def _preview_item(
         order_item_id=candidate.item.id,
         fulfillment_target_id=candidate.target.id,
         shipping_detail_id=detail.id if detail else None,
-        name=candidate.target.recipient_name,
+        name=detail.name if action == "skip" and detail else candidate.data["name"],
         quantity=candidate.target.quantity,
         reason=reason,
         diff=diff,

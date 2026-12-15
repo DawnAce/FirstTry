@@ -9,8 +9,8 @@ from typing import Iterable, Optional
 from app.services.order_source_identity import canonical_platform
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session, contains_eager, selectinload
 
 from app.models import (
     FulfillmentAllocation,
@@ -22,15 +22,18 @@ from app.models import (
     PublicationSchedule,
 )
 from app.models.fulfillment_target import TargetStatus
-from app.services.order_delivery_progress import postal_target_clause
 from app.models.order import OrderStatus
-from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES, refund_delivery_stops
+from app.services.order_delivery_policy import (
+    NON_SHIPPABLE_COMMERCIAL_STATUSES, postal_target_clause, refund_delivery_stops,
+    targets_by_date, targets_on_date,
+)
 from app.services.postal_delivery_service import next_delivery_number, period_mismatch_detail, postal_recipient_on
 from app.models.order_item import (
     DeliveryMethod,
     FulfillmentType,
     OrderItemStatus,
     Publication,
+    PublicationFormat,
 )
 from app.models.postal_delivery import PostalDeliverySourceType
 
@@ -69,28 +72,6 @@ def _same_reader(delivery: PostalDelivery, target: FulfillmentTarget) -> bool:
     )
 
 
-def _latest_targets_for_item(db: Session, item_id: int) -> list[FulfillmentTarget]:
-    latest_version = (
-        db.query(func.max(FulfillmentAllocation.version_no))
-        .filter(FulfillmentAllocation.order_item_id == item_id)
-        .scalar()
-    )
-    if latest_version is None:
-        return []
-    return (
-        db.query(FulfillmentTarget)
-        .join(FulfillmentAllocation, FulfillmentAllocation.id == FulfillmentTarget.allocation_id)
-        .filter(
-            FulfillmentAllocation.order_item_id == item_id,
-            FulfillmentAllocation.version_no == latest_version,
-            FulfillmentTarget.status == TargetStatus.active,
-            postal_target_clause(),
-        )
-        .order_by(FulfillmentTarget.id)
-        .all()
-    )
-
-
 def _unique_target(
     delivery: PostalDelivery,
     targets: list[FulfillmentTarget],
@@ -126,7 +107,7 @@ def diagnose_exact_delivery_link(
         item
         for item in order.items
         if item.status == OrderItemStatus.active
-        and item.fulfillment_type == FulfillmentType.subscription
+        and item.fulfillment_type in (FulfillmentType.subscription, FulfillmentType.extension)
         and item.delivery_method == DeliveryMethod.post_office
     ]
     if not items:
@@ -135,7 +116,7 @@ def diagnose_exact_delivery_link(
         return "item_not_unique", "订单存在多条邮局订阅明细，需人工核对", order, None, None
 
     item = items[0]
-    target = _unique_target(delivery, _latest_targets_for_item(db, item.id))
+    target = _unique_target(delivery, targets_on_date(db, item.id, delivery.coverage_start_date or date.today()))
     if target is None:
         return "target_not_unique", "无法唯一确定订单收件人，需人工核对", order, item, None
     return "ready", "可自动关联来源订单", order, item, target
@@ -147,7 +128,7 @@ def diagnose_exact_delivery_links(
 ) -> dict[int, tuple[str, str]]:
     """Bulk form of :func:`diagnose_exact_delivery_link` for list pages.
 
-    Orders, items and latest targets are loaded in bounded queries instead of
+    Orders, items and effective targets are loaded in bounded queries instead of
     re-running the full diagnosis for every visible delivery row.
     """
     results: dict[int, tuple[str, str]] = {}
@@ -181,7 +162,7 @@ def diagnose_exact_delivery_links(
         orders_by_external.setdefault((order.external_order_no or "").strip(), []).append(order)
 
     eligible_items: dict[int, list[OrderItem]] = {}
-    item_ids: list[int] = []
+    target_keys: dict[int, tuple[int, date]] = {}
     for delivery in unresolved:
         matches = orders_by_external.get((delivery.external_order_no or "").strip(), [])
         if not matches:
@@ -194,44 +175,14 @@ def diagnose_exact_delivery_links(
             item
             for item in matches[0].items
             if item.status == OrderItemStatus.active
-            and item.fulfillment_type == FulfillmentType.subscription
+            and item.fulfillment_type in (FulfillmentType.subscription, FulfillmentType.extension)
             and item.delivery_method == DeliveryMethod.post_office
         ]
         eligible_items[delivery.id] = items
         if len(items) == 1:
-            item_ids.append(items[0].id)
+            target_keys[delivery.id] = (items[0].id, delivery.coverage_start_date or date.today())
 
-    targets_by_item: dict[int, list[FulfillmentTarget]] = {}
-    if item_ids:
-        latest = (
-            db.query(
-                FulfillmentAllocation.order_item_id.label("item_id"),
-                func.max(FulfillmentAllocation.version_no).label("version_no"),
-            )
-            .filter(FulfillmentAllocation.order_item_id.in_(item_ids))
-            .group_by(FulfillmentAllocation.order_item_id)
-            .subquery()
-        )
-        targets = (
-            db.query(FulfillmentTarget)
-            .join(
-                FulfillmentAllocation,
-                FulfillmentAllocation.id == FulfillmentTarget.allocation_id,
-            )
-            .join(
-                latest,
-                and_(
-                    latest.c.item_id == FulfillmentAllocation.order_item_id,
-                    latest.c.version_no == FulfillmentAllocation.version_no,
-                ),
-            )
-            .filter(FulfillmentTarget.status == TargetStatus.active, postal_target_clause())
-            .order_by(FulfillmentTarget.id)
-            .all()
-        )
-        for target in targets:
-            targets_by_item.setdefault(target.order_item_id, []).append(target)
-
+    targets = targets_by_date(db, target_keys.values())
     for delivery in unresolved:
         if delivery.id in results:
             continue
@@ -242,7 +193,7 @@ def diagnose_exact_delivery_links(
         if len(items) != 1:
             results[delivery.id] = ("item_not_unique", "订单存在多条邮局订阅明细，需人工核对")
             continue
-        target = _unique_target(delivery, targets_by_item.get(items[0].id, []))
+        target = _unique_target(delivery, targets[target_keys[delivery.id]])
         results[delivery.id] = (
             ("ready", "可自动关联来源订单")
             if target is not None
@@ -296,20 +247,18 @@ def sync_applied_delivery_recipient_to_target(
     snapshot.  Only an explicitly applied address ticket authorises replacing
     the target snapshot during back-linking.
     """
-    from app.models import PostalTicket, PostalTicketType
-
-    has_applied_change = db.query(PostalTicket.id).filter(
-        PostalTicket.postal_delivery_id == delivery.id,
-        PostalTicket.type == PostalTicketType.address,
-        PostalTicket.applied_to_order.is_(True),
-    ).first()
-    if not has_applied_change:
+    changes = db.query(PostalAddressChange).filter(
+        PostalAddressChange.postal_delivery_id == delivery.id,
+        PostalAddressChange.applied_to_order.is_(True),
+    ).all()
+    if not changes:
         return False
 
-    target.recipient_name = delivery.recipient_name
-    target.recipient_phone = delivery.recipient_phone or target.recipient_phone
-    target.recipient_address = delivery.recipient_address
-    target.recipient_postal_code = delivery.recipient_postal_code or target.recipient_postal_code
+    name, phone, address, postal_code = postal_recipient_on(delivery, date.today(), changes)
+    target.recipient_name = name
+    target.recipient_phone = phone or target.recipient_phone
+    target.recipient_address = address
+    target.recipient_postal_code = postal_code or target.recipient_postal_code
     return True
 
 
@@ -364,24 +313,32 @@ def link_deliveries_for_order(db: Session, order: Order) -> dict:
     )
 
 
-def _prior_year_refund_stops(
-    db: Session, target_month: date, order_ids: set[int], *, lock: bool = False,
-) -> set[tuple[int, int | None]]:
-    """当年可由原订户收完；停发退款不得跨年续投。"""
+def _refund_cutoffs(
+    db: Session, order_ids: set[int], *, lock: bool,
+) -> dict[tuple[int, int | None], date]:
+    """原坑位允许赠阅收完。新投递段只能覆盖停发前的权益。"""
     stops = refund_delivery_stops(db, order_ids, lock=lock)
     issues = {number for entries in stops.values() for _, number in entries if number is not None}
-    dates = dict(db.query(PublicationSchedule.issue_number, PublicationSchedule.publish_date).filter(
-        PublicationSchedule.issue_number.in_(issues), PublicationSchedule.is_suspended.is_(False),
-    ).all()) if issues else {}
-    year_start = date(target_month.year, 1, 1)
-    return {(order_id, item_id) for order_id, entries in stops.items() for item_id, number in entries
-            if number is None or (number in dates and dates[number] < year_start)}
+    dates = {}
+    if issues:
+        query = db.query(PublicationSchedule.issue_number, PublicationSchedule.publish_date).filter(
+            PublicationSchedule.issue_number.in_(issues), PublicationSchedule.is_suspended.is_(False),
+        )
+        dates = dict((query.with_for_update() if lock else query).all())
+    cutoffs = {}
+    for order_id, entries in stops.items():
+        for item_id, number in entries:
+            scope = (order_id, item_id)
+            # 无期号的整条明细停发，或旧记录无法对应正式期号，都不得自动续投。
+            cutoffs[scope] = min(cutoffs.get(scope, date.max), dates.get(number, date.min))
+    return cutoffs
 
 
 def _renewal_candidates(
     db: Session,
     month_start: date,
     month_end: date,
+    *, item_ids: set[int] | None = None, lock: bool = False,
 ) -> list[tuple[Order, OrderItem, FulfillmentTarget]]:
     latest = (
         db.query(
@@ -391,35 +348,34 @@ def _renewal_candidates(
         .group_by(FulfillmentAllocation.order_item_id)
         .subquery()
     )
-    return (
+    query = (
         db.query(Order, OrderItem, FulfillmentTarget)
         .join(OrderItem, OrderItem.order_id == Order.id)
         .join(latest, latest.c.item_id == OrderItem.id)
-        .join(
-            FulfillmentAllocation,
-            and_(
-                FulfillmentAllocation.order_item_id == OrderItem.id,
-                FulfillmentAllocation.version_no == latest.c.version_no,
-            ),
-        )
+        .join(FulfillmentAllocation, FulfillmentAllocation.order_item_id == OrderItem.id)
+        .options(contains_eager(FulfillmentTarget.allocation))
         .join(FulfillmentTarget, FulfillmentTarget.allocation_id == FulfillmentAllocation.id)
         .filter(
             Order.status == OrderStatus.active,
+            or_(FulfillmentAllocation.version_no == latest.c.version_no,
+                FulfillmentAllocation.effective_until_issue.isnot(None)),
             # 手工单可能没有商业状态；全退在数据库使用 refunded。
             or_(Order.commercial_status.is_(None), Order.commercial_status.not_in(NON_SHIPPABLE_COMMERCIAL_STATUSES)),
             OrderItem.status == OrderItemStatus.active,
-            OrderItem.fulfillment_type == FulfillmentType.subscription,
+            OrderItem.fulfillment_type.in_((FulfillmentType.subscription, FulfillmentType.extension)),
+            OrderItem.publication_format == PublicationFormat.paper,
             OrderItem.delivery_method == DeliveryMethod.post_office,
             OrderItem.coverage_start_date.is_not(None),
             OrderItem.coverage_end_date.is_not(None),
             OrderItem.coverage_start_date <= month_end,
             OrderItem.coverage_end_date >= month_start,
             FulfillmentTarget.status == TargetStatus.active,
+            OrderItem.id.in_(item_ids) if item_ids is not None else True,
             postal_target_clause(),
         )
         .order_by(Order.id, OrderItem.id, FulfillmentTarget.id)
-        .all()
     )
+    return (query.populate_existing().with_for_update() if lock else query).all()
 
 
 def _proposed_segment(item: OrderItem, month_start: date) -> tuple[date, date]:
@@ -470,10 +426,8 @@ def _matches_candidate(
 
 def _is_stopped_candidate(
     order: Order, item: OrderItem, target: FulfillmentTarget,
-    deliveries: list[PostalDelivery], stops: set[tuple[int, int | None]],
+    deliveries: list[PostalDelivery],
 ) -> bool:
-    if (order.id, None) in stops or (order.id, item.id) in stops:
-        return True
     return any(delivery.slot_status != "normal" and (
         _matches_candidate(delivery, order, target)
         or (delivery.order_id == order.id and (
@@ -483,37 +437,70 @@ def _is_stopped_candidate(
     ) for delivery in deliveries)
 
 
-def list_renewals(db: Session, target_month: str) -> dict:
+def list_renewals(db: Session, target_month: str, *, summary_only: bool = False) -> dict:
     month_start, month_end = month_range(target_month)
-    candidates = _renewal_candidates(db, month_start, month_end)
+    return _renewal_rows(db, month_start, month_end, _renewal_candidates(db, month_start, month_end),
+                         summary_only=summary_only)
+
+
+def _renewal_rows(
+    db: Session, month_start: date, month_end: date,
+    candidates: list[tuple[Order, OrderItem, FulfillmentTarget]], *,
+    summary_only: bool = False, lock: bool = False,
+) -> dict:
     order_ids = {order.id for order, _, _ in candidates}
     external_nos = {order.external_order_no for order, _, _ in candidates if order.external_order_no}
     relevant = []
     if candidates:
-        relevant = (
+        target_orders = {target.id: order.id for order, _, target in candidates}
+        query = (
             db.query(PostalDelivery)
             .filter(
                 PostalDelivery.is_archived.is_(False),
                 or_(
                     PostalDelivery.order_id.in_(order_ids),
+                    PostalDelivery.fulfillment_target_id.in_(target_orders),
                     PostalDelivery.external_order_no.in_(external_nos) if external_nos else False,
                 ),
             )
             .order_by(PostalDelivery.coverage_end_date.desc(), PostalDelivery.id.desc())
-            .all()
         )
+        relevant = (query.populate_existing().with_for_update() if lock else query).all()
 
-    schedule = db.query(PublicationSchedule).filter(PublicationSchedule.issue_number.isnot(None), PublicationSchedule.is_suspended.is_(False)).order_by(PublicationSchedule.issue_number).all()
+    cutoffs = _refund_cutoffs(db, order_ids, lock=lock)
+    bounds = {
+        number for _, _, target in candidates
+        for version in (target.allocation, target)
+        for number in (version.effective_from_issue, version.effective_until_issue)
+        if number is not None
+    }
+    schedule = db.query(PublicationSchedule.issue_number, PublicationSchedule.publish_date).filter(
+        PublicationSchedule.issue_number >= min(bounds),
+        PublicationSchedule.is_suspended.is_(False),
+    ).order_by(PublicationSchedule.issue_number).all() if bounds else []
     windows = {}
-    for _, item, target in candidates:
+    split_months: dict[int, set[date]] = defaultdict(set)
+    for order, item, target in candidates:
         start, end = _proposed_segment(item, month_start)
-        if target.effective_from_issue is not None:
-            first = next((row for row in schedule if row.issue_number >= target.effective_from_issue), None)
-            if first is None:
-                continue
-            start = max(start, first.publish_date)
-        if target.effective_until_issue is not None:
-            following = next((row for row in schedule if row.issue_number > target.effective_until_issue), None)
+        cutoff = min(cutoffs.get((order.id, None), date.max), cutoffs.get((order.id, item.id), date.max))
+        if cutoff <= max(start, item.coverage_start_date):
+            continue
+        end = min(end, cutoff - timedelta(days=1))
+        versions = (target.allocation, target)
+        start_issue = max((v.effective_from_issue for v in versions if v.effective_from_issue is not None), default=None)
+        end_issue = min((v.effective_until_issue for v in versions if v.effective_until_issue is not None), default=None)
+        if start_issue is not None:
+            first = next((row for row in schedule if row.issue_number >= start_issue), None)
+            # 历史初版只有起始期号但缺早期年历时，避免把后录入的刊期当成初版起点。
+            if first is not None and (first.issue_number == start_issue or target.allocation.version_no > 1
+                                      or target.effective_from_issue is not None):
+                start = max(start, first.publish_date)
+                if target.allocation.version_no > 1 and first.publish_date.day > 1:
+                    split_months[item.id].add(first.publish_date.replace(day=1))
+            elif target.effective_from_issue is not None or target.allocation.version_no > 1:
+                continue  # 无对应刊期不得启用新版，老单初始分配沿用正式订期。
+        if end_issue is not None:
+            following = next((row for row in schedule if row.issue_number > end_issue), None)
             if following is None:
                 continue
             end = min(end, following.publish_date - timedelta(days=1))
@@ -521,21 +508,43 @@ def list_renewals(db: Session, target_month: str) -> dict:
             windows[target.id] = (start, end)
     candidates = [row for row in candidates if row[2].id in windows]
     changes_by_delivery: dict[int, list[PostalAddressChange]] = defaultdict(list)
-    if relevant:
+    if relevant and not summary_only:
         for change in db.query(PostalAddressChange).filter(
             PostalAddressChange.postal_delivery_id.in_([row.id for row in relevant]),
             PostalAddressChange.applied_to_order.is_(True),
         ):
             changes_by_delivery[change.postal_delivery_id].append(change)
-    stops = _prior_year_refund_stops(db, month_start, order_ids)
-    candidates = [row for row in candidates if not _is_stopped_candidate(*row, relevant, stops)]
+    linked_ids = {row.fulfillment_target_id for row in relevant if row.fulfillment_target_id}
+    allocations = {}
+    if linked_ids:
+        query = db.query(FulfillmentTarget.id, FulfillmentTarget.allocation_id).filter(
+            FulfillmentTarget.id.in_(linked_ids),
+        )
+        allocations = dict((query.with_for_update() if lock else query).all())
+    by_order: dict[int, list[PostalDelivery]] = defaultdict(list)
+    by_external: dict[str, list[PostalDelivery]] = defaultdict(list)
+    for delivery in relevant:
+        linked_order = target_orders.get(delivery.fulfillment_target_id, delivery.order_id)
+        if linked_order is not None:
+            by_order[linked_order].append(delivery)
+        elif delivery.external_order_no:
+            by_external[delivery.external_order_no].append(delivery)
     rows = []
     covered = 0
     needs_link = 0
     pending_order_ids = set()
     pending_copies = 0
+    pending_count = 0
     for order, item, target in candidates:
-        matches = [delivery for delivery in relevant if delivery.slot_status == "normal"
+        related = by_order[order.id] + by_external.get(order.external_order_no, [])
+        if _is_stopped_candidate(order, item, target, related):
+            continue
+        segment_start, segment_end = windows[target.id]
+        # 月中换版当月不可同时向两个版本计费。先办理此前的完整月份。
+        for split in split_months[item.id]:
+            if month_start < split <= segment_end:
+                segment_end = split - timedelta(days=1)
+        matches = [delivery for delivery in related if delivery.slot_status == "normal"
                    and _matches_candidate(delivery, order, target)]
         overlap = next((
             delivery for delivery in matches
@@ -548,7 +557,7 @@ def list_renewals(db: Session, target_month: str) -> dict:
             # 同一来源订单存在尚未能唯一分配给收件人的覆盖记录时，宁可阻止生成，
             # 交给“补齐关联”处理，也不能冒险制造重复投递。
             overlap = next((
-                delivery for delivery in relevant
+                delivery for delivery in related
                 if delivery.slot_status == "normal"
                 and delivery.fulfillment_target_id is None
                 and (
@@ -560,25 +569,51 @@ def list_renewals(db: Session, target_month: str) -> dict:
                 and delivery.coverage_start_date <= month_end
                 and delivery.coverage_end_date >= month_start
             ), None)
-        if overlap and overlap.fulfillment_target_id == target.id:
+        required_start = max(segment_start, item.coverage_start_date)
+        required_end = min(segment_end, item.coverage_end_date, month_end)
+        if (overlap and overlap.fulfillment_target_id == target.id
+                and overlap.coverage_start_date <= required_start and overlap.coverage_end_date >= required_end
+                and (overlap.copies or 0) >= (target.quantity or 1)):
             covered += 1
             continue
-        status = "needs_link" if overlap else "pending"
-        if overlap:
+        previous_version = next((
+            row for row in related
+            if row.order_item_id == item.id and row.fulfillment_target_id
+            and allocations.get(row.fulfillment_target_id) != target.allocation_id
+            and row.coverage_start_date and row.coverage_end_date
+            and row.coverage_start_date <= segment_end and row.coverage_end_date >= segment_start
+        ), None)
+        reason = None
+        if previous_version:
+            overlap = previous_version
+            reason = "同一订阅的其他履约版本已登记投递，请核对原段截止日期"
+        elif overlap:
+            reason = "同源投递记录需核对关联、日期或份数"
+        elif month_start in split_months[item.id]:
+            reason = "月中换版涉及两段投递，请核对当月份数及分段金额"
+        status = "needs_link" if reason else "pending"
+        if reason:
             needs_link += 1
         else:
             pending_order_ids.add(order.id)
+            pending_count += 1
             pending_copies += target.quantity or 1
-        previous = next((
-            delivery for delivery in matches
-            if delivery.coverage_end_date and delivery.coverage_end_date < month_start
-        ), None)
-        segment_start, segment_end = windows[target.id]
+        if summary_only:
+            continue
+        previous = max(
+            (delivery for delivery in matches if delivery.coverage_end_date and delivery.coverage_end_date < month_start),
+            key=lambda rec: rec.coverage_end_date, default=None,
+        )
+        # 中间缺月只补到下一条已有投递段之前，避免重叠。
+        for delivery in matches:
+            if delivery.coverage_start_date and month_end < delivery.coverage_start_date <= segment_end:
+                segment_end = delivery.coverage_start_date - timedelta(days=1)
         name, phone, address, postal_code = postal_recipient_on(
             target, segment_start, [change for rec in matches for change in changes_by_delivery[rec.id]],
         )
         rows.append({
             "status": status,
+            "review_reason": reason,
             "order_id": order.id,
             "order_code": order.order_code,
             "external_order_no": order.external_order_no,
@@ -605,13 +640,13 @@ def list_renewals(db: Session, target_month: str) -> dict:
 
     rows.sort(key=lambda row: (row["status"] != "pending", row["recipient_name"], row["order_id"]))
     return {
-        "target_month": target_month,
+        "target_month": month_start.strftime("%Y-%m"),
         "rows": rows,
-        "total": len(rows),
+        "total": pending_count + needs_link,
         "summary": {
-            "candidate_count": len(candidates),
+            "candidate_count": covered + pending_count + needs_link,
             "pending_order_count": len(pending_order_ids),
-            "pending_detail_count": sum(row["status"] == "pending" for row in rows),
+            "pending_detail_count": pending_count,
             "pending_copies": pending_copies,
             "covered_count": covered,
             "needs_link_count": needs_link,
@@ -634,7 +669,7 @@ def generate_renewals(
 
     # 当前读加父订单锁，与退款/取消串行；后续查询即使使用了旧快照也不能续投终止订单。
     selected_orders = (
-        db.query(Order.id, Order.status, Order.commercial_status)
+        db.query(Order.id, Order.status, Order.commercial_status, Order.external_order_no, OrderItem.id.label("item_id"))
         .join(OrderItem, OrderItem.order_id == Order.id)
         .join(FulfillmentTarget, FulfillmentTarget.order_item_id == OrderItem.id)
         .filter(FulfillmentTarget.id.in_(target_ids))
@@ -646,22 +681,17 @@ def generate_renewals(
         row.id for row in selected_orders
         if row.status == OrderStatus.active and row.commercial_status not in NON_SHIPPABLE_COMMERCIAL_STATUSES
     }
-    prior_year_stops = _prior_year_refund_stops(db, month_start, eligible_order_ids, lock=True)
-    # 把可唯一确认的历史名册补成正式关联，再锁定目标防止重复生成。
-    link_result = link_exact_deliveries(db, commit=False)
-    (
-        db.query(FulfillmentTarget.id)
-        .filter(FulfillmentTarget.id.in_(target_ids))
-        .with_for_update()
-        .all()
-    )
-    candidate_map = {
-        target.id: (order, item, target)
-        for order, item, target in _renewal_candidates(db, month_start, month_end)
-    }
+    # 父单和目标已加锁，仅补齐本批所选订单对应的历史名册。
+    external_nos = {row.external_order_no for row in selected_orders if row.external_order_no and row.id in eligible_order_ids}
+    link_result = (link_exact_deliveries(db, external_order_nos=external_nos, commit=False)
+                   if external_nos else {"linked": 0})
+    # 即使只选中一个目标也要核对同明细的其他版本，防止月中换版双计。
+    selected_items = {row.item_id for row in selected_orders if row.id in eligible_order_ids}
+    candidates = _renewal_candidates(db, month_start, month_end, item_ids=selected_items, lock=True)
+    candidate_map = {target.id: (order, item, target) for order, item, target in candidates}
     renewal_rows = {
         row["fulfillment_target_id"]: row
-        for row in list_renewals(db, target_month)["rows"]
+        for row in _renewal_rows(db, month_start, month_end, candidates, lock=True)["rows"]
     }
 
     if not confirm_period_mismatch:
@@ -673,8 +703,6 @@ def generate_renewals(
             for target_id in target_ids if (row := renewal_rows.get(target_id))
             and row["status"] == "pending" and row["has_period_mismatch"]
             and row["order_id"] in eligible_order_ids
-            and (row["order_id"], None) not in prior_year_stops
-            and (row["order_id"], row["order_item_id"]) not in prior_year_stops
         ]
         if mismatches:
             db.rollback()  # Back-linking is also part of this rejected write.
@@ -690,34 +718,8 @@ def generate_renewals(
             skipped.append({"fulfillment_target_id": target_id, "reason": "已覆盖、已停发或不在目标月份权益内"})
             continue
         order, item, target = candidate
-        if order.id not in eligible_order_ids or (order.id, None) in prior_year_stops or (order.id, item.id) in prior_year_stops:
-            skipped.append({"fulfillment_target_id": target_id, "reason": "订单已取消、全退或对应订阅不再续投"})
-            continue
         if row["status"] != "pending":
-            skipped.append({"fulfillment_target_id": target_id, "reason": "存在未补链的同源投递记录，请先补齐关联"})
-            continue
-        # Current locking read: a replacement can commit after the initial
-        # snapshot even while this transaction is waiting for its order lock.
-        current_deliveries = db.query(PostalDelivery).filter(
-            PostalDelivery.is_archived.is_(False), PostalDelivery.slot_status != "normal",
-            or_(PostalDelivery.order_id == order.id,
-                PostalDelivery.external_order_no == order.external_order_no if order.external_order_no else False),
-        ).populate_existing().with_for_update().all()
-        if _is_stopped_candidate(order, item, target, current_deliveries, prior_year_stops):
-            skipped.append({"fulfillment_target_id": target_id, "reason": "对应邮局坑位已停投或顶替"})
-            continue
-        duplicate = (
-            db.query(PostalDelivery.id)
-            .filter(
-                PostalDelivery.is_archived.is_(False),
-                PostalDelivery.fulfillment_target_id == target.id,
-                PostalDelivery.coverage_start_date <= month_end,
-                PostalDelivery.coverage_end_date >= month_start,
-            )
-            .with_for_update().first()
-        )
-        if duplicate:
-            skipped.append({"fulfillment_target_id": target_id, "reason": "目标月份已有投递记录"})
+            skipped.append({"fulfillment_target_id": target_id, "reason": row["review_reason"]})
             continue
 
         previous = db.get(PostalDelivery, row["previous_delivery_id"]) if row["previous_delivery_id"] else None

@@ -144,6 +144,8 @@ export interface SourceDeliveryReview {
   order_id: number;
   target_id: number;
   recipient_name: string;
+  recipient_phone?: string | null;
+  recipient_address?: string | null;
   from_channel: string;
   to_channel: string;
   postal_records: { id: number; delivery_no: string; recipient_name: string; recipient_phone: string | null; recipient_address: string; start: string | null; end: string | null; required: boolean; selected: boolean }[];

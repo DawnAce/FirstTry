@@ -1,3 +1,4 @@
+import type { EntityCode, EntityFilter } from './financialEntities';
 import type { AxiosResponse } from 'axios';
 import api from './client';
 import type { PostalCommitOut, SimpleImportPreview } from './postal';
@@ -44,6 +45,7 @@ export interface InvoicePayload {
 export type InvoiceUpdatePayload = Partial<Omit<InvoicePayload, 'order_id'>>;
 
 export interface InvoiceOrderRow {
+  entity_code?: EntityCode | null;
   order_id: number;
   order_code: string | null;
   payer_name: string;
@@ -73,7 +75,20 @@ export interface InvoiceOrdersOut {
   issued_count: number;
 }
 
+export const SETTLEMENT_TYPE_OPTIONS: Array<{ label: string; value: SettlementType }> = [
+  { label: '代销', value: 'consignment' },
+  { label: '包销', value: 'buyout' },
+];
+export const SETTLEMENT_TYPE_LABELS: Record<SettlementType, string> = {
+  consignment: '代销',
+  buyout: '包销',
+};
+
 export interface Settlement {
+  billing_batch_id?: number | null;
+  zto_month?: string | null;
+  zto_publication?: 'cbj' | 'bs' | null;
+  entity_code?: EntityCode | null;
   id: number;
   partner_id: number;
   partner_name: string;
@@ -134,6 +149,7 @@ export interface SettlementAttachment {
 }
 
 export interface SettlementPayload {
+  entity_code?: EntityCode | null;
   partner_id: number;
   contract_id?: number | null;
   direction?: SettlementDirection;
@@ -168,7 +184,10 @@ export interface SettlementPayload {
   status?: SettlementStatus;
   notes?: string | null;
 }
-export type SettlementUpdatePayload = Partial<SettlementPayload>;
+export type SettlementUpdatePayload = Partial<SettlementPayload> & {
+  expected_entity_code?: EntityCode | null;
+  entity_change_reason?: string;
+};
 
 export interface ChannelReturnReceiptPayload {
   partner_id: number;
@@ -183,6 +202,7 @@ export interface ChannelReturnReceiptPayload {
 }
 
 export interface ChannelReturnReceipt {
+  entity_code?: EntityCode | null;
   id: number;
   partner_id: number;
   settlement_id: number | null;
@@ -205,6 +225,8 @@ export interface ChannelReturnReceiptListOut {
 }
 
 export interface ChannelReturnReceiptListParams {
+  receipt_id?: number;
+  entity_code?: EntityFilter;
   partner_id?: number;
   date_from?: string;
   date_to?: string;
@@ -230,15 +252,18 @@ export function deleteChannelReturnReceipt(id: number): Promise<AxiosResponse<vo
 
 export const invoiceQueryKeys = {
   all: ['invoices'] as const,
-  orders: (params?: { status?: string; q?: string }) => ['invoices', 'orders', params ?? {}] as const,
+  orders: (params?: { status?: string; q?: string; entity_code?: EntityFilter }) => ['invoices', 'orders', params ?? {}] as const,
 };
 export const settlementQueryKeys = {
   all: ['settlements'] as const,
+  detail: (id: number) => ['settlements', id] as const,
+  history: (id: number) => ['settlements', id, 'history'] as const,
   list: (params?: SettlementListParams) =>
     ['settlements', params ?? {}] as const,
 };
 
 export interface SettlementListParams {
+  entity_code?: EntityFilter;
   partner_id?: number;
   direction?: SettlementDirection;
   party_type?: SettlementPartyType;
@@ -253,6 +278,7 @@ export interface SettlementListParams {
 
 // --- 发票工作台 + 发票 CRUD ---
 export function getInvoiceOrders(params?: {
+  entity_code?: EntityFilter;
   status?: string;
   q?: string;
 }): Promise<AxiosResponse<InvoiceOrdersOut>> {
@@ -393,6 +419,7 @@ export interface SettlementInvoiceRegisterPayload {
   notes?: string | null;
 }
 export interface SettlementPaymentRegisterPayload {
+  reference?: string | null;
   amount: number;
   paid_date: string;
   on_time?: boolean | null;
@@ -405,11 +432,55 @@ export interface SettlementHistory {
   username: string | null;
   created_at: string;
 }
-export function registerSettlementInvoice(id: number, body: SettlementInvoiceRegisterPayload): Promise<AxiosResponse<Settlement>> {
-  return api.post(`/settlements/${id}/invoice`, body);
+export interface SettlementLedgerEntry {
+  id: number;
+  kind: 'invoice' | 'payment';
+  entity_code: EntityCode | null;
+  legacy: boolean;
+  amount: string | null;
+  event_date: string | null;
+  reference: string | null;
+  on_time: boolean | null;
+  notes: string | null;
+  attachment_id: number | null;
+  replaces_id: number | null;
+  created_by: number | null;
+  created_at: string;
+  voided_at: string | null;
+  voided_by: number | null;
+  void_reason: string | null;
 }
-export function registerSettlementPayment(id: number, body: SettlementPaymentRegisterPayload): Promise<AxiosResponse<Settlement>> {
-  return api.post(`/settlements/${id}/payment`, body);
+
+export interface SettlementDetail extends Settlement {
+  ledger: SettlementLedgerEntry[];
+}
+
+export function getSettlement(id: number): Promise<AxiosResponse<SettlementDetail>> {
+  return api.get(`/settlements/${id}`);
+}
+
+type LedgerRegistration = {
+  request_id: string;
+  expected_paid_amount: string;
+  expected_amount_due: string | null;
+  expected_direction: SettlementDirection;
+  expected_entity_code?: EntityCode | null;
+  replaces_id?: number;
+  reason?: string;
+} & (SettlementInvoiceRegisterPayload | SettlementPaymentRegisterPayload);
+
+export function submitSettlementEntry(
+  id: number, payload: LedgerRegistration, file?: File,
+): Promise<AxiosResponse<SettlementDetail>> {
+  const form = new FormData();
+  form.append('payload_json', JSON.stringify(payload));
+  if (file) form.append('file', file);
+  const kind = 'invoice_date' in payload ? 'invoice' : 'payment';
+  return api.post(`/settlements/${id}/ledger/${kind}`, form);
+}
+
+export function voidSettlementEntry(id: number, entryId: number, reason: string): Promise<AxiosResponse<SettlementDetail>> {
+  return api.post(`/settlements/${id}/ledger/${entryId}/void`, { reason });
 }
 export function getSettlementHistory(id: number): Promise<AxiosResponse<SettlementHistory[]>> {
   return api.get(`/settlements/${id}/history`);

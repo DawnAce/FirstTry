@@ -3,7 +3,9 @@
 邮局记录不进「订单列表 / 客户管理」，这里是它们完整名册的家。
 """
 
-from datetime import date, timedelta
+from collections import defaultdict
+from collections.abc import Iterable
+from datetime import date, datetime, timedelta
 from typing import List, Optional, Tuple
 
 from app.services.order_source_identity import canonical_platform, platform_filter
@@ -29,7 +31,7 @@ from app.models.order_item import DeliveryMethod, FulfillmentType, OrderItemStat
 from app.schemas.postal import PostalDeliveryReplaceIn
 from app.services import postal_common as pc
 from app.services.operation_log_service import record_operation
-from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES
+from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES, targets_by_date
 
 DELIVERY_STATUSES = {"pending", "active", "expiring", "completed"}
 EXPIRING_DAYS = 30
@@ -350,14 +352,17 @@ def _lock_delivery(db: Session, delivery_id: int) -> PostalDelivery:
     return rec
 
 
-def vacate_order_slots(
+def order_slots_to_vacate(
     db: Session,
     order: Order,
     *,
+    postal_item_ids: set[int],
     order_item_ids: list[int] | None = None,
     stop_from_issue: int | None = None,
-) -> list[int]:
-    """Lock and mark the order's postal ledger. The caller owns the transaction."""
+    require_schedule: bool = False,
+    lock: bool = False,
+) -> tuple[list[PostalDelivery], date]:
+    """预览和提交共用同一批台账；正式操作在写入前锁定这些行。"""
     scope = PostalDelivery.order_id == order.id
     if order_item_ids is not None:
         targets = db.query(FulfillmentTarget.id).filter(FulfillmentTarget.order_item_id.in_(order_item_ids))
@@ -365,8 +370,7 @@ def vacate_order_slots(
             PostalDelivery.order_item_id.in_(order_item_ids),
             PostalDelivery.fulfillment_target_id.in_(targets),
         )
-        postal_items = [item.id for item in order.items if item.delivery_method == DeliveryMethod.post_office]
-        if postal_items and set(postal_items) <= set(order_item_ids):
+        if postal_item_ids and postal_item_ids <= set(order_item_ids):
             # Some legacy records link at order level only; safe to mark when
             # every postal item in the order is explicitly in scope.
             item_scope = or_(item_scope, and_(
@@ -374,20 +378,26 @@ def vacate_order_slots(
             ))
         scope = and_(scope, item_scope)
 
-    vacated_on = None
-    if stop_from_issue is not None:
-        vacated_on = db.query(PublicationSchedule.publish_date).filter(
+    query = db.query(PostalDelivery).filter(
+        scope, PostalDelivery.is_archived.is_(False), PostalDelivery.slot_status.in_(["normal", "pending_replacement"]),
+    ).order_by(PostalDelivery.id)
+    rows = (query.populate_existing().with_for_update() if lock else query).all()
+    vacated_on = date.today()
+    covers_postal = bool(postal_item_ids if order_item_ids is None else postal_item_ids.intersection(order_item_ids))
+    if stop_from_issue is not None and (require_schedule or rows or covers_postal):
+        schedules = db.query(PublicationSchedule.publish_date).filter(
             PublicationSchedule.issue_number == stop_from_issue, PublicationSchedule.is_suspended.is_(False),
-        ).order_by(PublicationSchedule.publish_date).limit(1).scalar()
-    vacated_on = vacated_on or date.today()
-    rows = (db.query(PostalDelivery).filter(
-        scope, PostalDelivery.is_archived.is_(False), PostalDelivery.slot_status == "normal",
-    ).order_by(PostalDelivery.id).populate_existing().with_for_update().all())
-    for rec in rows:
-        rec.slot_status = "pending_replacement"
-        rec.vacated_from_issue = stop_from_issue
-        rec.vacated_from_date = vacated_on
-    return [rec.id for rec in rows]
+        ).order_by(PublicationSchedule.publish_date)
+        row = (schedules.with_for_update() if lock else schedules).first()
+        if row is None:
+            raise HTTPException(422, f"第 {stop_from_issue} 期未在有效刊期表中，无法确定停发日")
+        vacated_on = row.publish_date
+    # 已结束的历史坑位不再交接，跨年订单只处理生效日之后仍在履行的记录。
+    return [
+        row for row in rows
+        if (row.coverage_end_date or date(row.year, 12, 31)) >= vacated_on
+        and (row.slot_status == "normal" or row.vacated_from_date is None or vacated_on < row.vacated_from_date)
+    ], vacated_on
 
 
 def mark_gift_kept(db: Session, delivery_id: int, user: User) -> PostalDelivery:
@@ -422,36 +432,109 @@ def period_mismatch_detail(
     }
 
 
-def postal_recipient_on(
-    target: FulfillmentTarget, on_date: date, changes: list[PostalAddressChange],
-) -> tuple[str, str | None, str, str | None]:
-    """Use the prior snapshot if an applied address ticket only takes effect later."""
+def address_effective_date(change: PostalAddressChange) -> date | None:
+    """整条履约用主去向的起投日；后续补充的其他份数去向各自留在工单。"""
     from app.services.postal_change_service import _start_date
 
-    future = []
-    for change in changes:
-        effective = [row["start_date"] for row in (change.copy_allocations or [])
-                     if row["kind"] == "changed" and row.get("start_date")]
-        if not effective:
-            effective = [_start_date(change, change.effective_start_month)]
-        for start in effective:
-            if start and start > on_date.isoformat():
-                future.append((start, change.id, change))
-    if future:
-        _, _, first_future = min(future, key=lambda row: row[:2])
-        return (
-            first_future.old_name or target.recipient_name,
-            first_future.old_phone or (None if first_future.new_phone else target.recipient_phone),
-            first_future.old_address or ("" if first_future.new_address else target.recipient_address),
-            None if first_future.new_address else target.recipient_postal_code,
+    start = _start_date(change, change.effective_start_month)
+    rows = change.copy_allocations or []
+    if not start and len(rows) == 1 and rows[0]["kind"] == "changed":
+        start = rows[0].get("start_date")
+    return date.fromisoformat(start) if start else None
+
+
+def postal_recipient_on(
+    target: FulfillmentTarget | PostalDelivery, on_date: date, changes: list[PostalAddressChange],
+) -> tuple[str, str | None, str, str | None]:
+    """按实际起投日逐字段取版。兼容旧版提前写入新地址和多张工单交错生效。"""
+    current = [target.recipient_name, target.recipient_phone, target.recipient_address]
+    postal_code = target.recipient_postal_code
+    dated = [(address_effective_date(change), change) for change in changes if change.applied_to_order]
+    if not any(start for start, _ in dated):
+        return current[0], current[1], current[2], postal_code
+    timeline = sorted(dated, key=lambda pair: (
+        pair[0] or (pair[1].applied_at.date() if pair[1].applied_at else date.min),
+        pair[1].applied_at or pair[1].created_at or datetime.min, pair[1].id,
+    ))
+    for index, field in enumerate(("name", "phone", "address")):
+        updates = [(start, change) for start, change in timeline if getattr(change, f"new_{field}")]
+        if not updates:
+            continue
+        applicable = [change for start, change in updates if start is None or start <= on_date]
+        if applicable:
+            current[index] = getattr(applicable[-1], f"new_{field}")
+            if field == "address" and current[index] != target.recipient_address:
+                postal_code = None
+        else:
+            first = updates[0][1]
+            current[index] = getattr(first, f"snap_{field}") or getattr(first, f"old_{field}")
+            if field == "address":
+                postal_code = first.snap_postal_code
+    return current[0] or "", current[1], current[2] or "", postal_code
+
+
+def address_histories(
+    db: Session, item_ids: Iterable[int], *, lock: bool = False,
+) -> dict[int, list[PostalAddressChange]]:
+    """按目标加载工单，沿已应用的转投链传递，隔离同单不同读者与已撤回安排。"""
+    from app.models.order_source import OrderSourceDeliveryChange
+
+    ids = set(item_ids)
+    result = defaultdict(list)
+    if not ids:
+        return result
+    query = db.query(FulfillmentTarget.id, PostalAddressChange).select_from(FulfillmentTarget).join(
+        PostalDelivery, PostalDelivery.fulfillment_target_id == FulfillmentTarget.id,
+    ).join(PostalAddressChange, PostalAddressChange.postal_delivery_id == PostalDelivery.id).filter(
+        FulfillmentTarget.order_item_id.in_(ids), PostalAddressChange.applied_to_order.is_(True),
+    ).order_by(PostalAddressChange.id)
+    for target_id, change in (query.populate_existing().with_for_update() if lock else query):
+        result[target_id].append(change)
+    if result:
+        links = db.query(OrderSourceDeliveryChange).join(
+            FulfillmentTarget, FulfillmentTarget.id == OrderSourceDeliveryChange.from_target_id,
+        ).filter(FulfillmentTarget.order_item_id.in_(ids), OrderSourceDeliveryChange.status == "applied").order_by(
+            OrderSourceDeliveryChange.id)
+        for link in (links.with_for_update() if lock else links):
+            result[link.to_target_id].extend(result[link.from_target_id])
+    return result
+
+
+def delivery_recipients(db: Session, rows: list[PostalDelivery]) -> dict[int, tuple]:
+    """投递详情和列表共用当日收件信息。已截止记录按截止时点展示。"""
+    by_delivery = defaultdict(list)
+    if rows:
+        changes = db.query(PostalAddressChange).filter(
+            PostalAddressChange.postal_delivery_id.in_([row.id for row in rows]),
+            PostalAddressChange.applied_to_order.is_(True),
         )
-    return target.recipient_name, target.recipient_phone, target.recipient_address, target.recipient_postal_code
+        for change in changes:
+            by_delivery[change.postal_delivery_id].append(change)
+    today = date.today()
+    # 新生成的续投段保存起投当日的地址。承接同一目标在此前工单中预约的段内变更。
+    generated = [
+        row for row in rows if row.source_type == PostalDeliverySourceType.order_generated
+        and row.order_item_id and row.fulfillment_target_id and row.coverage_start_date
+    ]
+    histories = address_histories(db, [row.order_item_id for row in generated])
+    for row in generated:
+        through = min(today, row.coverage_end_date or today)
+        for change in histories[row.fulfillment_target_id]:
+            if change.postal_delivery_id == row.id:
+                continue
+            start = address_effective_date(change)
+            if start and row.coverage_start_date <= start <= through:
+                by_delivery[row.id].append(change)
+    return {
+        row.id: postal_recipient_on(row, min(today, row.coverage_end_date or today), by_delivery[row.id])
+        for row in rows
+    }
 
 
 def _replacement_link(
     db: Session, body: PostalDeliveryReplaceIn, old: PostalDelivery,
 ) -> tuple[Order | None, OrderItem | None, FulfillmentTarget | None, str | None]:
-    from app.services.postal_renewal_service import _latest_targets_for_item, _unique_target, diagnose_exact_delivery_link
+    from app.services.postal_renewal_service import diagnose_exact_delivery_link
 
     external_no = (body.external_order_no or "").strip() or None
     target = db.get(FulfillmentTarget, body.new_fulfillment_target_id) if body.new_fulfillment_target_id else None
@@ -469,9 +552,9 @@ def _replacement_link(
     if not order_id and external_no:
         # External-only records may remain independent. Compare periods if that
         # number can be mapped to an existing order and item without guessing.
-        _, _, order, item, target = diagnose_exact_delivery_link(db, PostalDelivery(
+        _, _, order, item, _ = diagnose_exact_delivery_link(db, PostalDelivery(
             external_order_no=external_no, recipient_name=body.recipient_name,
-            recipient_phone=body.recipient_phone,
+            recipient_phone=body.recipient_phone, coverage_start_date=body.handover_start_date,
         ))
         if order:
             order_id = order.id
@@ -491,11 +574,6 @@ def _replacement_link(
         item = eligible[0]
     if item is None or item not in eligible:
         raise HTTPException(422, "请指定新订单中唯一有效的邮局订阅明细")
-    targets = _latest_targets_for_item(db, item.id)
-    if target is not None and target not in targets:
-        raise HTTPException(422, "新履约目标不是当前有效的邮局收件目标")
-    if target is None:
-        target = _unique_target(PostalDelivery(recipient_name=body.recipient_name, recipient_phone=body.recipient_phone), targets)
     return order, item, target, external_no or order.external_order_no
 
 
@@ -539,8 +617,14 @@ def replace_delivery(
                 item.coverage_start_date, item.coverage_end_date, proposed_start, proposed_end,
             ))
 
-    # Do not silently use the previous reader's address (or a new target's future address).
-    # When a target is explicitly linked, only default from it if effective by this segment.
+    from app.services.postal_renewal_service import _unique_target
+
+    # 顶替交接段与正式段可能落在不同履约版本，各自锁定当时有效的目标。
+    versions = targets_by_date(db, [(item.id, start) for start, _, _ in segments]) if item else {}
+    if target and not any(target in candidates for candidates in versions.values()):
+        raise HTTPException(422, "新履约目标不属于本次交接或正式订期的有效邮局目标")
+    histories = address_histories(db, [item.id], lock=True) if item else {}
+    reader = PostalDelivery(recipient_name=body.recipient_name, recipient_phone=body.recipient_phone)
     seq = {year: next_delivery_number(db, year) for year in sorted({begin.year for begin, _, _ in segments})}
     original_end = old.coverage_end_date
     old.coverage_end_date = (
@@ -548,23 +632,23 @@ def replace_delivery(
         else start - timedelta(days=1)
     )
     old.slot_status = "replaced"
-    changes = (db.query(PostalAddressChange).join(PostalDelivery, PostalDelivery.id == PostalAddressChange.postal_delivery_id)
-               .filter(PostalDelivery.fulfillment_target_id == target.id, PostalAddressChange.applied_to_order.is_(True)).all()
-               if target else [])
     created = []
     for begin, finish, kind in segments:
-        effective_target = target
-        if target and target.effective_from_issue is not None:
-            effective_date = db.query(PublicationSchedule.publish_date).filter(
-                PublicationSchedule.issue_number == target.effective_from_issue,
-            ).order_by(PublicationSchedule.publish_date).limit(1).scalar()
-            if effective_date is None or begin < effective_date:
-                effective_target = None
-        _, phone, address, postal_code = postal_recipient_on(effective_target, begin, changes) if effective_target else (None, None, "", None)
+        candidates = versions[item.id, begin] if item else []
+        effective_target = target if target in candidates else _unique_target(reader, candidates)
+        if item and not effective_target:
+            raise HTTPException(409, f"{begin} 无法唯一确定有效邮局目标，请核对订期及收件人")
+        phone, address, postal_code = None, "", None
+        if effective_target:
+            _, phone, address, postal_code = postal_recipient_on(
+                effective_target, begin, histories[effective_target.id],
+            )
+        if not (body.recipient_address or address).strip():
+            raise HTTPException(422, f"{begin} 缺少收件地址，请核对交接信息")
         row = PostalDelivery(
             year=begin.year, delivery_no=str(seq[begin.year]),
             order_id=order.id if order else None, order_item_id=item.id if item else None,
-            fulfillment_target_id=target.id if target else None, external_order_no=external_no,
+            fulfillment_target_id=effective_target.id if effective_target else None, external_order_no=external_no,
             recipient_name=body.recipient_name,
             recipient_phone=body.recipient_phone or phone,
             recipient_address=body.recipient_address or address,

@@ -29,7 +29,7 @@ from app.schemas.report import (
     TempPrintDetailOut,
 )
 from app.auth import get_current_user, require_admin
-from app.services.excel_service import shipping_plan_total, valid_shipping_plan_row
+from app.services.shipping_plan import shipping_plan_total, valid_shipping_plan_row
 from app.services.issue_service import PRINT_TOTAL_EXCLUDED_SUBS
 from app.services.report_destination_service import DESTINATION_ZTO, resolve_report_destination
 from app.services.operation_log_service import record_operation
@@ -159,6 +159,7 @@ def _copy_previous_shipping_details_for_confirm(
 
 @router.get("", response_model=ReportDataOut)
 def get_report(issue_id: int, db: Session = Depends(get_db)):
+    """以有效计划总数对照印数，另按停发归因展示仍应寄出的数量。"""
     latest_snapshot = aliased(IssueAuditSnapshot)
     latest_snapshot_id = (
         select(IssueAuditSnapshot.id)
@@ -252,9 +253,11 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
                 0,
             ),
         )
+        .outerjoin(ShippingDetail, ShippingDetail.id == ShippingFulfillmentAdjustment.shipping_detail_id)
         .filter(
             ShippingFulfillmentAdjustment.issue_id == issue.id,
             ShippingFulfillmentAdjustment.adjustment_type == "no_shipment_required",
+            or_(ShippingFulfillmentAdjustment.shipping_detail_id.is_(None), valid_shipping_plan_row()),
         )
         .one()
     )
@@ -284,9 +287,9 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
     report_zt_total = destination_totals.get(DESTINATION_ZTO, 0)
     shipping_check = ShippingCheck(
         report_zt_total=report_zt_total,
-        shipping_total=current_shipping_total,
-        delta=report_zt_total - current_shipping_total,
-        is_match=report_zt_total == current_shipping_total,
+        shipping_total=gross_shipping_total,
+        delta=report_zt_total - gross_shipping_total,
+        is_match=report_zt_total == gross_shipping_total,
     )
     confirmation_summary = None
     if confirmed_report_total is not None:
@@ -296,7 +299,10 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
         # matches the confirmed report (plus any attributed stop-shipment
         # adjustments).
         raw_plan_shortage = max(confirmed_report_total - current_shipping_total, 0)
-        plan_attributed_quantity = min(attributed_adjustment_quantity, raw_plan_shortage)
+        # 本期计划中仍列着的停发份数应完整加回，否则停发会掩盖计划超额。
+        plan_attributed_quantity = min(
+            attributed_adjustment_quantity, max(raw_plan_shortage, included_stopped_quantity),
+        )
         plan_unexplained_delta = (
             current_shipping_total + plan_attributed_quantity - confirmed_report_total
         )
@@ -309,7 +315,7 @@ def get_report(issue_id: int, db: Session = Depends(get_db)):
             current_shipping_total=current_shipping_total,
             current_delta=current_delta,
             current_is_match=current_delta == 0,
-            has_shipping_drift=current_shipping_total != confirmed_shipping_total,
+            has_shipping_drift=gross_shipping_total != confirmed_shipping_total,
             plan_delta=current_shipping_total - confirmed_report_total,
             plan_is_match=current_shipping_total == confirmed_report_total,
             plan_attributed_quantity=plan_attributed_quantity,

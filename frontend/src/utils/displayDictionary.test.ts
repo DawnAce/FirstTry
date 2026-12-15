@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { FulfillmentAllocationOut, FulfillmentTargetOut, OrderItemOut } from '../api/orders';
 import type { PostalDelivery } from '../api/postal';
 import {
-  channelDemandStatusMeta, computeInvoiceReversalMetrics, formatMoney, invoiceStatusMeta, invoiceTypeMeta,
-  orderCommercialStatusMeta, orderStatusMeta, paymentMethodMeta, resolveEffectiveRecipient, salesSourceMeta,
+  channelDemandStatusMeta, computeInvoiceReversalMetrics, formatMoney, formatUnitCost, invoiceStatusMeta, invoiceTypeMeta,
+  effectiveTargets, orderCommercialStatusMeta, orderStatusMeta, paymentMethodMeta, resolveEffectiveRecipient, salesSourceMeta,
 } from './displayDictionary';
 import type { InvoiceReversalInput } from './displayDictionary';
 
@@ -65,6 +65,12 @@ describe('display dictionary', () => {
 });
 
 describe('formatMoney', () => {
+  it('keeps four decimals for unit costs and distinguishes missing costs from zero', () => {
+    expect(formatUnitCost('0.0049')).toBe('¥0.0049');
+    expect(formatUnitCost(0)).toBe('¥0.0000');
+    expect(formatUnitCost(null)).toBe('—');
+  });
+
   it('formats valid amounts with a fixed prefix, grouping and two decimal places', () => {
     expect(formatMoney('12345.6')).toBe('¥12,345.60');
     expect(formatMoney(-1200)).toBe('¥-1,200.00');
@@ -131,6 +137,38 @@ describe('computeInvoiceReversalMetrics', () => {
 });
 
 describe('resolveEffectiveRecipient', () => {
+  it('uses the last published issue until the next address or delivery version becomes effective', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(2026, 5, 14, 12));
+      const original = target({ replaced_by_target_id: 10, shipping_channel: 'post_office' });
+      const moved = target({ id: 10, effective_recipient: {
+        recipient_name: '变更后收件人', recipient_address: '已生效工单地址',
+        recipient_phone: null, recipient_postal_code: null,
+      } });
+      const entry = {
+        ...item([allocation(1, [original], 100), { ...allocation(2, [moved]), effective_from_issue: 101 }]),
+        delivery_segments: [
+          { target_id: 9, from_issue: 99, until_issue: 100, start_date: '2026-06-01', end_date: '2026-06-08', shipping_channel: 'post_office' as const },
+          { target_id: 10, from_issue: 101, until_issue: 110, start_date: '2026-06-15', end_date: '2026-08-17', shipping_channel: 'zto_outsource' as const },
+        ],
+      };
+      const order = { id: 3, items: [entry] };
+      expect(effectiveTargets(entry)).toEqual([original]);
+      expect(effectiveTargets({ ...entry, delivery_segments: [] })).toEqual([original]);
+      expect(effectiveTargets({ ...entry, delivery_segments: entry.delivery_segments.slice(1) })).toEqual([original]);
+      expect(resolveEffectiveRecipient(order, [postalDelivery()])?.postal_delivery_id).toBe(1);
+      expect(resolveEffectiveRecipient(order, [], 10)).toBeNull();
+      vi.setSystemTime(new Date(2026, 5, 15, 12));
+      expect(effectiveTargets(entry)).toEqual([moved]);
+      expect(resolveEffectiveRecipient(order, [postalDelivery()], 10)).toMatchObject({
+        recipient_name: '变更后收件人', recipient_address: '已生效工单地址', postal_delivery_id: null,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('returns null rather than substituting the payer or a cancelled, historical, suspended, or replaced target', () => {
     const order = { id: 3, payer_name: '测试付款方', items: [
       item([allocation(1, [target()])], { status: 'cancelled' }),

@@ -129,6 +129,21 @@ def test_delivery_preserves_history_cuts_postal_and_can_undo(db):
     assert db.query(OrderSourceEvent).filter_by(action="delivery_reverted").count() == 1
 
 
+def test_transfer_must_be_within_active_allocation_period(db):
+    from app.services.order_delivery_policy import candidate_options
+
+    source, order, item, target, link, _ = prepared(db)
+    target.allocation.effective_from_issue = 9002
+    db.commit()
+    for choices in (delivery.options(db, source.id, link.id),
+                    candidate_options(db, [(order, item, target)])[id(target)]):
+        assert [row["issue_number"] for row in choices["issues"]] == [9002]
+        assert not choices["full_period_available"]
+    with pytest.raises(HTTPException, match="履约版本"):
+        delivery.preview(db, source.id, request(source, link))
+    apply_delivery(db, source, link, 9002)
+
+
 def test_forward_correction_keeps_previous_zto_period(db):
     from app.services.order_shipping_sync_service import preview_order_shipping_sync
     source, order, item, old, link, postal = prepared(db)
@@ -142,6 +157,52 @@ def test_forward_correction_keeps_previous_zto_period(db):
     restored = db.query(PostalDelivery).filter(PostalDelivery.id != postal.id).one()
     assert restored.coverage_start_date == date.today() + timedelta(days=14)
     assert restored.amount is None  # 不再制造订阅收入。
+
+
+def test_postal_change_follows_transferred_target_at_issue_boundary(db):
+    from app.models import PostalAddressChange, ShippingDetail
+    from app.services.order_shipping_sync_service import apply_order_shipping_sync
+
+    source, order, item, old, link, postal = prepared(db)
+    initial = old.recipient_address
+    # 旧版应用工单时已把目标和台账写成未来地址。
+    old.recipient_address = postal.recipient_address = "合成地址以后"
+    db.add(PostalAddressChange(
+        postal_delivery_id=postal.id, order_id=order.id, applied_to_order=True,
+        old_address=initial, new_address="合成地址以后",
+        effective_start_month=(date.today() + timedelta(days=14)).isoformat(),
+    ))
+    db.commit()
+    apply_delivery(db, source, link)
+    assert db.get(FulfillmentTarget, link.target_id).recipient_address == initial
+    for issue in (9001, 9002):
+        apply_order_shipping_sync(db, order.id, issue, operator_id=None)
+    rows = db.query(ShippingDetail).order_by(ShippingDetail.issue_number).all()
+    assert [row.address for row in rows] == [initial, "合成地址以后"]
+
+
+def test_manual_plans_at_the_effective_address_are_checked_before_transfer(db):
+    from app.models import PostalAddressChange, ShippingDetail
+
+    source, order, item, target, link, postal = prepared(db)
+    new_address = "合成预约换址"
+    db.add(PostalAddressChange(
+        postal_delivery_id=postal.id, order_id=order.id, applied_to_order=True,
+        old_address=target.recipient_address, new_address=new_address,
+        effective_start_month=(date.today() + timedelta(days=7)).isoformat(),
+    ))
+    manual = PostalDelivery(year=postal.year, delivery_no="SYNTHETIC-MANUAL",
+        recipient_name=target.recipient_name, recipient_address=new_address,
+        coverage_start_date=item.coverage_start_date, coverage_end_date=item.coverage_end_date)
+    db.add(manual)
+    db.commit()
+    result = delivery.preview(db, source.id, request(source, link))
+    assert {row["id"] for row in result["postal_records"]} == {manual.id, postal.id}
+    db.add(ShippingDetail(issue_number=9001, sheet_name="合成", channel="合成", name=target.recipient_name,
+                          address=new_address, quantity=1))
+    db.commit()
+    with pytest.raises(HTTPException, match="发货计划"):
+        delivery.preview(db, source.id, request(source, link))
 
 
 def test_delivery_blocks_refund_finalized_past_missing_dates_and_stale_postal(db):

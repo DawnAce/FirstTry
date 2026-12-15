@@ -138,6 +138,8 @@ class PeriodRowOut(BaseModel):
     actual_shipped_total: int  # 实际寄出（含无需运单，不含无需发货）
     handled_total: int         # 已核销（实际寄出 + 无需发货）
     pending_quantity: int      # 当前计划 − 已核销
+    expected_quantity: int     # 期级核销基准，优先取确认报数
+    reconciliation_pending_quantity: int  # 核销基准 − 已核销
     delta: int             # 报数 − 发货（正数=发货缺口/少发）
     is_match: bool
     detail_count: int

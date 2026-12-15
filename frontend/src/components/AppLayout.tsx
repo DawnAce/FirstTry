@@ -115,7 +115,7 @@ export default function AppLayout() {
                 <div className="app-sider-user-info">
                   <span className="app-sider-user-name">{user?.username}</span>
                   <span className="app-sider-user-role">
-                    {user?.role === 'admin' ? '管理员' : user?.role === 'viewer' ? '演示访客 · 只读' : '操作员'}
+                    {user?.role === 'admin' ? '管理员' : user?.role === 'operator' ? '订单操作员' : '演示访客 · 只读'}
                   </span>
                 </div>
               </div>
@@ -145,7 +145,7 @@ export default function AppLayout() {
             banner
             showIcon
             type="info"
-            message="演示只读模式：可以浏览和下载，所有新增、修改、删除、导入与确认操作均已禁用。"
+            message="演示只读模式，可浏览业务记录。含收件信息的文件由管理员导出。"
           />
         )}
         <Content className="app-content"><Outlet /></Content>

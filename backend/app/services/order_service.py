@@ -44,6 +44,7 @@ from app.models import (
     FulfillmentTarget,
     BsIssue,
     Order,
+    OrderCashAdjustment,
     OrderCommercialStatus,
     OrderEntryMethod,
     OrderEventType,
@@ -53,7 +54,6 @@ from app.models import (
     PostalDelivery,
     PublicationSchedule,
     Refund,
-    ShippingDeferral,
     ShippingDetail,
 )
 from app.models.fulfillment_target import TargetStatus, ShippingChannel
@@ -68,20 +68,28 @@ from app.models.shipping_detail import (
     ShippingDetailSourceType,
     ShippingDetailSyncStatus,
 )
+from app.schemas.financial_entity import EntityFilter
 from app.schemas.order import (
     FulfillmentProgress,
+    OrderCashAdjustmentIn,
     OrderCreate,
+    OrderCancelIn,
     OrderItemsUpdate,
     OrderListRow,
     OrderUpdate,
+    OrderVoidIn,
+    RefundIn,
     RefundMakeupIn,
 )
 from app.services.expected_issues_calculator import compute_expected_issues
+from app.cache import invalidate_overview_cache
+from app.services.shipping_plan import shipped_detail_row, valid_shipping_plan_row
 from app.services.order_code_service import generate_order_code
-from app.services.order_delivery_policy import has_actual_shipment
+from app.services.order_action_service import ActionPayload, locked_order_action
 from app.services.order_event_logger import log_event
+from app.services.financial_entity_service import order_entity, refresh_order_entity, validate_collection
 from app.services.order_pricing_service import build_pricing_preview
-from app.services.postal_delivery_service import vacate_order_slots
+from app.services.postal_complaint_makeup_service import create_makeup_for_refund
 from app.services.order_subscription_coverage import validate_start_selection
 
 from app.services.order_source_identity import normalize_source, unique_order, serialized_identity, canonical_platform, platform_filter
@@ -168,6 +176,7 @@ def _update_existing_item(
     effective_from_issue: Optional[int],
     change_reason: Optional[str],
     operator_id: Optional[int],
+    can_manage_shipping: bool,
 ) -> None:
     """Update an existing item's fields and create new allocation if targets changed."""
     from app.services.order_delivery_progress import has_delivery_history
@@ -230,6 +239,7 @@ def _update_existing_item(
 
     targets_changed = _targets_differ(current_targets, item_data.targets)
 
+    version_change = {}
     if targets_changed and current_alloc:
         if order.status == OrderStatus.draft:
             # 草稿未开始履约，保留初始 allocation；收件配置可原位编辑。
@@ -239,6 +249,8 @@ def _update_existing_item(
                 db.delete(old_target)
             new_alloc = current_alloc
         else:
+            if current_alloc.effective_from_issue and effective_from_issue <= current_alloc.effective_from_issue:
+                raise HTTPException(409, f"换址生效期须晚于已有版本起始期 {current_alloc.effective_from_issue}")
             current_alloc.effective_until_issue = effective_from_issue - 1
             new_alloc = FulfillmentAllocation(
                 order_item_id=item.id,
@@ -272,6 +284,35 @@ def _update_existing_item(
             new_alloc.targets.append(target)
             item.targets.append(target)
 
+        if order.status == OrderStatus.active:
+            from app.services.order_shipping_sync_service import rebind_unshipped_plans
+
+            db.flush()
+            # 先按收件信息匹配原样保留的目标。剩余目标只有一对时才可确定换址关系。
+            unmatched = list(new_alloc.targets)
+            replaced = {}
+            remaining = []
+            for old in current_targets:
+                same = [new for new in unmatched if not _targets_differ([old], [new])]
+                if len(same) == 1:
+                    replaced[old.id] = same[0]
+                    unmatched.remove(same[0])
+                else:
+                    remaining.append(old)
+            if len(remaining) == len(unmatched) == 1:
+                replaced[remaining[0].id] = unmatched[0]
+            affected = rebind_unshipped_plans(
+                db, item, effective_from_issue, replaced, can_manage_shipping=can_manage_shipping,
+            )
+            for old in current_targets:
+                if old.id in replaced:
+                    old.replaced_by_target_id = replaced[old.id].id
+            version_change = {
+                "previous_allocation_id": current_alloc.id, "allocation_id": new_alloc.id,
+                "target_replacements": [{"from": old_id, "to": new.id} for old_id, new in replaced.items()],
+                "updated_shipping_ids": affected,
+            }
+
     if item_diff or targets_changed:
         log_event(
             db,
@@ -281,6 +322,7 @@ def _update_existing_item(
                 "item_id": item.id,
                 "field_diff": item_diff if item_diff else None,
                 "targets_changed": targets_changed,
+                **version_change,
                 "effective_from_issue": effective_from_issue,
                 "change_reason": change_reason,
             },
@@ -499,6 +541,8 @@ def create_order_draft(
         entry_method=OrderEntryMethod.manual,
         source_platform=platform,
         source_store=store,
+        entity_code=data.entity_code or order_entity(platform, store, data.payment_method),
+        entity_confirmed=data.entity_code is not None,
         external_order_no=(data.external_order_no or "").strip() or None,
         payer_name=data.payer_name,
         payer_contact=data.payer_contact,
@@ -515,6 +559,8 @@ def create_order_draft(
         status=OrderStatus.draft,
         created_by=created_by,
     )
+    if order.paid_amount:
+        validate_collection(order)
     db.add(order)
     db.flush()
 
@@ -528,6 +574,7 @@ def create_order_draft(
             # 与 order.entry_method 保持一致（服务端硬设的 manual），不读 data
             "entry_method": OrderEntryMethod.manual.value,
             "items_count": len(data.items),
+            **({"entity_code": data.entity_code} if data.entity_code else {}),
         },
         operator_id=created_by,
     )
@@ -576,6 +623,8 @@ def create_imported_order(
         entry_method=OrderEntryMethod.excel_import,
         source_platform=platform,
         source_store=store,
+        entity_code=data.entity_code or order_entity(platform, store, data.payment_method),
+        entity_confirmed=data.entity_code is not None,
         campaign=data.campaign,
         external_order_no=(data.external_order_no or "").strip() or None,
         payer_name=data.payer_name,
@@ -697,6 +746,9 @@ def update_order(
     order_id: int,
     data: OrderUpdate,
     operator_id: Optional[int] = None,
+    *,
+    can_manage_finance: bool = True,
+    can_manage_postal: bool = True,
 ) -> Order:
     """Patch editable fields. Active orders restrict to ACTIVE_EDITABLE_FIELDS.
 
@@ -709,10 +761,13 @@ def update_order(
 
     update_dict = data.model_dump(exclude_unset=True)
     is_active = order.status == OrderStatus.active
-    if is_active and "paid_amount" in update_dict:
+    if "paid_amount" in update_dict and (is_active or not can_manage_finance):
         if update_dict.pop("paid_amount") != order.paid_amount:
+            if not can_manage_finance:
+                raise HTTPException(403, "手工修改已付金额需要管理员权限")
             raise HTTPException(status_code=422, detail="生效订单不能直接修改已付金额，请通过收款/退款流水操作")
 
+    deliveries_to_unlink: list[PostalDelivery] = []
     if {"source_platform", "source_store", "external_order_no"} & update_dict.keys():
         platform, store = normalize_source(update_dict.get("source_platform", order.source_platform),
                                            update_dict.get("source_store", order.source_store), validate=True)
@@ -725,9 +780,15 @@ def update_order(
             from app.models.order_source import OrderSourceLink
             if db.query(OrderSourceLink.id).filter_by(order_id=order.id, active=1).first():
                 raise HTTPException(409, "订单已关联来源交易，不能直接改写交易身份，请先在来源交易核对关联")
+        if "external_order_no" in update_dict and order.external_order_no != number:
+            linked = db.query(PostalDelivery).filter_by(order_id=order.id).with_for_update().all()
+            deliveries_to_unlink = [row for row in linked if row.external_order_no != number]
+            if deliveries_to_unlink and not can_manage_postal:
+                raise HTTPException(403, "修改来源单号会解除邮局关联，请由管理员处理")
         update_dict.update(source_platform=platform, source_store=store)
 
     diff: dict = {}
+    refresh_order_entity(db, order, update_dict, diff)
     items_update = update_dict.pop("items_update", None)
     for field, new_val in update_dict.items():
         if field == "external_order_no":
@@ -748,6 +809,8 @@ def update_order(
             }
             setattr(order, field, new_val)
 
+    if "paid_amount" in diff and order.paid_amount:
+        validate_collection(order)
     if diff:
         log_event(
             db,
@@ -756,61 +819,81 @@ def update_order(
             payload={"diff": diff},
             operator_id=operator_id,
         )
-        if "external_order_no" in diff:
-            from app.services.postal_renewal_service import sync_delivery_ticket_order
+        from app.services.postal_renewal_service import link_deliveries_for_order, sync_delivery_ticket_order
 
-            for delivery in db.query(PostalDelivery).filter(
-                PostalDelivery.order_id == order.id
-            ).all():
-                if delivery.external_order_no != order.external_order_no:
-                    delivery.order_id = None
-                    delivery.order_item_id = None
-                    delivery.fulfillment_target_id = None
-                    sync_delivery_ticket_order(db, delivery)
-        from app.services.postal_renewal_service import link_deliveries_for_order
-
+        for delivery in deliveries_to_unlink:
+            delivery.order_id = None
+            delivery.order_item_id = None
+            delivery.fulfillment_target_id = None
+            sync_delivery_ticket_order(db, delivery)
         link_deliveries_for_order(db, order)
     if items_update is not None:
-        update_order_items(db, order.id, data.items_update, operator_id=operator_id, commit=False)
+        update_order_items(db, order.id, data.items_update, operator_id=operator_id, commit=False,
+                           can_manage_shipping=can_manage_postal)
     db.commit()
+    if items_update is not None:
+        invalidate_overview_cache()
     db.refresh(order)
     return order
 
 
-def _orphan_order_generated_details(
+def _execute_order_action(
     db: Session,
     order_id: int,
+    payload: ActionPayload,
+    operator_id: int | None,
     *,
-    order_item_id: Optional[int] = None,
-    from_issue: Optional[int] = None,
-) -> tuple[int, int]:
-    """停发未寄明细并取消相应待合寄记录，返回各自处理条数；实发历史不动。"""
-    scope = [
-        ShippingDetail.order_id == order_id,
-        ShippingDetail.source_type == ShippingDetailSourceType.order_generated,
-    ]
-    if order_item_id is not None:
-        scope.append(ShippingDetail.order_item_id == order_item_id)
-    if from_issue is not None:
-        scope.append(ShippingDetail.issue_number >= from_issue)
-    rows = (db.query(ShippingDetail).filter(
-        *scope, ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned,
-    ).order_by(ShippingDetail.id).populate_existing().with_for_update().all())
-    orphaned_count = 0
-    for row in rows:
-        if has_actual_shipment(row):
-            continue
-        row.sync_status = ShippingDetailSyncStatus.orphaned
-        orphaned_count += 1
-
-    # 已寄过一部分或原先就已孤儿的明细也可能残留尚未执行的合寄记录。
-    deferrals = (db.query(ShippingDeferral)
-        .join(ShippingDetail, ShippingDetail.id == ShippingDeferral.shipping_detail_id)
-        .filter(*scope, ShippingDeferral.status == "pending")
-        .order_by(ShippingDeferral.id).populate_existing().with_for_update().all())
-    for deferral in deferrals:
-        deferral.status = "cancelled"
-    return orphaned_count, len(deferrals)
+    cancelled_at: date | None = None,
+) -> Order:
+    order = _get_order_for_update(db, order_id)
+    plan = locked_order_action(db, order, payload)
+    impact = plan.impact
+    try:
+        previous_status = order.commercial_status
+        order.status = plan.status
+        order.commercial_status = plan.commercial_status
+        order.refunded_amount = impact.refunded_amount_after
+        plan.stop.apply(db, impact.stop_from_issue, operator_id)
+        event_data = {"reason": payload.reason, **plan.event_fields()}
+        if isinstance(payload, RefundIn):
+            event_type = OrderEventType.refunded
+            refund = Refund(
+                order_id=order.id, amount=impact.refund_amount, reason=payload.reason,
+                commercial_status_before=previous_status.value if previous_status else None,
+                order_item_id=impact.item_ids[0] if impact.item_ids else None,
+                stop_from_issue=impact.stop_from_issue, refunded_at=payload.refunded_at or date.today(),
+                operator_id=operator_id,
+            )
+            db.add(refund)
+            db.flush()
+            event_data["refund_id"] = refund.id
+            makeup_task_id = None
+            if payload.makeup:
+                makeup_task_id = create_makeup_for_refund(db, order, refund, payload.makeup, operator_id).id
+            event_data.update(
+                amount=str(impact.refund_amount), order_item_id=refund.order_item_id,
+                additional_stop_item_ids=impact.item_ids[1:], stop_from_issue=impact.stop_from_issue,
+                is_full=plan.commercial_status == OrderCommercialStatus.refunded,
+                refunded_amount_total=str(order.refunded_amount), makeup_task_id=makeup_task_id,
+            )
+        elif isinstance(payload, OrderCancelIn):
+            event_type = OrderEventType.cancelled
+            event_data["refund_amount"] = str(impact.refund_amount)
+            if impact.refund_amount > 0:
+                db.add(Refund(
+                    order_id=order.id, amount=impact.refund_amount, reason=f"订单取消：{payload.reason}",
+                    refunded_at=cancelled_at or date.today(), operator_id=operator_id,
+                ))
+        else:
+            event_type = OrderEventType.voided
+        log_event(db, order_id=order.id, event_type=event_type, payload=event_data, operator_id=operator_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    invalidate_overview_cache()
+    db.refresh(order)
+    return order
 
 
 def void_order(
@@ -818,30 +901,13 @@ def void_order(
     order_id: int,
     reason: str,
     operator_id: Optional[int] = None,
+    *,
+    preview_token: str | None = None,
 ) -> Order:
-    """Mark the order void, stop unshipped details and retain shipment history."""
-    order = _get_order_for_update(db, order_id)
-    if order.status == OrderStatus.void:
-        raise HTTPException(status_code=409, detail="订单已作废")
-
-    order.status = OrderStatus.void
-    orphaned_count, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
-    vacated = vacate_order_slots(db, order)
-    log_event(
-        db,
-        order_id=order.id,
-        event_type=OrderEventType.voided,
-        payload={
-            "reason": reason,
-            **({"vacated_postal_delivery_ids": vacated} if vacated else {}),
-            "orphaned_shipping_details": orphaned_count,
-            "cancelled_shipping_deferrals": cancelled_deferrals,
-        },
-        operator_id=operator_id,
+    """作废只停止未寄履约，保留财务和已寄历史。"""
+    return _execute_order_action(
+        db, order_id, OrderVoidIn(reason=reason, preview_token=preview_token), operator_id,
     )
-    db.commit()
-    db.refresh(order)
-    return order
 
 
 # Statuses a hard delete is allowed from. Business/active orders must be voided
@@ -864,26 +930,27 @@ def delete_order(
       that table is ``ON DELETE RESTRICT`` at the DB level, so deleting one that
       shipped would fail anyway; we surface a clear message first.
 
-    Cascade behaviour (DB-enforced): ``order_items`` / ``order_events`` /
-    ``payment_collections`` / ``invoices`` / ``refunds`` are removed via
-    ``ON DELETE CASCADE``; ``postal_*`` rows survive with their ``order_id`` set
+    Orders with payment, refund or invoice records are retained for audit.
+    ``postal_*`` rows survive with their ``order_id`` set
     NULL (real delivery records, not owned by the order). The removal is logged
     to ``operation_logs`` (the order's own event rows are gone with it).
     """
     from app.services.operation_log_service import record_operation
 
+    from app.models import Invoice
     from app.models.order_source import OrderSourceLink
+    order = _get_order_for_update(db, order_id)
     if db.query(OrderSourceLink.id).filter(OrderSourceLink.order_id == order_id).first():
         raise HTTPException(409, "订单存在原始交易或关联历史，需保留记录；如需停发请使用作废")
 
-    order = db.query(Order).filter(Order.id == order_id).first()
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"订单 {order_id} 不存在")
     if order.status not in _DELETABLE_STATUSES:
         raise HTTPException(
             status_code=409,
             detail="仅草稿或已作废订单可删除，请先作废后再删除",
         )
+    for model in (Payment, Refund, Invoice):
+        if db.query(model.id).filter(model.order_id == order_id).with_for_update().first():
+            raise HTTPException(409, "订单已有收退款或发票记录，需保留原始凭证")
     shipped = (
         db.query(ShippingDetail)
         .filter(ShippingDetail.order_id == order_id)
@@ -944,105 +1011,17 @@ def refund_order(
     refunded_at: Optional[date] = None,
     operator_id: Optional[int] = None,
     makeup: Optional[RefundMakeupIn] = None,
+    preview_token: str | None = None,
 ) -> Order:
-    """Record one refund line (full or partial) against an order.
-
-    Updates ``refunded_amount`` + ``commercial_status`` and stops the scoped
-    delivery (orphans the matching ``order_generated`` shipping rows). Refund is
-    a commercial event — it never touches the internal ``OrderStatus``.
-
-    Scope: no scope is money-only; ``order_item_id`` limits the stop to one
-    item, and ``stop_from_issue`` sets the first stopped issue (inclusive).
-    Once cumulative refunds reach ``paid_amount`` (``commercial_status=refunded``),
-    all unshipped delivery stops regardless of the scope of the final refund.
-    """
-    order = _get_order_for_update(db, order_id)
-    if order.status == OrderStatus.void:
-        raise HTTPException(status_code=409, detail="已作废的订单无法退款")
-
-    amount = _as_money(amount)
-    if amount <= 0:
-        raise HTTPException(status_code=422, detail="退款金额必须大于 0")
-    if item_ids is not None and order_item_id is not None:
-        raise HTTPException(422, "order_item_id 与 item_ids 只能选择其中一种")
-    selected_ids = list(dict.fromkeys(item_ids or ([order_item_id] if order_item_id is not None else [])))
-    missing = set(selected_ids) - {it.id for it in order.items}
-    if missing:
-        raise HTTPException(422, f"明细 {min(missing)} 不属于该订单")
-    primary_item_id = selected_ids[0] if selected_ids else None
-
-    paid = _as_money(order.paid_amount)
-    already = _as_money(order.refunded_amount)
-    if already + amount > paid:
-        raise HTTPException(
-            status_code=422,
-            detail=f"退款额超过可退余额（实付 {paid}、已退 {already}）",
+    """部分退款按明细和起始期停发，纯退钱保留履约，累计全退停止全部未寄。"""
+    try:
+        payload = RefundIn(
+            amount=amount, reason=reason, order_item_id=order_item_id, item_ids=item_ids,
+            stop_from_issue=stop_from_issue, refunded_at=refunded_at, makeup=makeup, preview_token=preview_token,
         )
-
-    refund = Refund(
-        order_id=order.id,
-        order_item_id=primary_item_id,
-        amount=amount,
-        reason=reason,
-        stop_from_issue=stop_from_issue,
-        refunded_at=refunded_at or date.today(),
-        operator_id=operator_id,
-    )
-    db.add(refund)
-    order.refunded_amount = already + amount
-    is_full = order.refunded_amount >= paid
-    order.commercial_status = (
-        OrderCommercialStatus.refunded
-        if is_full
-        else OrderCommercialStatus.partial_refund
-    )
-
-    if is_full:
-        orphaned, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
-    elif selected_ids or stop_from_issue is not None:
-        stopped = [_orphan_order_generated_details(db, order_id, order_item_id=item_id, from_issue=stop_from_issue)
-                   for item_id in selected_ids or [None]]
-        orphaned = sum(count for count, _ in stopped)
-        cancelled_deferrals = sum(count for _, count in stopped)
-    else:
-        orphaned = cancelled_deferrals = 0  # 纯退钱、履约不变
-    vacated = (vacate_order_slots(db, order, order_item_ids=None if is_full else selected_ids or None,
-                                 stop_from_issue=stop_from_issue)
-               if is_full or selected_ids or stop_from_issue is not None else [])
-
-    makeup_task_id = None
-    if makeup is not None:
-        from app.services.postal_complaint_makeup_service import create_makeup_for_refund
-
-        try:
-            db.flush()
-            makeup_task_id = create_makeup_for_refund(db, order, refund, makeup, operator_id).id
-        except Exception:
-            db.rollback()
-            raise
-
-    log_event(
-        db,
-        order_id=order.id,
-        event_type=OrderEventType.refunded,
-        payload={
-            "amount": str(amount),
-            "order_item_id": primary_item_id,
-            "additional_stop_item_ids": selected_ids[1:],
-            "vacated_postal_delivery_ids": vacated,
-            "makeup_task_id": makeup_task_id,
-            "stop_from_issue": stop_from_issue,
-            "is_full": is_full,
-            "refunded_amount_total": str(order.refunded_amount),
-            "orphaned_shipping_details": orphaned,
-            "cancelled_shipping_deferrals": cancelled_deferrals,
-            "reason": reason,
-        },
-        operator_id=operator_id,
-    )
-    db.commit()
-    db.refresh(order)
-    return order
+    except ValueError as exc:
+        raise HTTPException(422, "请核对退款金额、明细及停发范围") from exc
+    return _execute_order_action(db, order_id, payload, operator_id)
 
 
 def cancel_order(
@@ -1052,56 +1031,13 @@ def cancel_order(
     reason: str,
     refunded_at: Optional[date] = None,
     operator_id: Optional[int] = None,
+    preview_token: str | None = None,
 ) -> Order:
-    """Cancel an order: mark ``commercial_status=cancelled``, record a full refund
-    of the outstanding paid amount (实付 − 已退), and stop unshipped delivery.
-
-    Like refund, cancel is a commercial event — the internal ``OrderStatus`` stays
-    as-is (use ``void`` for "this order shouldn't exist").
-    """
-    order = _get_order_for_update(db, order_id)
-    if order.status == OrderStatus.void:
-        raise HTTPException(status_code=409, detail="已作废的订单无法取消")
-    if order.commercial_status == OrderCommercialStatus.cancelled:
-        raise HTTPException(status_code=409, detail="订单已取消")
-
-    paid = _as_money(order.paid_amount)
-    already = _as_money(order.refunded_amount)
-    outstanding = paid - already
-    refund_amount = outstanding if outstanding > 0 else Decimal("0")
-    if refund_amount > 0:
-        db.add(
-            Refund(
-                order_id=order.id,
-                order_item_id=None,
-                amount=refund_amount,
-                reason=f"订单取消：{reason}",
-                stop_from_issue=None,
-                refunded_at=refunded_at or date.today(),
-                operator_id=operator_id,
-            )
-        )
-        order.refunded_amount = already + refund_amount
-
-    order.commercial_status = OrderCommercialStatus.cancelled
-    orphaned, cancelled_deferrals = _orphan_order_generated_details(db, order_id)
-    vacated = vacate_order_slots(db, order)
-    log_event(
-        db,
-        order_id=order.id,
-        event_type=OrderEventType.cancelled,
-        payload={
-            "reason": reason,
-            "vacated_postal_delivery_ids": vacated,
-            "refund_amount": str(refund_amount),
-            "orphaned_shipping_details": orphaned,
-            "cancelled_shipping_deferrals": cancelled_deferrals,
-        },
-        operator_id=operator_id,
+    """取消时按实收减已退登记剩余退款，停止全部未寄履约。"""
+    return _execute_order_action(
+        db, order_id, OrderCancelIn(reason=reason, preview_token=preview_token), operator_id,
+        cancelled_at=refunded_at,
     )
-    db.commit()
-    db.refresh(order)
-    return order
 
 
 def record_payment(
@@ -1113,6 +1049,8 @@ def record_payment(
     collected_at: Optional[date] = None,
     notes: Optional[str] = None,
     operator_id: Optional[int] = None,
+    request_id: str | None = None,
+    expected_paid_amount: Decimal | None = None,
 ) -> Order:
     """记一笔收款（到账）：建收款流水行 + 累加 ``paid_amount`` + 记审计事件。
 
@@ -1129,22 +1067,31 @@ def record_payment(
     if amount <= 0:
         raise HTTPException(status_code=422, detail="收款金额必须大于 0")
 
-    db.add(
-        Payment(
-            order_id=order.id,
-            amount=amount,
-            method=method,
-            collected_at=collected_at or date.today(),
-            notes=notes,
-            operator_id=operator_id,
-        )
+    if request_id:
+        existing = db.query(Payment).filter_by(order_id=order_id, request_id=request_id).with_for_update().first()
+        if existing:
+            if (existing.amount != amount or existing.method != method or existing.notes != notes
+                    or existing.operator_id != operator_id or (collected_at and collected_at != existing.collected_at)):
+                raise HTTPException(409, "收款请求已使用，请核对原流水")
+            return order
+    if expected_paid_amount is not None and order.paid_amount != expected_paid_amount:
+        raise HTTPException(409, "已有新的收款记录，请刷新订单并核对到账金额")
+    if _as_money(order.paid_amount) + amount >= Decimal("100000000"):
+        raise HTTPException(422, "累计收款超过可登记金额")
+    validate_collection(order, method)
+    payment = Payment(
+        order_id=order.id, amount=amount, method=method, collected_at=collected_at or date.today(),
+        notes=notes, operator_id=operator_id, request_id=request_id,
     )
+    db.add(payment)
+    db.flush()
     order.paid_amount = _as_money(order.paid_amount) + amount
     log_event(
         db,
         order_id=order.id,
         event_type=OrderEventType.payment_recorded,
         payload={
+            "payment_id": payment.id,
             "amount": str(amount),
             "method": method,
             "paid_amount_total": str(order.paid_amount),
@@ -1155,6 +1102,66 @@ def record_payment(
     db.commit()
     db.refresh(order)
     return order
+
+
+def adjust_order_cash(db: Session, order_id: int, data: OrderCashAdjustmentIn, user: "User") -> None:
+    """按原流水的有效金额差额更新累计值，保留订单录入或导入时已有的实付基数。"""
+    from app.services.operation_log_service import record_operation
+
+    order = _get_order_for_update(db, order_id)
+    if order.status != OrderStatus.active or order.commercial_status in (
+        OrderCommercialStatus.refunded, OrderCommercialStatus.cancelled,
+    ):
+        raise HTTPException(409, "只能更正生效且未全退、未取消的订单流水")
+    payment = data.kind == "payment"
+    model = Payment if payment else Refund
+    entry = db.query(model).filter_by(order_id=order_id, id=data.entry_id).with_for_update().first()
+    if not entry:
+        raise HTTPException(404, "本订单找不到该收退款流水")
+    source = {"payment_id" if payment else "refund_id": entry.id}
+    last = (db.query(OrderCashAdjustment).filter_by(**source)
+            .order_by(OrderCashAdjustment.version.desc()).with_for_update().first())
+    before = last.amount_after if last else entry.amount
+    if data.expected_version != (last.version if last else 0) or before == 0:
+        raise HTTPException(409, "该流水已更正或作废，请刷新订单后核对")
+    if before == data.amount:
+        raise HTTPException(422, "更正金额与当前金额相同")
+
+    delta = data.amount - before
+    paid = order.paid_amount + (delta if payment else 0)
+    refunded = order.refunded_amount + (0 if payment else delta)
+    if min(paid, refunded) < 0 or paid < refunded or paid >= Decimal("100000000"):
+        raise HTTPException(409, "更正后金额超出范围或退款超过累计实收，请核对流水")
+    if paid == refunded and refunded > 0:
+        raise HTTPException(409, "更正会触发全额退款，请通过记退款核对停发影响")
+    if payment and delta > 0:
+        validate_collection(order, entry.method)
+    if not payment and not refunded and order.commercial_status == OrderCommercialStatus.partial_refund:
+        # 多次部分退款可按任意顺序作废。最初的非部分退款状态才是本轮售后前的状态。
+        original = (db.query(Refund).filter(Refund.order_id == order_id, or_(
+            Refund.commercial_status_before.is_(None),
+            Refund.commercial_status_before != OrderCommercialStatus.partial_refund.value,
+        )).order_by(Refund.id.desc()).with_for_update().first())
+        order.commercial_status = OrderCommercialStatus(original.commercial_status_before) if (
+            original and original.commercial_status_before
+        ) else None
+    order.paid_amount, order.refunded_amount = paid, refunded
+    revision = OrderCashAdjustment(
+        **source, version=data.expected_version + 1, amount_before=before, amount_after=data.amount,
+        reason=data.reason, operator_id=user.id,
+    )
+    db.add(revision)
+    action = "order_cash_adjustment" if data.amount else "order_cash_void"
+    audit = {
+        **source, "action": action, "version": revision.version, "reason": data.reason,
+        "amount_before": str(before), "amount_after": str(data.amount),
+        "paid_amount_total": str(paid), "refunded_amount_total": str(refunded),
+    }
+    record_operation(db, user=user, table_name="orders", record_id=order.id, record_name=order.order_code,
+                     action=action, changes=audit)
+    log_event(db, order_id, OrderEventType.modified, payload=audit, operator_id=user.id)
+    db.commit()
+    invalidate_overview_cache()
 
 
 def bulk_confirm_orders(
@@ -1180,16 +1187,22 @@ def bulk_void_orders(
     order_ids: List[int],
     reason: str,
     operator_id: Optional[int] = None,
+    *,
+    preview_tokens: dict[int, str] | None = None,
 ) -> dict:
     """Void many orders (with one shared reason). Per-order failure collected,
     batch continues; each void commits independently (orphans its shipping rows)."""
+    if preview_tokens is not None and set(order_ids) != set(preview_tokens):
+        raise HTTPException(422, "批量作废预览须覆盖本次选择的每一笔订单")
     succeeded: List[int] = []
     failed: List[dict] = []
     for oid in order_ids:
         try:
-            void_order(db, oid, reason=reason, operator_id=operator_id)
+            token = preview_tokens[oid] if preview_tokens is not None else None
+            void_order(db, oid, reason=reason, operator_id=operator_id, preview_token=token)
             succeeded.append(oid)
         except HTTPException as exc:
+            db.rollback()
             failed.append({"order_id": oid, "detail": str(exc.detail)})
     return {"succeeded": succeeded, "failed": failed}
 
@@ -1201,6 +1214,7 @@ def update_order_items(
     operator_id: Optional[int] = None,
     *,
     commit: bool = True,
+    can_manage_shipping: bool = True,
 ) -> Order:
     """Edit draft items or update active items with versioned allocations.
 
@@ -1288,6 +1302,7 @@ def update_order_items(
                 data.effective_from_issue,
                 data.change_reason,
                 operator_id,
+                can_manage_shipping,
             )
         else:
             _add_new_item(
@@ -1304,6 +1319,7 @@ def update_order_items(
     link_deliveries_for_order(db, order)
     if commit:
         db.commit()
+        invalidate_overview_cache()
         db.refresh(order)
     return order
 
@@ -1321,8 +1337,8 @@ def get_order_detail(db: Session, order_id: int) -> Order:
             joinedload(Order.items)
             .joinedload(OrderItem.allocations)
             .joinedload(FulfillmentAllocation.targets),
-            selectinload(Order.refunds),
-            selectinload(Order.payments),
+            selectinload(Order.refunds).selectinload(Refund.adjustments),
+            selectinload(Order.payments).selectinload(Payment.adjustments),
         )
         .filter(Order.id == order_id)
         .first()
@@ -1375,8 +1391,11 @@ def compute_fulfillment_progress(
             # explicit item FK guard also keeps them out if legacy data is repaired.
             ShippingDetail.complaint_makeup_item_id.is_(None),
         )
-        synced_count = linked.count()
-        shipped_count = linked.filter(ShippingDetail.shipped_at.isnot(None)).count()
+        synced_count = linked.filter(valid_shipping_plan_row()).count()
+        shipped_count = linked.filter(
+            ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
+            shipped_detail_row(),
+        ).count()
     return FulfillmentProgress(
         expected_at_creation=expected_at_creation,
         current_expected=current_expected,
@@ -1489,10 +1508,10 @@ def _build_order_list_context(db: Session, orders: list[Order]) -> _OrderListCon
         rows = (
             db.query(
                 ShippingDetail.order_item_id,
-                func.count(ShippingDetail.id),
+                func.sum(case((valid_shipping_plan_row(), 1), else_=0)),
                 func.coalesce(
                     func.sum(
-                        case((ShippingDetail.shipped_at.isnot(None), 1), else_=0)
+                        case((shipped_detail_row(), 1), else_=0)
                     ),
                     0,
                 ),
@@ -1500,6 +1519,7 @@ def _build_order_list_context(db: Session, orders: list[Order]) -> _OrderListCon
             .filter(
                 ShippingDetail.order_item_id.in_(zto_item_ids),
                 ShippingDetail.complaint_makeup_item_id.is_(None),
+                ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
             )
             .group_by(ShippingDetail.order_item_id)
             .all()
@@ -1626,9 +1646,6 @@ def _build_list_row(
 
     paid = _as_money(order.paid_amount)
     total = _as_money(order.total_amount)
-    outstanding = total - paid
-    if outstanding < 0:
-        outstanding = Decimal("0")
 
     starts = [i.coverage_start_date for i in items if i.coverage_start_date]
     ends = [i.coverage_end_date for i in items if i.coverage_end_date]
@@ -1672,11 +1689,12 @@ def _build_list_row(
         payer_name=order.payer_name,
         entry_method=order.entry_method,
         source_platform=canonical_platform(order.source_platform),
+        entity_code=order.entity_code,
         campaign=order.campaign,
         total_quantity=total_quantity,
         total_amount=order.total_amount,
         paid_amount=paid,
-        outstanding_amount=outstanding,
+        outstanding_amount=order.outstanding_amount,
         coverage_start_date=coverage_start_d,
         coverage_end_date=coverage_end_d,
         status=order.status,
@@ -1705,6 +1723,7 @@ def _filtered_order_query(
     order_date_end: Optional[date] = None,
     unpaid: Optional[bool] = None,
     search: Optional[str] = None,
+    entity_code: EntityFilter | None = None,
 ):
     """Build the SQL-filterable portion shared by list and view counts."""
     q = db.query(Order)
@@ -1716,6 +1735,8 @@ def _filtered_order_query(
         q = q.filter(Order.payer_name.ilike(f"%{payer_name_like}%"))
     if campaign:
         q = q.filter(Order.campaign == campaign)
+    if entity_code:
+        q = q.filter(Order.entity_code == (None if entity_code == "pending" else entity_code))
     if source_platform:
         q = q.filter(platform_filter(Order.source_platform, source_platform))
     if order_date_start is not None:
@@ -1723,9 +1744,9 @@ def _filtered_order_query(
     if order_date_end is not None:
         q = q.filter(Order.order_date <= order_date_end)
     if unpaid is True:
-        q = q.filter(Order.paid_amount < Order.total_amount)
+        q = q.filter(Order.outstanding_amount > 0)
     elif unpaid is False:
-        q = q.filter(Order.paid_amount >= Order.total_amount)
+        q = q.filter(Order.outstanding_amount == 0)
     if search:
         like = f"%{search.strip()}%"
         from app.services.order_source_service import source_order_ids
@@ -1771,6 +1792,7 @@ def count_order_views(
     unpaid: Optional[bool] = None,
     has_drift: Optional[bool] = None,
     search: Optional[str] = None,
+    entity_code: EntityFilter | None = None,
 ) -> dict[str, int]:
     """Return all six order-list tab counts from one materialised result."""
     q = _filtered_order_query(
@@ -1779,6 +1801,7 @@ def count_order_views(
         payer_name_like=payer_name_like,
         campaign=campaign,
         source_platform=source_platform,
+        entity_code=entity_code,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         order_date_start=order_date_start,
@@ -1838,6 +1861,7 @@ def list_orders_with_view_counts(
     order: str = "desc",
     skip: int = 0,
     limit: int = 50,
+    entity_code: EntityFilter | None = None,
 ) -> tuple[list[OrderListRow], int, dict[str, int]]:
     """Build list rows and every tab count from one materialised query.
 
@@ -1851,6 +1875,7 @@ def list_orders_with_view_counts(
         payer_name_like=payer_name_like,
         campaign=campaign,
         source_platform=source_platform,
+        entity_code=entity_code,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         order_date_start=order_date_start,
@@ -1861,7 +1886,7 @@ def list_orders_with_view_counts(
     sort_col = {
         "order_date": Order.order_date,
         "total_amount": Order.total_amount,
-        "outstanding": Order.total_amount - Order.paid_amount,
+        "outstanding": Order.outstanding_amount,
     }.get(sort)
     if sort_col is not None:
         primary = sort_col.asc() if order == "asc" else sort_col.desc()
@@ -1906,6 +1931,7 @@ def list_orders(
     order: str = "desc",
     skip: int = 0,
     limit: int = 50,
+    entity_code: EntityFilter | None = None,
 ) -> Tuple[List[OrderListRow], int]:
     """Filtered, paginated order list.
 
@@ -1940,6 +1966,7 @@ def list_orders(
         payer_name_like=payer_name_like,
         campaign=campaign,
         source_platform=source_platform,
+        entity_code=entity_code,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         order_date_start=order_date_start,
@@ -1952,7 +1979,7 @@ def list_orders(
     sort_col = {
         "order_date": Order.order_date,
         "total_amount": Order.total_amount,
-        "outstanding": Order.total_amount - Order.paid_amount,
+        "outstanding": Order.outstanding_amount,
     }.get(sort)
     if sort_col is not None:
         primary = sort_col.asc() if order == "asc" else sort_col.desc()

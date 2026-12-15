@@ -1,6 +1,9 @@
+import type { EntityCode } from '../api/financialEntities';
+import { entityLabel, entityOptions } from '../utils/displayDictionary';
 import { SOURCE_PLATFORM_OPTIONS, SOURCE_STORE_OPTIONS, normalizeSource } from '../api/salesSources';
 import { getApiErrorMessage } from '../api/errorMessage';
 import { invalidateOrderDomain } from '../api/invalidation';
+import { useAuth } from '../contexts/AuthContext';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -181,6 +184,7 @@ export interface OrderFormValues {
   source_platform?: string | null;
   source_store?: string | null;
   external_order_no?: string | null;
+  entity_code?: EntityCode;
   payer_name: string;
   payer_contact?: string | null;
   payment_method?: OrderPaymentMethod | null;
@@ -356,6 +360,7 @@ function itemToUpdatePayload(item: ItemFormValues): OrderItemUpdate {
 
 function formValuesToCreatePayload(values: OrderFormValues): OrderCreatePayload {
   return {
+    entity_code: values.entity_code,
     external_order_no: values.external_order_no ?? null,
     order_date: values.order_date.format('YYYY-MM-DD'),
     // entry_method 不传：后端手工录入入口固定写 'manual'（录入方式 provenance）
@@ -463,6 +468,7 @@ function showValidationErrors(errors: string[]): void {
 }
 
 export default function OrderEditor() {
+  const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const params = useParams<{ id: string }>();
@@ -484,10 +490,23 @@ export default function OrderEditor() {
   const status: OrderStatus | null = detailQuery.data?.status ?? null;
   const isVoid = status === 'void';
   const isActive = status === 'active';
+  const canEnterPaidAmount = isAdmin && !isActive;
   const itemsReadOnly = isVoid;
 
   // 来源平台变化时联动来源店铺：1:1 自动填默认值；切到未识别平台 / 清空则清掉店铺
   const sourcePlatform = Form.useWatch<string | null | undefined>('source_platform', form);
+  const method = Form.useWatch<OrderPaymentMethod | undefined>('payment_method', form);
+  const store = Form.useWatch<string | undefined>('source_store', form);
+  const normalized = normalizeSource(sourcePlatform, store);
+  const isMiniProgram = normalized.platform === '微信小程序' && normalized.store === 'CBJ+';
+  const automaticEntity = method === 'corporate_transfer' ? null : (isMiniProgram ? 'press' : 'media');
+  const original = detailQuery.data;
+  const initialSource = normalizeSource(original?.source_platform, original?.source_store);
+  const sourceChanged = initialSource.platform !== normalized.platform || initialSource.store !== normalized.store
+    || (method ?? null) !== (original?.payment_method ?? null);
+  const shownEntity = original && (original.entity_confirmed || !sourceChanged) ? original.entity_code : automaticEntity;
+  const needsConfirmation = original && original.entity_code !== shownEntity &&
+    (Number(original.paid_amount) > 0 || Number(original.normal_invoiced_amount) > 0);
   const watchedPayer = Form.useWatch<string | undefined>('payer_name', form);
   const watchedPaidAmount = Form.useWatch<number | null | undefined>('paid_amount', form);
   const watchedTotalAmount = Form.useWatch<number | null | undefined>('total_amount', form);
@@ -608,6 +627,7 @@ export default function OrderEditor() {
     try {
       if (isEditMode) {
         const payload = formValuesToUpdatePayload(values, isActive);
+        if (!canEnterPaidAmount) delete payload.paid_amount;
         if (values.items.length > 0) {
           payload.items_update = {
             effective_from_issue: isActive ? values.effective_from_issue! : undefined,
@@ -620,6 +640,7 @@ export default function OrderEditor() {
         return res.data.id;
       }
       const payload = formValuesToCreatePayload(values);
+      if (!canEnterPaidAmount) payload.paid_amount = 0;
       const res = await createMutation.mutateAsync(payload);
       return res.data.id;
     } catch (err) {
@@ -712,7 +733,7 @@ export default function OrderEditor() {
     : '待选择';
   const summaryTerm = summaryItem?.subscription_term ? subscriptionTermLabel(summaryItem.subscription_term) : '待选择';
   const summaryDelivery = summaryItem?.delivery_method ? deliveryMethodLabel(summaryItem.delivery_method) : '待选择';
-  const summaryPaidAmount = isActive ? detailQuery.data?.paid_amount : watchedPaidAmount;
+  const summaryPaidAmount = canEnterPaidAmount ? watchedPaidAmount : detailQuery.data?.paid_amount ?? 0;
 
   return (
     <div className="order-page order-editor-page">
@@ -782,7 +803,7 @@ export default function OrderEditor() {
             <Card
               className="order-form-section"
               title={<span><LinkOutlined />来源与收款</span>}
-              extra={<span className="order-section-meta">{isActive ? 3 : 4} 项必填</span>}
+              extra={<span className="order-section-meta">{canEnterPaidAmount ? 4 : 3} 项必填</span>}
             >
               <Row gutter={[14, 0]}>
                 <Col xs={24} md={8}>
@@ -818,13 +839,26 @@ export default function OrderEditor() {
                   </Form.Item>
                 </Col>
                 <Col xs={24} md={8}>
-                  {isActive ? (
+                  {isAdmin && !isEditMode ? (
+                    <Form.Item name="entity_code" label="我方主体">
+                      <Select allowClear options={entityOptions} popupMatchSelectWidth={360}
+                        placeholder={automaticEntity ? `自动 · ${entityLabel(automaticEntity)}` : '按对方要求确认'} />
+                    </Form.Item>
+                  ) : (
+                    <Form.Item label="我方主体"
+                      extra={needsConfirmation ? '该单已收款或开票，请先在订单详情确认主体' : undefined}>
+                      <Input readOnly value={entityLabel(needsConfirmation ? original?.entity_code : shownEntity)} />
+                    </Form.Item>
+                  )}
+                </Col>
+                <Col xs={24} md={8}>
+                  {!canEnterPaidAmount ? (
                     <Form.Item
                       label="已付金额"
                       htmlFor="order-paid-amount"
-                      extra="生效订单请通过详情页「记收款 / 记退款」流水调整"
+                      extra={isAdmin ? '生效订单请通过详情页「记收款 / 记退款」流水调整' : '收退款由管理员登记'}
                     >
-                      <Input id="order-paid-amount" readOnly value={formatMoney(detailQuery.data?.paid_amount)} />
+                      <Input id="order-paid-amount" readOnly value={formatMoney(summaryPaidAmount)} />
                     </Form.Item>
                   ) : (
                     <Form.Item

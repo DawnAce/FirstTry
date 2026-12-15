@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 from fastapi import HTTPException
 
+from app.cache import get_overview_cache, set_overview_cache
 from app.models import (
     DeliveryMethod,
     OrderCommercialStatus,
@@ -120,7 +121,9 @@ def test_money_only_refund_does_not_stop_and_sync_does_not_revive_orphan(db):
 def test_stop_preserves_shipped_timestamp_and_actual_package_allocation(db, transition):
     issues = [seed_issue(db, 2655 + i, date(2026, 6, day)) for i, day in enumerate((1, 8, 15))]
     order, _, _, _ = seed_active_subscription_order(db)
+    set_overview_cache("periods", 2026, {"before": "sync"})
     sent, allocated, pending = [_detail(db, order, issue) for issue in issues]
+    assert get_overview_cache("periods", 2026) is None
     sent.shipped_at = datetime(2026, 6, 2)
     sent.shipped_quantity = 1
     package = ShippingPackage(
@@ -141,6 +144,7 @@ def test_stop_preserves_shipped_timestamp_and_actual_package_allocation(db, tran
     db.commit()
     assert allocated.shipped_at is None
 
+    set_overview_cache("periods", 2026, {"before": "stop"})
     if transition == "cancel":
         cancel_order(db, order.id, reason="合成取消")
     elif transition == "full_refund":
@@ -148,6 +152,7 @@ def test_stop_preserves_shipped_timestamp_and_actual_package_allocation(db, tran
     else:
         refund_order(db, order.id, amount=Decimal("20"), stop_from_issue=2655)
 
+    assert get_overview_cache("periods", 2026) is None
     assert sent.sync_status == allocated.sync_status == ShippingDetailSyncStatus.synced
     assert (sent.shipped_at, sent.shipped_quantity, allocated.physical_shipped_quantity) == (datetime(2026, 6, 2), 1, 1)
     assert pending.sync_status == ShippingDetailSyncStatus.orphaned

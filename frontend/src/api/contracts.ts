@@ -1,3 +1,4 @@
+import type { EntityCode } from './financialEntities';
 import type { AxiosResponse } from 'axios';
 import api from './client';
 
@@ -9,6 +10,7 @@ export type SalesModePolicy = 'not_applicable' | 'optional' | 'required';
 export type ContractStatus = 'active' | 'expired' | 'archived' | 'void';
 
 export interface Partner {
+  entity_code?: EntityCode | null;
   id: number;
   name: string;
   partner_type: PartnerType;
@@ -32,6 +34,7 @@ export interface Partner {
 }
 
 export interface PartnerPayload {
+  entity_code?: EntityCode | null;
   name: string;
   partner_type?: PartnerType;
   contact_person?: string | null;
@@ -54,6 +57,7 @@ export type PartnerCreatePayload = PartnerPayload;
 export type PartnerUpdatePayload = Partial<PartnerCreatePayload>;
 
 export interface Contract {
+  entity_code?: EntityCode | null;
   id: number;
   partner_id: number;
   partner_name: string;
@@ -76,6 +80,7 @@ export interface Contract {
 }
 
 export interface ContractPayload {
+  entity_code?: EntityCode | null;
   partner_id: number;
   title: string;
   contract_no?: string | null;

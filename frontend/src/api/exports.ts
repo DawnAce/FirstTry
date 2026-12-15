@@ -21,6 +21,9 @@ export const getIssueShippingExportPath = (issueId: number) =>
 export const downloadIssueShippingExport = (issueId: number): Promise<AxiosResponse<Blob>> =>
   api.get<Blob>(getIssueShippingExportPath(issueId), { responseType: 'blob' });
 
+export const downloadIssueArchive = (issueId: number): Promise<AxiosResponse<Blob>> =>
+  api.get<Blob>(`/issues/${issueId}/export/all`, { responseType: 'blob' });
+
 export const resolveDownloadFilename = (
   contentDisposition: string | null | undefined,
   fallback: string,

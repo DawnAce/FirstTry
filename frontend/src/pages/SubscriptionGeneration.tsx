@@ -11,6 +11,7 @@ import {
 import type { TableColumnsType, UploadFile } from 'antd';
 import type { Dayjs } from 'dayjs';
 import { useAuth } from '../contexts/AuthContext';
+import { invalidatePostalChangeDomain } from '../api/invalidation';
 import {
   activateSubImport, createSubBatch, createSubImport, downloadSubArtifact, generateSubBatch,
   getSubBatch, getSubImportIssues, getSubImportRecords, listSubArtifacts, listSubBatches,
@@ -195,7 +196,7 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
 
 /** 批次详情：版本历史 + 生成 + 产物 */
 function BatchDetailPanel({ batchId }: { batchId: number }) {
-  const { isAdmin } = useAuth();
+  const { isAdmin, canExportSensitive } = useAuth();
   const qc = useQueryClient();
   const [issuesFor, setIssuesFor] = useState<number | null>(null);
   const [recordsFor, setRecordsFor] = useState<number | null>(null);
@@ -239,8 +240,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
       if (draftVersion?.id === res.data.version.id) setActivated(true);
       setDistributionOpen(true);
       refresh();
-      qc.invalidateQueries({ queryKey: ['postalDeliveries'] });
-      qc.invalidateQueries({ queryKey: ['postalDelivery'] });
+      void invalidatePostalChangeDomain(qc);
       qc.invalidateQueries({ queryKey: ['subDistributionUnits', batchId] });
     },
     onError: (e) => message.error(errText(e)),
@@ -315,10 +315,10 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   };
 
   const artifactRow = (a: Artifact) => (
-    <List.Item className="subscription-list-item" actions={[
+    <List.Item className="subscription-list-item" actions={canExportSensitive ? [
       <Button key="d" type="link" size="small" icon={<DownloadOutlined />}
         onClick={() => downloadSubArtifact(a.id, a.filename).catch(() => message.error('下载失败'))}>下载</Button>,
-    ]}>
+    ] : undefined}>
       <List.Item.Meta
         title={<Space>{ARTIFACT_LABEL[a.artifact_type] ?? a.artifact_type}{a.region_name && <Tag>{a.region_name}</Tag>}</Space>}
         description={<Text type="secondary" className="postal-cell-secondary">{a.filename}</Text>}
@@ -326,7 +326,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
     </List.Item>
   );
 
-  if (workspaceOpen) {
+  if (isAdmin && workspaceOpen) {
     const summary = (draftVersion?.summary_json ?? {}) as Record<string, unknown>;
     const blockCount = Number(summary.issue_block ?? 0);
     const warnCount = Number(summary.issue_warn ?? 0);

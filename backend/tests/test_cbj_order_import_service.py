@@ -199,6 +199,7 @@ def test_bonus_months_extend_subscription_coverage(db):
     # one year + 1 bonus month: 2026-07-01 → 2027-07-31 (13 months)
     assert sub.coverage_start_date == date(2026, 7, 1)
     assert sub.coverage_end_date == date(2027, 7, 31)
+    assert "促销赠期1个月" in sub.notes
 
 
 def test_gift_item_appended_to_subscription_order(db):

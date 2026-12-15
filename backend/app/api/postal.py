@@ -48,6 +48,7 @@ from app.schemas.postal import (
     PostalRenewalGenerateIn,
     PostalRenewalGenerateOut,
     PostalRenewalListOut,
+    PostalRenewalSummary,
     PostalSlotStatus,
     TicketListOut,
     TicketOut,
@@ -105,6 +106,9 @@ def _partner_name(db: Session, partner_id) -> Optional[str]:
 
 def _delivery_out(db: Session, rec) -> DeliveryOut:
     out = DeliveryOut.model_validate(rec)
+    out.recipient_name, out.recipient_phone, out.recipient_address, out.recipient_postal_code = (
+        delivery_svc.delivery_recipients(db, [rec])[rec.id]
+    )
     out.distribution_unit_name = _partner_name(db, rec.distribution_unit_id)
     out.order_code = db.query(Order.order_code).filter(Order.id == rec.order_id).scalar() if rec.order_id else None
     out.link_status, out.link_message, _, _, _ = renewal_svc.diagnose_exact_delivery_link(db, rec)
@@ -450,9 +454,11 @@ def list_deliveries(
     )
     rows = [row for row, _unit_name, _order_code in row_data]
     link_diagnostics = renewal_svc.diagnose_exact_delivery_links(db, rows)
+    recipients = delivery_svc.delivery_recipients(db, rows)
     out = []
     for r, unit_name, order_code in row_data:
         o = DeliveryOut.model_validate(r)
+        o.recipient_name, o.recipient_phone, o.recipient_address, o.recipient_postal_code = recipients[r.id]
         o.distribution_unit_name = unit_name
         o.order_code = order_code
         o.link_status, o.link_message = link_diagnostics[r.id]
@@ -530,6 +536,12 @@ def list_renewals(
     _user: User = Depends(get_current_user),
 ):
     return renewal_svc.list_renewals(db, target_month)
+
+
+@router.get("/renewals/summary", response_model=PostalRenewalSummary)
+def renewal_summary(target_month: str, db: Session = Depends(get_db)):
+    """订单工作台只需要应投缺口数量，沿用待续投的判定逻辑。"""
+    return renewal_svc.list_renewals(db, target_month, summary_only=True)["summary"]
 
 
 @router.post("/renewals/generate", response_model=PostalRenewalGenerateOut)

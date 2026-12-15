@@ -4,8 +4,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { demandKeys } from './channelDemands';
 import { invoiceQueryKeys, settlementQueryKeys } from './finance';
 import {
-  appQueryKeys, invalidateChannelDemandDomain, invalidateInvoiceDomain, invalidateLogisticsSyncDomain,
-  invalidateOrderDomain, invalidatePostalChangeDomain, invalidateReportDomain,
+  appQueryKeys, invalidateChannelDemandDomain, invalidateCirculationQueries, invalidateInvoiceDomain, invalidateLogisticsSyncDomain,
+  invalidateOrderDomain, invalidatePostalChangeDomain, invalidateReportDomain, invalidateSettlementDomain,
+  invalidateChannelReturns, invalidateZtoBillingDomain,
 } from './invalidation';
 import { orderQueryKeys } from './orders';
 
@@ -20,6 +21,7 @@ const orderViews = [
   orderQueryKeys.progress(orderId),
   ['orders', 'detail', orderId, 'sync-preview', issueId],
   ['orders', 'portal-summary'],
+  ['orders', 'subscription-reminders', { window: '0-30' }],
 ];
 const invoiceViews = [invoiceQueryKeys.orders({ status: 'pending' }), invoiceQueryKeys.orders({ q: 'sample' })];
 const postalViews = [
@@ -32,6 +34,7 @@ const postalViews = [
   ['postalAddrChanges', { page: 1 }],
   ['postalAddrDetail', 1],
   ['postalRenewals', '2026-01'],
+  ['postalRenewals', 'summary', '2026-01'],
 ];
 const logisticsViews = [
   ['logistics-overview', 'workbench'],
@@ -75,6 +78,73 @@ describe('appQueryKeys', () => {
 });
 
 describe('cross-domain invalidation', () => {
+  it('refreshes balances, linked documents and batch snapshots without treating return receipts as invoices', async () => {
+    const finance = [...appQueryKeys.financeOverview, { entity_code: 'pending' }];
+    const batch = [...appQueryKeys.channelBilling, 8];
+    const settlements = [settlementQueryKeys.list(), settlementQueryKeys.detail(6), settlementQueryKeys.history(6)];
+    const receipts = ['channel-returns', { partner_id: 3 }];
+    const all = [finance, batch, ...settlements, receipts, ...invoiceViews];
+    const returns = seedCache(...all);
+    await invalidateChannelReturns(returns.qc);
+    expectInvalidated(returns.qc, [finance, receipts]);
+    expectInvalidated(returns.qc, [...settlements, batch, ...invoiceViews], false);
+    const billing = seedCache(...all);
+    await invalidateSettlementDomain(billing.qc);
+    expectInvalidated(billing.qc, [batch, ...settlements, finance, receipts]);
+    for (const refresh of [invalidateOrderDomain, invalidateInvoiceDomain]) {
+      const { qc } = seedCache(finance);
+      await refresh(qc);
+      expectInvalidated(qc, [finance]);
+    }
+  });
+
+  it('refreshes the home metrics and operating analysis after source mutations', async () => {
+    const views = [[...appQueryKeys.operations, 'home'], [...appQueryKeys.operations, { month: '2026-12' }]];
+    for (const refresh of [
+      invalidateOrderDomain, invalidateInvoiceDomain, invalidateChannelReturns, invalidateSettlementDomain,
+      invalidateLogisticsSyncDomain, invalidatePostalChangeDomain, invalidateReportDomain, invalidateCirculationQueries,
+      invalidateZtoBillingDomain, invalidateChannelDemandDomain,
+    ]) {
+      const { qc } = seedCache(...views);
+      await refresh(qc);
+      expectInvalidated(qc, views);
+    }
+  });
+
+  it('refreshes monthly freight with deliveries, settlements and finance', async () => {
+    const freight = [...appQueryKeys.ztoBilling, '2026-12', { status: 'pending' }];
+    for (const refresh of [invalidateSettlementDomain, invalidateLogisticsSyncDomain, invalidatePostalChangeDomain]) {
+      const { qc } = seedCache(freight);
+      await refresh(qc);
+      expectInvalidated(qc, [freight]);
+    }
+    const views = [freight, settlementQueryKeys.detail(4), appQueryKeys.financeOverview, ['operationLogs']];
+    const { qc } = seedCache(...views);
+    await invalidateZtoBillingDomain(qc);
+    expectInvalidated(qc, views);
+  });
+
+  it('refreshes issue statistics, channel deliveries and inventory after source changes', async () => {
+    const views = [appQueryKeys.circulation(issueId), ['circulation', issueId, 'channels'],
+      ['circulation', issueId, 'inventory'], ['circulation', issueId + 1], ['channel-billing', 'preview']];
+    for (const refresh of [invalidateCirculationQueries, invalidateOrderDomain, invalidatePostalChangeDomain,
+      invalidateReportDomain, invalidateChannelDemandDomain, invalidateLogisticsSyncDomain]) {
+      const { qc } = seedCache(...views);
+      await refresh(qc);
+      expectInvalidated(qc, views);
+    }
+  });
+
+  it('keeps report and plan projections in sync after stops and report confirmation', async () => {
+    const keys = [...logisticsViews, appQueryKeys.report(issueId)];
+    const order = seedCache(...keys);
+    await invalidateOrderDomain(order.qc, { orderId, includeLogistics: true });
+    expectInvalidated(order.qc, keys);
+    const report = seedCache(...keys);
+    await invalidateReportDomain(report.qc, { issueId });
+    expectInvalidated(report.qc, keys);
+  });
+
   it('invalidates order queries and opt-in domains without touching unrelated order details', async () => {
     const otherDetail = orderQueryKeys.detail(orderId + 1);
     const { qc } = seedCache(...orderViews, ...invoiceViews, ...postalViews, ...logisticsViews, otherDetail);

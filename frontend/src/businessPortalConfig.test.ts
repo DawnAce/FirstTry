@@ -14,12 +14,14 @@ import {
 describe('business portal route ownership', () => {
   it.each([
     ['/print', 'planning', 'print'],
+    ['/circulation/31', 'planning', 'circulation'],
     ['/schedule/import', 'planning', 'schedule'],
     ['/post-delivery/tickets', 'fulfilment', 'postal'],
     ['/logistics/issues/12', 'fulfilment', 'courier'],
     ['/orders/42/edit', 'commerce', 'orders'],
     ['/contracts', 'finance', 'contracts'],
     ['/analytics', 'analytics', 'campaigns'],
+    ['/operations', 'analytics', 'operations'],
   ])('maps %s to %s/%s', (path, centerKey, moduleKey) => {
     const center = findBusinessCenter(path);
     expect(center?.key).toBe(centerKey);

@@ -162,6 +162,10 @@ class ImportPreview:
 
 
 def _payment_method(raw: str) -> Optional[OrderPaymentMethod]:
+    from app.services.financial_entity_service import is_corporate
+
+    if is_corporate(raw):
+        return OrderPaymentMethod.corporate_transfer
     return _PAYMENT_MAP.get((raw or "").strip())
 
 
@@ -432,6 +436,9 @@ def build_import_preview(
                 settings, item, ri.coverage_rule, po.payment_time
             )
             manual_coverage = correction.get("coverage", {}).get(str(index))
+            if settings.bonus_months > 0 and item.coverage_start_date and not manual_coverage:
+                # 保留本次实际采用的赠期依据，后续分期统计无需从延长的日期猜测。
+                item.notes = "；".join(filter(None, [item.notes, f"促销赠期{settings.bonus_months}个月"]))
             if manual_coverage:
                 item.coverage_start_date = date.fromisoformat(manual_coverage[0]) if manual_coverage[0] else None
                 item.coverage_end_date = date.fromisoformat(manual_coverage[1]) if manual_coverage[1] else None
@@ -687,6 +694,8 @@ def _commit_import(
     confirmed_source_updates: Optional[list[str]] = None,
     confirmed_issue_numbers: Optional[dict[str, int]] = None,
     expected_version: int | None = None,
+    *,
+    can_manage_sources: bool,
 ) -> dict:
     """Create the previewed importable orders atomically (single commit).
 
@@ -715,6 +724,12 @@ def _commit_import(
         raise HTTPException(status_code=400, detail="导入会话不存在或已过期，请重新预览")
     if payload.get("owner_id") is not None and payload["owner_id"] != operator_id:
         raise HTTPException(status_code=403, detail="无权确认其他人的导入会话")
+    # 按锁内的服务端草稿复核，避免角色变化后沿用已选的转投或覆盖已核实退款。
+    if not can_manage_sources:
+        if any(link["allocations"] for link in payload.get("fee_links", {}).values()):
+            raise HTTPException(403, "本批包含运费关联或投递变更，请由管理员重新预览并确认")
+        if any(record["decision"] == "source_update" for record in payload.get("sources", [])):
+            raise HTTPException(403, "本批包含已有来源交易更新，请由管理员重新预览并确认")
     payload = deepcopy(payload)
     from app.services.order_import_review_service import validate_reviews, validate_products, log_reviews
     from app.services.order_import_fee_service import validate_fee_links, apply_fee_links
@@ -879,11 +894,12 @@ def commit_import(db: Session, session_id: str, operator_id: Optional[int] = Non
                   issue_label_overrides: Optional[dict[str, str]] = None,
                   confirmed_source_updates: Optional[list[str]] = None,
                   confirmed_issue_numbers: Optional[dict[str, int]] = None,
-                  expected_version: int | None = None) -> dict:
+                  expected_version: int | None = None, *, can_manage_sources: bool = True) -> dict:
     """原子创建订单和来源记录；失败保留预览，允许核对后重试。"""
     try:
         return _commit_import(db, session_id, operator_id, issue_overrides,
-                              issue_label_overrides, confirmed_source_updates, confirmed_issue_numbers, expected_version)
+                              issue_label_overrides, confirmed_source_updates, confirmed_issue_numbers, expected_version,
+                              can_manage_sources=can_manage_sources)
     except Exception:
         db.rollback()
         raise

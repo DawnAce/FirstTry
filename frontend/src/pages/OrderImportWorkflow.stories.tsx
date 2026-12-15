@@ -137,7 +137,7 @@ export const FixedPreviewVisual: Story = {
 export const PreviewToolsReadOnly: Story = {
   name: '只读用户可筛选但不能刷新或核对草稿',
   beforeEach: mixedReviewPreview,
-  parameters: { auth: { ...meta.parameters.auth, isAdmin: false, canMutate: false } },
+  parameters: { auth: { ...meta.parameters.auth, user: { role: 'viewer' }, isAdmin: false, canMutate: false } },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await upload(canvasElement);
@@ -204,7 +204,7 @@ export const FeeSameBatch: Story = {
     await upload(canvasElement);
     await userEvent.click(canvas.getByRole('button', { name: '查找关联订阅' }));
     await body.findByText('本批待导入');
-    await userEvent.click(body.getByRole('dialog').querySelector('tbody input[type="checkbox"]') as HTMLElement);
+    await userEvent.click(within(body.getByRole('dialog')).getByRole('checkbox'));
     await userEvent.type(body.getByLabelText('运费关联依据'), '合成补费记录对应本批订阅');
     await userEvent.click(body.getByRole('button', { name: '确认关联到导入草稿' }));
     await expect(await canvas.findByText('已选 1 个订阅，待导入保存')).toBeVisible();
@@ -229,13 +229,31 @@ export const FeeDeferred: Story = {
 };
 
 export const ReadOnly: Story = {
-  name: '普通用户可查看提示但不能修改核对',
-  parameters: { auth: { user: { id: 2, username: 'synthetic-viewer', role: 'operator' }, isAdmin: false, canMutate: false, isLoggedIn: true, setAuth: fn(), logout: fn() } },
+  name: '只读账号可查看提示但不能修改核对',
+  parameters: { auth: { user: { id: 2, username: 'synthetic-viewer', role: 'viewer' }, isAdmin: false, canMutate: false, isLoggedIn: true, setAuth: fn(), logout: fn() } },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await upload(canvasElement);
     await expect(canvas.getByRole('button', { name: '核对／修改识别' })).toBeDisabled();
-    await expect(canvas.getByText('确认导入需管理员权限')).toBeVisible();
+    await expect(canvas.getByText('只读账号不能确认导入')).toBeVisible();
+  },
+};
+
+export const OperatorImport: Story = {
+  name: '操作员可确认导入，运费后续由管理员关联',
+  globals: { theme: 'dark', density: 'compact' },
+  parameters: { auth: { user: { role: 'operator' }, isAdmin: false, canMutate: false } },
+  beforeEach: () => {
+    data = { ...data, rows: [normal, fee], counts: { import: 1, retain: 1 }, can_commit: true, pending_review_count: 0 };
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await upload(canvasElement);
+    await expect(canvas.getByRole('button', { name: '核对／修改识别' })).toBeEnabled();
+    await expect(canvas.getByRole('button', { name: '查找关联订阅' })).toBeDisabled();
+    await userEvent.click(canvas.getByRole('button', { name: '确认导入 2 笔' }));
+    await expect(await canvas.findByRole('link', { name: '查看运费记录' })).toHaveAttribute('href', '/orders/sources?source=702');
+    await expect(committed).toHaveBeenCalledTimes(1);
   },
 };
 

@@ -248,6 +248,7 @@ export const ViewerCannotLink: Story = {
     const body = await previewSyntheticAliasFile(canvasElement);
     await expect(body.queryByRole('button', { name: '关联已有商品' })).not.toBeInTheDocument();
     await expect(body.queryByRole('button', { name: /新增商品/ })).not.toBeInTheDocument();
+    await expect(body.queryByRole('button', { name: /加入商品库/ })).not.toBeInTheDocument();
   },
 };
 
@@ -546,14 +547,16 @@ export const ReviewSourceChanges: Story = {
 };
 
 export const ReadOnlySourceChanges: Story = {
-  name: '只读账号可看变化但不能勾选保存',
+  name: '操作员可看来源变化，整批交管理员核对',
   parameters: {
     ...ReviewSourceChanges.parameters,
-    auth: { ...meta.parameters.auth, isAdmin: false, canMutate: false },
+    auth: { ...meta.parameters.auth, user: { role: 'operator' }, isAdmin: false, canMutate: false },
   },
   play: async ({ canvasElement }) => {
     const detail = within(await openImportDetail(canvasElement));
     await expect(detail.getByText('已清空')).toBeVisible();
+    await expect(within(canvasElement).getByText(/请管理员重新预览并确认导入/)).toBeInTheDocument();
+    await expect(within(canvasElement).queryByRole('button', { name: /确认导入/ })).not.toBeInTheDocument();
     await expect(detail.getByRole('checkbox', { name: '我已核对以上变化，确认保存新版本' })).toBeDisabled();
   },
 };

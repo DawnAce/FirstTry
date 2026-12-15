@@ -5,12 +5,15 @@ from typing import Optional
 
 from openpyxl import load_workbook, Workbook
 from openpyxl.worksheet.worksheet import Worksheet
-from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Session, raiseload
-from sqlalchemy.sql import ColumnElement
-from app.models import Issue, Order, OrderStatus, ReportEntry, ShippingDetail, ShippingDetailSourceType
+from app.models import Issue, ReportEntry, ShippingDetail, ShippingDetailSourceType
 from app.models.shipping_detail import ShippingDetailSyncStatus
 from app.services.issue_service import format_chinese_issue_number, get_year_issue_index
+from app.services.shipping_plan import (
+    shipping_plan_rows,
+    shipping_plan_total as shipping_plan_total,
+    valid_shipping_plan_row as valid_shipping_plan_row,
+)
 
 TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "..", "templates")
 
@@ -303,35 +306,6 @@ def export_report_excel(issue_id: int, db: Session) -> io.BytesIO:
     wb.save(output)
     output.seek(0)
     return output
-
-
-def valid_shipping_plan_row() -> ColumnElement[bool]:
-    """当期印刷计划（含库房留存），不含往期库存补发和失效订单行。"""
-    effective_order = exists().where(
-        Order.id == ShippingDetail.order_id, Order.status != OrderStatus.void,
-    ).correlate(ShippingDetail)
-    return and_(
-        ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
-        ShippingDetail.sync_status.is_distinct_from(ShippingDetailSyncStatus.orphaned),
-        or_(ShippingDetail.order_id.is_(None), effective_order),
-    )
-
-
-def shipping_plan_total(db: Session, issue_number: int, *, lock: bool = False) -> int:
-    query = db.query(ShippingDetail.quantity).filter(
-        ShippingDetail.issue_number == issue_number, valid_shipping_plan_row(),
-    )
-    if lock:
-        # In MySQL the confirmation transaction needs a current read even if
-        # authentication established a repeatable-read snapshot before locking.
-        return sum(quantity for (quantity,) in query.with_for_update().all())
-    return int(query.with_entities(func.coalesce(func.sum(ShippingDetail.quantity), 0)).scalar())
-
-
-def shipping_plan_rows(db: Session, issue_number: int) -> list[ShippingDetail]:
-    return (db.query(ShippingDetail).options(raiseload("*"))
-        .filter(ShippingDetail.issue_number == issue_number, valid_shipping_plan_row())
-        .order_by(ShippingDetail.id).all())
 
 
 def _write_cell(ws: Worksheet, row: int, col: int, value: str | int | float | None) -> None:

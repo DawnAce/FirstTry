@@ -4,6 +4,7 @@ import type { TableColumnsType } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
 import dayjs from 'dayjs';
 import { addConsolidatedPackage } from '../api/shippingWaybills';
+import { invalidateLogisticsSyncDomain } from '../api/invalidation';
 import type { ShippingDeferral } from '../api/shippingWaybills';
 import { logisticsApiErrorMessage } from './logisticsIssueState';
 import { isLegacyDeferral, isOverdueDeferral, summarizeShippingDeferrals } from './shippingDeferralUtils';
@@ -57,13 +58,7 @@ export default function ShippingDeferralModal({
       setSelectedIds([]);
       setTrackingNo('');
       onClose();
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['shippingDeferrals', 'pending'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingFulfillment'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-        queryClient.invalidateQueries({ queryKey: ['logistics-overview'] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient);
     } catch (error) {
       message.error(logisticsApiErrorMessage(error, '合寄核销失败'));
     } finally {

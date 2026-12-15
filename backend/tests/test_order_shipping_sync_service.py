@@ -166,6 +166,87 @@ def test_preview_creates_candidate_for_active_subscription_order(db):
     assert row.quantity == 1
 
 
+def _move_reader(db, order, item, number, address, *, can_manage_shipping=True):
+    from app.schemas.order import OrderItemsUpdate, OrderItemUpdate
+    from app.services.order_service import update_order_items
+
+    update_order_items(db, order.id, OrderItemsUpdate(
+        effective_from_issue=number, change_reason="合成换址",
+        items=[OrderItemUpdate(
+            id=item.id, fulfillment_type=item.fulfillment_type, delivery_method=item.delivery_method,
+            coverage_start_date=item.coverage_start_date, coverage_end_date=item.coverage_end_date,
+            total_quantity=1, unit_price=item.unit_price, subtotal=item.subtotal,
+            targets=[dict(recipient_name="合成收件人", recipient_address=address, quantity=1)],
+        )],
+    ), can_manage_shipping=can_manage_shipping)
+
+
+def test_address_version_preserves_sent_rows_and_never_duplicates_open_plans(db):
+    seed_issue(db)
+    seed_issue(db, 2656, date(2026, 6, 8))
+    order, item, allocation, first = seed_active_subscription_order(db)
+    for issue in (2655, 2656):
+        apply_order_shipping_sync(db, order.id, issue, operator_id=None)
+    sent, pending = db.query(ShippingDetail).order_by(ShippingDetail.issue_number).all()
+    sent.shipped_quantity = 1
+    sent.address = "历史实际寄出地址"
+    db.commit()
+    _move_reader(db, order, item, 2656, "合成新地址")
+    assert allocation.effective_until_issue == 2655
+    assert first.replaced_by_target_id is not None
+    assert pending.fulfillment_target_id == first.replaced_by_target_id
+    assert pending.address == "合成新地址"
+    for issue in (2655, 2656):
+        apply_order_shipping_sync(db, order.id, issue, operator_id=None)
+    assert db.query(ShippingDetail).count() == 2
+    assert sent.address == "历史实际寄出地址" and sent.fulfillment_target_id == first.id
+    with pytest.raises(HTTPException, match="生效"):
+        _move_reader(db, order, item, 2655, "错误覆盖")
+
+
+def test_existing_plan_requires_shipping_permission_and_blocks_legacy_duplicate(db):
+    seed_issue(db)
+    order, item, allocation, first = seed_active_subscription_order(db)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    with pytest.raises(HTTPException) as denied:
+        _move_reader(db, order, item, 2655, "合成新地址", can_manage_shipping=False)
+    assert denied.value.status_code == 403
+    db.rollback()
+    assert allocation.effective_until_issue is None
+    _move_reader(db, order, item, 2655, "合成新地址")
+    # 模拟旧数据里，同期计划仍挂在上一版本。
+    row = db.query(ShippingDetail).one()
+    row.fulfillment_target_id = first.id
+    row.address = first.recipient_address
+    db.commit()
+    preview = preview_order_shipping_sync(db, order.id, 2655)
+    assert preview.summary.conflicts == 1 and preview.summary.to_create == 0
+    with pytest.raises(HTTPException) as rejected:
+        apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    assert rejected.value.status_code == 409
+    assert db.query(ShippingDetail).one().address == first.recipient_address
+
+
+def test_address_version_rejects_earlier_shipped_or_manual_change(db):
+    seed_issue(db)
+    order, item, allocation, first = seed_active_subscription_order(db)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    row = db.query(ShippingDetail).one()
+    row.shipped_quantity = 1
+    db.commit()
+    with pytest.raises(HTTPException, match="实寄|实发|已寄"):
+        _move_reader(db, order, item, 2655, "合成新地址")
+    db.rollback()
+    row.shipped_quantity = None
+    row.sync_status = ShippingDetailSyncStatus.manually_modified
+    db.commit()
+    with pytest.raises(HTTPException, match="人工"):
+        _move_reader(db, order, item, 2655, "合成新地址")
+    db.rollback()
+    assert allocation.effective_until_issue is None
+    assert first.replaced_by_target_id is None
+
+
 def test_preview_skips_coverage_based_item_with_missing_coverage_dates(db):
     seed_issue(db)
     order, item, _, _ = seed_active_subscription_order(

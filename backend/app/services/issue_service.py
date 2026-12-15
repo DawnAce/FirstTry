@@ -37,7 +37,7 @@ def compute_print_totals(db: Session, issue_ids: list[int]) -> dict[int, int]:
 
 
 def list_issue_outs(
-    db: Session, *, skip: int, limit: int, issue_id: int | None = None
+    db: Session, *, skip: int, limit: int, issue_id: int | None = None, issue_number: int | None = None
 ) -> list[IssueOut]:
     """Return the history-page projection in one database round-trip.
 
@@ -94,6 +94,8 @@ def list_issue_outs(
     )
     if issue_id is not None:
         query = query.filter(Issue.id == issue_id)
+    if issue_number is not None:
+        query = query.filter(Issue.issue_number == issue_number)
     rows = (
         query.order_by(desc(Issue.issue_number))
         .offset(skip)

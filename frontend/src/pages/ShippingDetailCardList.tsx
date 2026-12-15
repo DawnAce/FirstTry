@@ -10,6 +10,7 @@ import {
 } from '@ant-design/icons';
 import type { ShippingDetail } from '../api/shippingDetails';
 import { getPackageCopy } from './shippingDetailCardUtils';
+import { inShippingPlan } from './logisticsIssueState';
 
 const PAGE_SIZE = 20;
 
@@ -81,6 +82,8 @@ export default function ShippingDetailCardList({
       <div className="zto-card-list" role="list">
         {pageRecords.map((record, index) => {
           const fulfillment = fulfillmentMeta[record.fulfillment_status] || fulfillmentMeta.pending;
+          const outsidePlan = !inShippingPlan(record);
+          const isMakeup = record.source_type === 'complaint_makeup';
           const packageCopy = getPackageCopy(record);
           const selected = selectedRowKeys.some((key) => Number(key) === record.id);
           const ordinal = (currentPage - 1) * PAGE_SIZE + index + 1;
@@ -97,7 +100,7 @@ export default function ShippingDetailCardList({
                 <span className="zto-card-select" onClick={(event) => event.stopPropagation()}>
                   <Checkbox
                     checked={selected}
-                    disabled={record.source_type === 'complaint_makeup'}
+                    disabled={outsidePlan}
                     aria-label={`选择${record.name}`}
                     onClick={(event) => event.stopPropagation()}
                     onChange={(event) => handleSelect(record, event.target.checked)}
@@ -126,7 +129,7 @@ export default function ShippingDetailCardList({
               </div>
 
               <div className="zto-card-field zto-card-plan">
-                <span>{mode === 'plan' ? '计划份数' : '应发 / 已核销'}</span>
+                <span>{mode === 'plan' ? (outsidePlan ? '计划外份数' : '计划份数') : '明细 / 已核销'}</span>
                 <strong>{mode === 'plan' ? `${record.quantity.toLocaleString()} 份` : `${record.quantity.toLocaleString()} / ${record.handled_quantity.toLocaleString()} 份`}</strong>
               </div>
 
@@ -150,9 +153,9 @@ export default function ShippingDetailCardList({
 
               <div className="zto-card-field zto-card-fulfillment">
                 <span>状态</span>
-                {mode === 'plan'
-                  ? <Tag color={record.status === '停发' ? 'orange' : record.sync_status === 'orphaned' ? 'red' : 'green'}>{record.sync_status === 'orphaned' ? '来源失效' : record.status || '正常'}</Tag>
-                  : <Tag color={fulfillment.color}>{fulfillment.label}</Tag>}
+                {outsidePlan && <Tag color={isMakeup ? 'volcano' : 'red'}>{isMakeup ? '投诉补发' : '来源失效'}</Tag>}
+                {mode === 'plan' && !outsidePlan && <Tag color={record.status === '停发' ? 'orange' : 'green'}>{record.status || '正常'}</Tag>}
+                {mode === 'actual' && (!outsidePlan || isMakeup || record.physical_shipped_quantity > 0) && <Tag color={fulfillment.color}>{fulfillment.label}</Tag>}
               </div>
 
               <button

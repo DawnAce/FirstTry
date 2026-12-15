@@ -2261,7 +2261,12 @@
 }
 
 .order-list-page .ui-page-header {
+  flex-wrap: wrap;
   margin-bottom: 18px;
+}
+
+.order-list-page .ui-page-header-copy {
+  min-width: min(12rem, 100%);
 }
 
 .order-list-page .ui-page-header-actions .ant-btn {

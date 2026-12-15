@@ -149,6 +149,17 @@ def create_makeup(
     return _task_out(_get_task(db, task.id))
 
 
+def validate_makeup_issues(db: Session, issue_numbers: list[int], *, lock: bool = False) -> None:
+    """正式登记与退款预览都只接受存在且未重复的库存期次。"""
+    if len(issue_numbers) != len(set(issue_numbers)):
+        raise HTTPException(400, "同一补发任务不能重复选择期次")
+    query = db.query(Issue.issue_number).filter(Issue.issue_number.in_(issue_numbers)).order_by(Issue.issue_number)
+    existing = {n for (n,) in (query.with_for_update() if lock else query).all()}
+    missing = sorted(set(issue_numbers) - existing)
+    if missing:
+        raise HTTPException(400, f"刊期不存在：{', '.join(map(str, missing))}")
+
+
 def _create_makeup_task(
     db: Session,
     raw_items: list[dict[str, int]],
@@ -172,14 +183,9 @@ def _create_makeup_task(
     issue_numbers = [item["issue_number"] for item in raw_items]
     if not raw_items or any(item["quantity"] <= 0 for item in raw_items):
         raise HTTPException(400, "请选择补发期次并填写正整数份数")
-    if len(issue_numbers) != len(set(issue_numbers)):
-        raise HTTPException(400, "同一补发任务不能重复选择期次")
     if responsibility not in {"zto", "non_zto"}:
         raise HTTPException(400, "补发责任必须是中通责任或非中通责任")
-    existing = {n for (n,) in db.query(Issue.issue_number).filter(Issue.issue_number.in_(issue_numbers)).all()}
-    missing = sorted(set(issue_numbers) - existing)
-    if missing:
-        raise HTTPException(400, f"刊期不存在：{', '.join(map(str, missing))}")
+    validate_makeup_issues(db, issue_numbers, lock=True)
 
     exempt = responsibility == "zto"
     task = PostalComplaintMakeupTask(

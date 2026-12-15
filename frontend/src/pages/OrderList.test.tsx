@@ -5,6 +5,7 @@ import type { OrderListRow } from '../api/orders';
 import OrderList, { OrderQuickPreview } from './OrderList';
 
 const state = vi.hoisted(() => ({
+  role: 'operator',
   listError: false,
   detailError: false,
   eventError: false,
@@ -14,7 +15,10 @@ const state = vi.hoisted(() => ({
 }));
 const apiError = (detail: string) => ({ response: { data: { detail } } });
 
-vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ isAdmin: false, canMutate: true }) }));
+vi.mock('../contexts/AuthContext', async () => {
+  const { capabilitiesForRole } = await import('../permissions');
+  return { useAuth: () => capabilitiesForRole(state.role) };
+});
 vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn() }));
 vi.mock('@tanstack/react-query', () => ({
   useQueryClient: vi.fn(),
@@ -50,7 +54,22 @@ const row: OrderListRow = {
 const renderPreview = () => renderToStaticMarkup(<OrderQuickPreview row={row} onClose={vi.fn()} />);
 
 describe('订单列表和快速预览', () => {
-  beforeEach(() => Object.assign(state, { listError: false, detailError: false, eventError: false, total: '1200.00', paid: '900.00', refunded: '0.00' }));
+  beforeEach(() => Object.assign(state, { role: 'operator', listError: false, detailError: false, eventError: false, total: '1200.00', paid: '900.00', refunded: '0.00' }));
+
+  it('操作员可录入、导入、补订期，只有管理员可排发和导出', () => {
+    const header = () => renderToStaticMarkup(<OrderList />).split('</header>')[0];
+    const operator = header();
+    expect(operator).toContain('新建订单');
+    expect(operator).toContain('电商导入');
+    expect(operator).toContain('待补订期');
+    expect(operator).not.toMatch(/按期排发|导\s*出/);
+    state.role = 'viewer';
+    expect(header()).not.toMatch(/新建订单|电商导入|待补订期|按期排发|导\s*出/);
+    state.role = 'admin';
+    const admin = header();
+    expect(admin).toContain('按期排发');
+    expect(admin).toMatch(/导\s*出/);
+  });
 
   it('区分列表查询失败和成功空结果', () => {
     state.listError = true;

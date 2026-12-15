@@ -9,6 +9,7 @@ class ChannelReturnReceipt(Base):
     __tablename__ = "channel_return_receipts"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    entity_code = Column(String(16), ForeignKey("financial_entities.code"), nullable=True)
     partner_id = Column(Integer, ForeignKey("partners.id"), nullable=False, index=True)
     settlement_id = Column(Integer, ForeignKey("channel_settlements.id", ondelete="SET NULL"))
     period = Column(String(32))

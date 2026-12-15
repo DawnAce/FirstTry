@@ -1,3 +1,12 @@
+import FinanceOverview from './FinanceOverview';
+import ChannelBilling from './ChannelBilling';
+import ZtoBilling from './ZtoBilling';
+import { publicationLabel } from './orderUtils';
+import SettlementLedger from './SettlementLedger';
+import { validateInvoiceAttachment, MAX_ATTACHMENT_BYTES, INVOICE_ATTACHMENT_ACCEPT } from '../utils/financeAttachments';
+import FinancialEntities from './FinancialEntities';
+import type { EntityFilter, EntityCode } from '../api/financialEntities';
+import { entityLabel, entityNames, entityFilters, entityOptions } from '../utils/displayDictionary';
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -44,6 +53,8 @@ import type { TableColumnsType, UploadFile } from 'antd';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import {
+  SETTLEMENT_TYPE_OPTIONS,
+  SETTLEMENT_TYPE_LABELS,
   channelReturnQueryKeys,
   createChannelReturnReceipt,
   createInvoice,
@@ -63,8 +74,7 @@ import {
   listChannelReturnReceipts,
   listSettlements,
   previewSettlementExcel,
-  registerSettlementInvoice,
-  registerSettlementPayment,
+  getSettlement,
   settlementQueryKeys,
   updateInvoice,
   updateSettlement,
@@ -73,13 +83,14 @@ import {
   uploadSettlementAttachment,
 } from '../api/finance';
 import { getApiErrorMessage } from '../api/errorMessage';
-import { invalidateInvoiceDomain } from '../api/invalidation';
+import { invalidateChannelReturns, invalidateInvoiceDomain, invalidateSettlementDomain } from '../api/invalidation';
 import type {
   ChannelReturnReceipt,
   ChannelReturnReceiptListParams,
   ChannelReturnReceiptPayload,
   Invoice,
   InvoiceOrderRow,
+  InvoiceOrdersOut,
   InvoiceState,
   InvoiceType,
   Settlement,
@@ -94,8 +105,6 @@ import type {
   SettlementType,
   SettlementExcelPreview,
   SettlementHistory,
-  SettlementInvoiceRegisterPayload,
-  SettlementPaymentRegisterPayload,
 } from '../api/finance';
 import { contractQueryKeys, listContracts, listPartners, partnerQueryKeys } from '../api/contracts';
 import { getMakeupFreightReconciliation, makeupFreightQueryKeys } from '../api/shippingDetails';
@@ -109,10 +118,6 @@ import './FinanceManagement.css';
 
 const { Text } = Typography;
 const { RangePicker } = DatePicker;
-
-// 与后端 MAX_ATTACHMENT_BYTES 对齐，前端先行拦截超大文件。
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const INVOICE_ATTACHMENT_ACCEPT = '.pdf,.jpg,.jpeg,.png';
 
 const INVOICE_TYPE_OPTIONS = Object.entries(invoiceTypeMeta).map(([value, { label }]) => ({ value, label }));
 const INVOICE_STATUS_OPTIONS = (['pending', 'needs_red_reversal', 'issued'] as const)
@@ -139,13 +144,10 @@ const SETTLEMENT_PARTY_TYPE_LABELS: Record<SettlementPartyType, string> = {
   channel: '渠道',
   individual: '个人',
 };
-const SETTLEMENT_TYPE_OPTIONS: Array<{ label: string; value: SettlementType }> = [
-  { label: '代销', value: 'consignment' },
-  { label: '包销', value: 'buyout' },
-];
-const SETTLEMENT_TYPE_LABELS: Record<SettlementType, string> = {
-  consignment: '代销',
-  buyout: '包销',
+const SETTLEMENT_ACTIONS: Record<string, string> = {
+  create: '新增结算单', update: '更改基础信息', link_channel_billing: '关联渠道对账批次', link_zto_billing: '关联中通月结',
+  payment_register: '登记收付款', payment_void: '作废收付款', invoice_register: '登记发票', invoice_void: '作废发票',
+  attachment_upload: '上传附件', attachment_update: '调整附件', attachment_delete: '删除附件', attachment_delete_all: '清除附件',
 };
 const SETTLEMENT_PAYMENT_STATUS_LABELS: Record<SettlementPaymentStatus, string> = {
   unpaid: '未收付',
@@ -181,19 +183,6 @@ function FinanceListError({ title, error, retry, retrying }: {
     description={getApiErrorMessage(error, '请重试加载；若仍失败，请联系系统管理员')}
     action={<Button size="small" icon={<ReloadOutlined />} onClick={retry} loading={retrying}>重试</Button>}
   />;
-}
-
-function validateInvoiceAttachment(file: File, label = '电子发票'): boolean {
-  const suffix = file.name.includes('.') ? `.${file.name.split('.').pop()?.toLowerCase()}` : '';
-  if (!['.pdf', '.jpg', '.jpeg', '.png'].includes(suffix)) {
-    message.error(`${label}仅支持 PDF / JPG / PNG`);
-    return false;
-  }
-  if (file.size > MAX_ATTACHMENT_BYTES) {
-    message.error(`${label}不能超过 20MB`);
-    return false;
-  }
-  return true;
 }
 
 // =========================================================================== //
@@ -245,7 +234,6 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
   const [search, setSearch] = useState('');
   const [target, setTarget] = useState<InvoiceOrderRow | null>(null);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
-  const [viewingOverride, setViewing] = useState<InvoiceOrderRow | null>(null);
   const [pendingInvoiceFile, setPendingInvoiceFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<{
     invoice: Invoice;
@@ -258,30 +246,28 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     if (preview) URL.revokeObjectURL(preview.url);
   }, [preview]);
 
-  const params = { status, q: search || undefined };
+  const [entity, setEntity] = useState<EntityFilter>();
+  const params = { status, q: search || undefined, entity_code: entity };
   const ordersQuery = useQuery({
     queryKey: invoiceQueryKeys.orders(params),
     queryFn: async () => (await getInvoiceOrders(params)).data,
   });
   const requestedOrderId = Number(searchParams.get('invoice_order_id')) || null;
-  const deepLinkedViewing = requestedOrderId == null
+  const viewing = requestedOrderId == null
     ? null
-    : ordersQuery.data?.rows.find((row) => row.order_id === requestedOrderId && row.invoices.length > 0) ?? null;
-  const viewing = viewingOverride ?? deepLinkedViewing;
+    : ordersQuery.data?.rows.find((row) => row.order_id === requestedOrderId) ?? null;
   const targetMetrics = target ? computeInvoiceReversalMetrics(target) : null;
 
   const openInvoiceRecords = (row: InvoiceOrderRow) => {
     const next = new URLSearchParams(searchParams);
     next.set('invoice_order_id', String(row.order_id));
     setSearchParams(next, { replace: true });
-    setViewing(row);
   };
 
   const closeInvoiceRecords = () => {
     const next = new URLSearchParams(searchParams);
     next.delete('invoice_order_id');
     setSearchParams(next, { replace: true });
-    setViewing(null);
   };
 
   const closeInvoiceForm = () => {
@@ -332,13 +318,12 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     onError: (err) => message.error(apiError(err, '删除失败')),
   });
   const replaceViewedInvoice = (updated: Invoice) => {
-    setViewing((current) => {
-      const source = current ?? viewing;
-      return source ? {
-        ...source,
-        invoices: source.invoices.map((invoice) => invoice.id === updated.id ? updated : invoice),
-      } : current;
-    });
+    queryClient.setQueryData<InvoiceOrdersOut>(invoiceQueryKeys.orders(params), current => current && ({
+      ...current,
+      rows: current.rows.map(row => row.order_id === updated.order_id
+        ? { ...row, invoices: row.invoices.map(invoice => invoice.id === updated.id ? updated : invoice) }
+        : row),
+    }));
   };
   const attachmentUploadMutation = useMutation({
     mutationFn: ({ invoice, file }: { invoice: Invoice; file: File }) =>
@@ -439,6 +424,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
         </Space>
       ),
     },
+    { title: '我方主体', dataIndex: 'entity_code', width: 95, render: entityLabel },
     { title: '下单日', dataIndex: 'order_date', key: 'order_date', width: 110 },
     {
       title: '应收 / 退款', key: 'amount', width: 140,
@@ -454,13 +440,12 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
     {
       title: '开票进度', key: 'invoice_progress', width: 200,
       render: (_: unknown, row) => {
-        const { effectiveInvoicable, normalInvoiced, requiredRedReversal } = computeInvoiceReversalMetrics(row);
+        const { effectiveInvoicable, normalInvoiced, remainingNormal, requiredRedReversal } = computeInvoiceReversalMetrics(row);
         return <Space orientation="vertical" size={0}>
           <Text>有效可开上限 {formatMoney(effectiveInvoicable)}</Text>
           <Text type="secondary" className="finance-cell-secondary">已开正票 {formatMoney(normalInvoiced)}</Text>
-          <Text type={requiredRedReversal > 0 ? 'danger' : 'secondary'} className="finance-cell-secondary">
-            需冲红差额 {formatMoney(requiredRedReversal)}
-          </Text>
+          {remainingNormal > 0 && <Text>待开 {formatMoney(remainingNormal)}</Text>}
+          {requiredRedReversal > 0 && <Text type="danger">需冲红差额 {formatMoney(requiredRedReversal)}</Text>}
         </Space>;
       },
     },
@@ -487,7 +472,10 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
       render: (_: unknown, row) => {
         const { remainingNormal, normalInvoiced, requiredRedReversal } = computeInvoiceReversalMetrics(row);
         return <Space size={4}>
-          {isAdmin && remainingNormal > 0 && (
+          {isAdmin && remainingNormal > 0 && !row.entity_code && (
+            <Link to={`/orders/${row.order_id}`}>确认主体</Link>
+          )}
+          {isAdmin && remainingNormal > 0 && row.entity_code && (
             <Button type="link" size="small" onClick={() => openRegister(row, 'normal')}>
               {normalInvoiced > 0 ? '继续开票' : '登记发票'}
             </Button>
@@ -526,6 +514,10 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
         <Text><Text strong>开票规则：</Text>支持先票后款及分次开票；退款会扣减有效可开上限，净已开超出上限的部分需冲红。</Text>
       </div>
 
+      {requestedOrderId && ordersQuery.isSuccess && !viewing && (
+        <Alert type="warning" showIcon title="当前开票列表中找不到该订单，请核对订单状态或筛选条件。"
+          action={<Button onClick={closeInvoiceRecords}>清除定位</Button>} />
+      )}
       <div className="finance-toolbar">
         <div className="finance-toolbar-filters">
           <Select
@@ -534,6 +526,8 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
             onChange={(v) => setStatus(v)}
             options={INVOICE_STATUS_OPTIONS}
           />
+          <Select allowClear placeholder="全部主体" aria-label="订单开票主体" className="finance-filter-status"
+            value={entity} options={entityFilters} onChange={setEntity} />
           <Input.Search placeholder="搜索订单号 / 付款方" allowClear className="finance-filter-search" onSearch={setSearch} />
           {!ordersQuery.isError && ordersQuery.data && <Text type="secondary">共 {ordersQuery.data.total} 条订单</Text>}
         </div>
@@ -551,7 +545,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
         columns={columns}
         dataSource={ordersQuery.data?.rows ?? []}
         pagination={false}
-        scroll={{ x: 1120 }}
+        scroll={{ x: 1290 }}
         locale={{ emptyText: '暂无需处理的发票（需开票订单 / 已登记发票的订单会出现在此）' }}
       />}
 
@@ -565,6 +559,7 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
         confirmLoading={createMutation.isPending || updateMutation.isPending}
         destroyOnHidden
       >
+        {target?.entity_code && <Text>我方主体 · {entityNames[target.entity_code]}</Text>}
         {targetMetrics && <InvoiceAmountSummary metrics={targetMetrics} />}
         <Form<InvoiceFormValues> form={form} layout="vertical" onFinish={submit}>
           <Space style={{ display: 'flex' }} align="start" wrap>
@@ -658,13 +653,21 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
 
       <Modal
         title={viewing ? `发票记录 · ${viewing.order_code || `#${viewing.order_id}`}（${viewing.payer_name}）` : '发票记录'}
-        open={viewing !== null && !editingInvoice}
+        open={viewing !== null && !target}
         onCancel={closeInvoiceRecords}
         footer={<Button onClick={closeInvoiceRecords}>关闭</Button>}
         width={1000}
         destroyOnHidden
       >
         {viewing && <InvoiceAmountSummary metrics={computeInvoiceReversalMetrics(viewing)} />}
+        {viewing && <Space wrap>
+          <Link to={`/orders/${viewing.order_id}`}>查看订单</Link>
+          {isAdmin && viewing.invoice_state === 'pending' && (viewing.entity_code
+            ? <Button type="primary" onClick={() => openRegister(viewing, 'normal')}>登记发票</Button>
+            : <Link to={`/orders/${viewing.order_id}`}>确认主体</Link>)}
+          {isAdmin && viewing.needs_red_reversal &&
+            <Button danger onClick={() => openRegister(viewing, 'red_reversal')}>登记红冲</Button>}
+        </Space>}
         <div className="finance-record-list">
           {viewing?.invoices.map((inv) => (
             <div className="finance-record-item" key={inv.id}>
@@ -803,6 +806,8 @@ function InvoicesPanel({ isAdmin }: { isAdmin: boolean }) {
 // 渠道结算 Tab
 // =========================================================================== //
 interface SettlementFormValues {
+  entity_code?: EntityCode;
+  entity_change_reason?: string;
   partner_id: number;
   contract_id?: number;
   direction: SettlementDirection;
@@ -820,6 +825,7 @@ interface SettlementFormValues {
 function buildSettlementPayload(v: SettlementFormValues): SettlementPayload {
   return {
     partner_id: v.partner_id,
+    entity_code: v.entity_code,
     contract_id: v.contract_id ?? null,
     direction: v.direction,
     party_type: v.party_type,
@@ -864,24 +870,6 @@ const RECOGNIZED_SETTLEMENT_FIELD_LABELS: Record<RecognizedSettlementField, stri
   return_deduction_amount: '退报扣款',
 };
 
-interface SettlementInvoiceFormValues {
-  invoice_no?: string;
-  invoice_date: Dayjs;
-  invoice_title?: string;
-  invoice_tax_no?: string;
-  invoice_type?: string;
-  invoice_item_name?: string;
-  invoice_amount?: number;
-  notes?: string;
-}
-
-interface SettlementPaymentFormValues {
-  amount: number;
-  paid_date: Dayjs;
-  on_time?: boolean;
-  notes?: string;
-}
-
 function SettlementInvoicePill({ status }: { status: SettlementInvoiceStatus }) {
   const issued = invoiceStatusMeta.issued;
   return status === 'issued' ? <StatusPill tone={issued.tone}>{issued.label}</StatusPill> : <StatusPill>未开票</StatusPill>;
@@ -890,22 +878,37 @@ function SettlementInvoicePill({ status }: { status: SettlementInvoiceStatus }) 
 // 覆盖更宽断点的默认列数，始终保持小屏一列、其余屏宽两列。
 const SETTLEMENT_DETAIL_COLUMNS = { xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2, xxxl: 2 };
 
+function ZtoSettlementLink({ record }: { record: Settlement }) {
+  if (!record.zto_month || !record.zto_publication) return null;
+  const title = publicationLabel(record.zto_publication === 'cbj' ? 'cbj' : 'business_school');
+  return <Link to={`/finance?tab=zto-billing&month=${record.zto_month}`}>
+    {record.zto_month} 中通月结 · {title}
+  </Link>;
+}
+
 function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
   const queryClient = useQueryClient();
   const [form] = Form.useForm<SettlementFormValues>();
-  const [invoiceForm] = Form.useForm<SettlementInvoiceFormValues>();
-  const [paymentForm] = Form.useForm<SettlementPaymentFormValues>();
   const [filters, setFilters] = useState<SettlementListParams>({});
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Settlement | null>(null);
+  const legacyPeriod = editing && !editing.settlement_start_date ? editing.period : null;
+  const legacyAmount = editing && editing.gross_amount == null && editing.amount_due != null;
   const [pendingAttachments, setPendingAttachments] = useState<PendingSettlementAttachment[]>([]);
-  const [detail, setDetail] = useState<Settlement | null>(null);
-  const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
-  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
-  const [pendingInvoiceFile, setPendingInvoiceFile] = useState<File | null>(null);
-  const [pendingPaymentFile, setPendingPaymentFile] = useState<File | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const detailId = Number(searchParams.get('settlement_id'));
+  const showDetail = Number.isSafeInteger(detailId) && detailId > 0;
+  const detailQuery = useQuery({
+    queryKey: settlementQueryKeys.detail(detailId),
+    queryFn: async () => (await getSettlement(detailId)).data,
+    enabled: showDetail,
+  });
+  const detail = showDetail && !detailQuery.isError ? detailQuery.data : undefined;
+  const boundFiles = new Set(detail?.ledger.map(entry => entry.attachment_id));
   const recognitionFilledFields = useRef(new Set<RecognizedSettlementField>());
   const selectedPartnerId = Form.useWatch('partner_id', form);
+  const selectedEntity = Form.useWatch('entity_code', form);
+  const grossAmount = Form.useWatch('gross_amount', form);
   const selectedDirection = Form.useWatch('direction', form) ?? 'payable';
 
   const partnersQuery = useQuery({
@@ -930,26 +933,38 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
     queryFn: async () => (await listSettlements(filters)).data,
   });
   const historyQuery = useQuery({
-    queryKey: ['settlements', detail?.id, 'history'],
-    queryFn: async () => (await getSettlementHistory(detail!.id)).data,
+    queryKey: settlementQueryKeys.history(detailId),
+    queryFn: async () => (await getSettlementHistory(detailId)).data,
     enabled: !!detail,
   });
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: settlementQueryKeys.all });
-  const invalidateHistory = (id: number) => queryClient.invalidateQueries({ queryKey: ['settlements', id, 'history'] });
+  const invalidate = () => invalidateSettlementDomain(queryClient);
 
   const saveMutation = useMutation({
     mutationFn: async (values: SettlementFormValues) => {
+      if (editing?.zto_month) return updateSettlement(editing.id, { notes: values.notes ?? null });
       const payload = buildSettlementPayload(values);
-      if (editing) return updateSettlement(editing.id, payload);
+      if (editing) {
+        // 保留旧版自由文本周期和仅登记应结金额的单据，避免补主体时清空历史数值。
+        payload.period = editing.period;
+        if (legacyAmount && values.gross_amount == null) {
+          delete payload.gross_amount;
+          delete payload.amount_due;
+          delete payload.return_deduction_amount;
+        }
+        return updateSettlement(editing.id, {
+          ...payload,
+          expected_entity_code: editing.entity_code ?? null,
+          entity_change_reason: values.entity_change_reason,
+        });
+      }
       if (pendingAttachments.length) {
         return createSettlementWithAttachments(payload, pendingAttachments);
       }
       return createSettlement(payload);
     },
-    onSuccess: (response) => {
+    onSuccess: () => {
       message.success(editing ? '结算已更新' : '结算已新增');
       invalidate();
-      if (detail?.id === response.data.id) setDetail(response.data);
       setModalOpen(false);
       setEditing(null);
       setPendingAttachments([]);
@@ -964,19 +979,19 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
   const uploadMutation = useMutation({
     mutationFn: ({ id, category, file, isPrimary = false }: { id: number; category: SettlementAttachmentCategory; file: File; isPrimary?: boolean }) =>
       uploadSettlementAttachment(id, category, file, isPrimary),
-    onSuccess: (response) => { message.success('附件已上传'); setDetail(response.data); invalidate(); invalidateHistory(response.data.id); },
+    onSuccess: () => { message.success('附件已上传'); return invalidate(); },
     onError: (err) => message.error(apiError(err, '上传失败')),
   });
   const delAttachMutation = useMutation({
     mutationFn: ({ id, attachmentId }: { id: number; attachmentId: number }) =>
       deleteSettlementAttachment(id, attachmentId),
-    onSuccess: (response) => { message.success('附件已删除'); setDetail(response.data); invalidate(); invalidateHistory(response.data.id); },
+    onSuccess: () => { message.success('附件已删除'); return invalidate(); },
     onError: (err) => message.error(apiError(err, '删除附件失败')),
   });
   const updateAttachMutation = useMutation({
     mutationFn: ({ id, attachmentId, category, isPrimary }: { id: number; attachmentId: number; category?: SettlementAttachmentCategory; isPrimary?: boolean }) =>
       updateSettlementAttachment(id, attachmentId, { category, is_primary: isPrimary }),
-    onSuccess: (response) => { message.success('附件设置已更新'); setDetail(response.data); invalidate(); invalidateHistory(response.data.id); },
+    onSuccess: () => { message.success('附件设置已更新'); return invalidate(); },
     onError: (err) => message.error(apiError(err, '更新附件失败')),
   });
 
@@ -1043,48 +1058,6 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
       : item)),
   });
 
-  const invoiceMutation = useMutation({
-    mutationFn: async (values: SettlementInvoiceFormValues) => {
-      if (!detail || !pendingInvoiceFile) throw new Error('请上传发票文件');
-      await uploadSettlementAttachment(detail.id, 'invoice', pendingInvoiceFile);
-      const payload: SettlementInvoiceRegisterPayload = {
-        invoice_no: values.invoice_no || null,
-        invoice_date: values.invoice_date.format('YYYY-MM-DD'),
-        invoice_title: values.invoice_title || null,
-        invoice_tax_no: values.invoice_tax_no || null,
-        invoice_type: values.invoice_type || null,
-        invoice_item_name: values.invoice_item_name || null,
-        invoice_amount: values.invoice_amount ?? null,
-        notes: values.notes || null,
-      };
-      return registerSettlementInvoice(detail.id, payload);
-    },
-    onSuccess: (response) => {
-      message.success('发票已登记并留存'); setDetail(response.data); setInvoiceModalOpen(false);
-      setPendingInvoiceFile(null); invalidate(); historyQuery.refetch();
-    },
-    onError: (err) => message.error(apiError(err, err instanceof Error ? err.message : '发票登记失败')),
-  });
-  const paymentMutation = useMutation({
-    mutationFn: async (values: SettlementPaymentFormValues) => {
-      if (!detail) throw new Error('未选择结算单');
-      const payload: SettlementPaymentRegisterPayload = {
-        amount: values.amount,
-        paid_date: values.paid_date.format('YYYY-MM-DD'),
-        on_time: values.on_time ?? null,
-        notes: values.notes || null,
-      };
-      if (pendingPaymentFile) await uploadSettlementAttachment(detail.id, 'other', pendingPaymentFile);
-      return registerSettlementPayment(detail.id, payload);
-    },
-    onSuccess: (response) => {
-      message.success(detail?.direction === 'receivable' ? '收款已登记' : '付款已登记');
-      setDetail(response.data); setPaymentModalOpen(false); setPendingPaymentFile(null);
-      invalidate(); historyQuery.refetch();
-    },
-    onError: (err) => message.error(apiError(err, err instanceof Error ? err.message : '收付款登记失败')),
-  });
-
   const openCreate = () => {
     setEditing(null);
     form.resetFields();
@@ -1102,6 +1075,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
     form.resetFields();
     form.setFieldsValue({
       partner_id: s.partner_id,
+      entity_code: s.entity_code ?? undefined,
       contract_id: s.contract_id ?? undefined,
       direction: s.direction,
       party_type: s.party_type,
@@ -1128,8 +1102,9 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
     return start === end ? start : `${start} ～ ${end}`;
   };
 
-  const handlePartnerChange = () => {
+  const handlePartnerChange = (id: number) => {
     form.setFieldsValue({
+      entity_code: partnersQuery.data?.find(p => p.id === id)?.entity_code ?? undefined,
       contract_id: undefined,
       settlement_type: undefined,
     });
@@ -1232,32 +1207,14 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
     return Upload.LIST_IGNORE;
   };
 
-  const openInvoiceRegister = () => {
-    if (!detail) return;
-    invoiceForm.setFieldsValue({
-      invoice_no: detail.invoice_no ?? undefined,
-      invoice_date: detail.invoice_date ? dayjs(detail.invoice_date) : dayjs(),
-      invoice_title: detail.invoice_title ?? undefined,
-      invoice_tax_no: detail.invoice_tax_no ?? undefined,
-      invoice_type: detail.invoice_type ?? undefined,
-      invoice_item_name: detail.invoice_item_name ?? undefined,
-      invoice_amount: detail.invoice_amount == null ? (detail.amount_due == null ? undefined : Number(detail.amount_due)) : Number(detail.invoice_amount),
-      notes: undefined,
-    });
-    setPendingInvoiceFile(null);
-    setInvoiceModalOpen(true);
-  };
-
-  const openPaymentRegister = () => {
-    if (!detail) return;
-    const remaining = Math.max(0, Number(detail.amount_due ?? 0) - Number(detail.paid_amount ?? 0));
-    paymentForm.setFieldsValue({ amount: remaining || undefined, paid_date: dayjs(), on_time: undefined, notes: undefined });
-    setPendingPaymentFile(null);
-    setPaymentModalOpen(true);
-  };
-
   const columns: TableColumnsType<Settlement> = [
-    { title: '结算对象', dataIndex: 'partner_name', key: 'partner_name', render: (v) => <Text strong>{v}</Text> },
+    { title: '结算对象', dataIndex: 'partner_name', key: 'partner_name', render: (name, row) => (
+      <Space orientation="vertical" size={0}>
+        <Text strong>{name}</Text>
+        {row.zto_month && <ZtoSettlementLink record={row} />}
+      </Space>
+    ) },
+    { title: '我方主体', dataIndex: 'entity_code', width: 95, render: entityLabel },
     { title: '对象类型', dataIndex: 'party_type', key: 'party_type', width: 82, render: (v: SettlementPartyType) => <Tag>{SETTLEMENT_PARTY_TYPE_LABELS[v]}</Tag> },
     { title: '方向', dataIndex: 'direction', key: 'direction', width: 72, render: (v: SettlementDirection) => <Tag color={v === 'receivable' ? 'green' : 'blue'}>{SETTLEMENT_DIRECTION_LABELS[v]}</Tag> },
     { title: '系统结算单号', dataIndex: 'system_no', key: 'system_no', width: 205, render: (v) => <Text copyable>{v}</Text> },
@@ -1297,8 +1254,8 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
           title: '操作', key: 'actions', width: 150, fixed: 'right' as const,
           render: (_: unknown, r: Settlement) => (
             <Space size={4}>
-              <Button type="link" size="small" onClick={() => setDetail(r)}>查看详情</Button>
-              {isAdmin && <>
+              <Button type="link" size="small" onClick={() => setSearchParams({ tab: 'settlements', settlement_id: String(r.id) })}>查看详情</Button>
+              {isAdmin && !r.zto_month && <>
               <Popconfirm title="删除该结算记录？" description="附件一并删除。" okText="删除" okButtonProps={{ danger: true }} cancelText="取消" onConfirm={() => deleteMutation.mutate(r.id)}>
                 <Button type="link" size="small" danger>删除</Button>
               </Popconfirm>
@@ -1316,6 +1273,9 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
       </div>
       <div className="finance-toolbar">
         <div className="finance-toolbar-filters">
+          <Select allowClear placeholder="全部主体" aria-label="结算主体" className="finance-filter-status"
+            value={filters.entity_code} options={entityFilters}
+            onChange={entity_code => setFilters(f => ({ ...f, entity_code }))} />
           <Select
             allowClear placeholder="按结算对象筛选" className="finance-filter-partner"
             options={partnerOptions}
@@ -1340,6 +1300,12 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
             value={filters.direction}
             onChange={(v) => setFilters((f) => ({ ...f, direction: v }))}
           />
+          <Select allowClear placeholder="开票状态" aria-label="结算开票状态" className="finance-filter-status"
+            options={[{ label: '已开票', value: 'issued' }, { label: '未开票', value: 'unissued' }]}
+            value={filters.invoice_status} onChange={invoice_status => setFilters(f => ({ ...f, invoice_status }))} />
+          <Select allowClear placeholder="收付状态" aria-label="结算收付状态" className="finance-filter-status"
+            options={Object.entries(SETTLEMENT_PAYMENT_STATUS_LABELS).map(([value, label]) => ({ value, label }))}
+            value={filters.payment_status} onChange={payment_status => setFilters(f => ({ ...f, payment_status }))} />
           <Select
             allowClear placeholder="按状态筛选" className="finance-filter-status"
             options={SETTLEMENT_STATUS_OPTIONS}
@@ -1408,7 +1374,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
           </div>
         )}
       >
-        <Form<SettlementFormValues> className="finance-settlement-form" form={form} layout="vertical" onFinish={(v) => saveMutation.mutate(v)} onValuesChange={handleSettlementValuesChange}>
+        <Form<SettlementFormValues> className="finance-settlement-form" disabled={!!editing?.zto_month} form={form} layout="vertical" onFinish={(v) => saveMutation.mutate(v)} onValuesChange={handleSettlementValuesChange}>
           {!editing && <section className="finance-settlement-section finance-settlement-upload-first">
             <h3><span aria-hidden><PaperClipOutlined /></span>结算凭证</h3>
             <Alert
@@ -1484,13 +1450,24 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
                 optionFilterProp="label"
                 onChange={handlePartnerChange}
                 loading={partnersQuery.isLoading || partnersQuery.isFetching}
-                disabled={partnersQuery.isError || (!partnersQuery.isLoading && partnerOptions.length === 0)}
+                disabled={!!editing?.zto_month || partnersQuery.isError || (!partnersQuery.isLoading && partnerOptions.length === 0)}
                 notFoundContent={partnersQuery.isError ? '加载失败，请重试' : partnersQuery.isLoading ? '正在加载合作渠道…' : '暂无可用合作渠道'}
               />
             </Form.Item>
             <Form.Item name="contract_id" label="关联合同">
-              <Select allowClear options={contractOptions} loading={contractsQuery.isFetching} placeholder="选填" />
+              <Select allowClear options={contractOptions} loading={contractsQuery.isFetching} placeholder="选填"
+                onChange={id => form.setFieldValue('entity_code',
+                  contractsQuery.data?.find(c => c.id === id)?.entity_code ?? selectedPartner?.entity_code)} />
             </Form.Item>
+            <Form.Item name="entity_code" label="我方结算主体">
+              <Select options={entityOptions} popupMatchSelectWidth={360} placeholder="待确认" />
+            </Form.Item>
+            {editing && selectedEntity !== (editing.entity_code ?? undefined) &&
+              <Form.Item name="entity_change_reason" label="主体变更原因" preserve={false}
+                rules={[{ required: !!editing.billing_batch_id || Number(editing.paid_amount) > 0 || editing.invoice_status === 'issued',
+                  whitespace: true, message: '已有对账批次或票款，请填写主体变更原因' }]}>
+                <Input maxLength={500} />
+              </Form.Item>}
             <Form.Item name="direction" label="收付方向" rules={[{ required: true }]}>
               <Select options={SETTLEMENT_DIRECTION_OPTIONS} />
             </Form.Item>
@@ -1507,7 +1484,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
             <Form.Item label="系统结算单号">
               <Input disabled value={editing?.system_no} placeholder="保存后自动生成" />
             </Form.Item>
-            <Form.Item className={(selectedPartner?.sales_mode_policy ?? 'not_applicable') === 'not_applicable' ? 'finance-settlement-wide' : 'finance-settlement-span-2'} name="external_no" label="外部平台单号">
+            <Form.Item className="finance-settlement-span-2" name="external_no" label="外部平台单号">
               <Input placeholder="选填，格式不限" />
             </Form.Item>
             </div>
@@ -1516,7 +1493,9 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
           <section className="finance-settlement-section">
             <h3><span aria-hidden><CalendarOutlined /></span>周期与金额</h3>
             <div className="finance-settlement-period-grid">
-            <Form.Item className="finance-settlement-period-half" name="settlement_period" label="结算周期" rules={[{ required: true, message: '请选择结算周期' }]}>
+            <Form.Item className="finance-settlement-period-half" name="settlement_period" label="结算周期"
+              extra={legacyPeriod ? `原周期 · ${legacyPeriod}` : undefined}
+              rules={[{ required: !legacyPeriod, message: '请选择结算周期' }]}>
               <RangePicker style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item className="finance-settlement-period-half" name="return_period" label="退报周期" dependencies={['return_deduction_amount']} rules={[({ getFieldValue }) => ({
@@ -1526,17 +1505,18 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
             })]}>
               <RangePicker style={{ width: '100%' }} placeholder={['无退报可不填', '结束日期']} />
             </Form.Item>
-            <Form.Item className="finance-settlement-period-third" name="gross_amount" label={selectedDirection === 'receivable' ? '报款金额' : '结算总额'} rules={[{ required: true, message: '请填写总额' }]}>
+            <Form.Item className="finance-settlement-period-third" name="gross_amount" label={selectedDirection === 'receivable' ? '报款金额' : '结算总额'} rules={[{ required: !legacyAmount, message: '请填写总额' }]}>
               <InputNumber min={0} precision={2} prefix="¥" style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item className="finance-settlement-period-third" name="return_deduction_amount" label="退报扣款">
-              <InputNumber min={0} precision={2} prefix="¥" style={{ width: '100%' }} />
+              <InputNumber min={0} precision={2} prefix="¥" style={{ width: '100%' }}
+                disabled={!!editing?.zto_month || (!!legacyAmount && grossAmount == null)} />
             </Form.Item>
             <Form.Item className="finance-settlement-period-third" name="amount_due" label={selectedDirection === 'receivable' ? '应收金额' : '应付金额'}>
               <InputNumber precision={2} prefix="¥" disabled style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item className="finance-settlement-period-wide" name="notes" label="备注">
-              <Input placeholder="补充说明（选填）" />
+              <Input disabled={false} placeholder="补充说明（选填）" />
             </Form.Item>
             </div>
           </section>
@@ -1545,19 +1525,27 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
 
       <Drawer
         title={detail ? `结算详情 · ${detail.system_no}` : '结算详情'}
-        open={!!detail}
-        onClose={() => setDetail(null)}
+        open={showDetail}
+        onClose={() => setSearchParams({ tab: 'settlements' }, { replace: true })}
         size={760}
-        extra={detail && isAdmin ? <Button onClick={() => openEdit(detail)}>编辑基础信息</Button> : null}
+        extra={detail && isAdmin ? <Button onClick={() => openEdit(detail)}>{detail.zto_month ? '编辑备注' : '编辑基础信息'}</Button> : null}
       >
+        {detailQuery.isError && <FinanceListError title="结算详情加载失败" error={detailQuery.error}
+          retry={() => void detailQuery.refetch()} retrying={detailQuery.isFetching} />}
+        {detailQuery.isLoading && <Text type="secondary">正在加载结算详情…</Text>}
         {detail && <Space orientation="vertical" size="large" style={{ width: '100%' }}>
           <section>
             <Divider titlePlacement="start" plain>结算信息</Divider>
+            <ZtoSettlementLink record={detail} />
+            {detail.billing_batch_id && <Link to={`/finance?tab=billing&batch_id=${detail.billing_batch_id}`}>
+              查看结算来源与分期明细 #{detail.billing_batch_id}
+            </Link>}
             <Descriptions
               column={SETTLEMENT_DETAIL_COLUMNS} size="small" bordered
               styles={{ content: { wordBreak: 'break-word', overflowWrap: 'anywhere' } }}
               items={[
                 { key: 'partner', label: '结算对象', children: detail.partner_name },
+                { key: 'entity', label: '我方主体', children: detail.entity_code ? entityNames[detail.entity_code] : '待确认' },
                 { key: 'direction', label: '收付方向', children: SETTLEMENT_DIRECTION_LABELS[detail.direction] },
                 { key: 'type', label: '销售模式', children: detail.settlement_type ? SETTLEMENT_TYPE_LABELS[detail.settlement_type] : '不适用' },
                 { key: 'due', label: '应结金额', children: money(detail.amount_due) },
@@ -1565,18 +1553,19 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
                 { key: 'return-period', label: '退报周期', children: detail.return_start_date ? formatPeriod(detail.return_start_date, detail.return_end_date) : '无退报' },
                 { key: 'gross', label: '结算总额', children: money(detail.gross_amount) },
                 { key: 'deduction', label: '退报扣款', children: money(detail.return_deduction_amount) },
-                { key: 'external-no', label: '外部单号', span: { xs: 1, sm: 2 }, children: detail.external_no || '—' },
-                { key: 'notes', label: '备注', span: { xs: 1, sm: 2 }, children: detail.notes || '—' },
+                { key: 'external-no', label: '外部单号', children: detail.external_no || '—' },
+                { key: 'notes', label: '备注', span: 'filled', children: detail.notes || '—' },
               ]}
             />
           </section>
 
+          <SettlementLedger key={detail.id} detail={detail} isAdmin={isAdmin} />
           <section>
             <Divider titlePlacement="start" plain>附件</Divider>
             <Space orientation="vertical" style={{ width: '100%' }}>
               {detail.attachments.length ? detail.attachments.map((attachment) => (
                 <Space key={attachment.id} wrap>
-                  <Select disabled={!isAdmin} value={attachment.category} options={ATTACHMENT_CATEGORY_OPTIONS} onChange={(category) => updateAttachMutation.mutate({ id: detail.id, attachmentId: attachment.id, category })} style={{ width: 130 }} />
+                  <Select disabled={!isAdmin || boundFiles.has(attachment.id)} value={attachment.category} options={ATTACHMENT_CATEGORY_OPTIONS} onChange={(category) => updateAttachMutation.mutate({ id: detail.id, attachmentId: attachment.id, category })} style={{ width: 130 }} />
                   <Tooltip title={attachment.filename} trigger={['hover', 'focus']} styles={{ container: { overflowWrap: 'anywhere' } }}>
                     <Button type="link" icon={<DownloadOutlined />} onClick={() => downloadSettlementAttachment(detail, attachment)}>
                       <span style={{ maxWidth: 'min(240px, 60vw)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -1587,7 +1576,7 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
                   {attachment.is_primary ? <Tag color="blue">主结算单</Tag> : isAdmin && attachment.category === 'settlement_sheet' && <Button type="link" size="small" onClick={() => updateAttachMutation.mutate({ id: detail.id, attachmentId: attachment.id, isPrimary: true })}>设为主结算单</Button>}
                   {attachment.recognized === true && <Tag color="green">已识别</Tag>}
                   {attachment.recognized === false && <Tag color="orange">未识别</Tag>}
-                  {isAdmin && <Popconfirm title="删除该附件？" onConfirm={() => delAttachMutation.mutate({ id: detail.id, attachmentId: attachment.id })}><Button type="link" danger size="small">删除</Button></Popconfirm>}
+                  {isAdmin && !boundFiles.has(attachment.id) && <Popconfirm title="删除该附件？" onConfirm={() => delAttachMutation.mutate({ id: detail.id, attachmentId: attachment.id })}><Button type="link" danger size="small">删除</Button></Popconfirm>}
                 </Space>
               )) : <Text type="secondary">暂无附件</Text>}
               {isAdmin && <Upload showUploadList={false} accept=".pdf,.jpg,.jpeg,.png,.xls,.xlsx" beforeUpload={handleSavedAttachment}>
@@ -1597,65 +1586,25 @@ function SettlementsPanel({ isAdmin }: { isAdmin: boolean }) {
           </section>
 
           <section>
-            <Divider titlePlacement="start" plain>开票</Divider>
-            <Space wrap>
-              <SettlementInvoicePill status={detail.invoice_status} />
-              {detail.invoice_no && <Text>发票号：{detail.invoice_no}</Text>}
-              {detail.invoice_date && <Text>开票日期：{detail.invoice_date}</Text>}
-              {isAdmin && <Button type="primary" onClick={openInvoiceRegister}>{detail.direction === 'receivable' ? '登记我方开票' : '登记收到发票'}</Button>}
-            </Space>
-          </section>
-
-          <section>
-            <Divider titlePlacement="start" plain>{detail.direction === 'receivable' ? '收款' : '付款'}</Divider>
-            <Space wrap>
-              <Tag color={detail.payment_status === 'paid' ? 'blue' : detail.payment_status === 'partial' ? 'gold' : 'default'}>{SETTLEMENT_PAYMENT_STATUS_LABELS[detail.payment_status]}</Tag>
-              <Text>累计已结：{money(detail.paid_amount)}</Text>
-              {detail.paid_date && <Text>最近日期：{detail.paid_date}</Text>}
-              {isAdmin && detail.payment_status !== 'paid' && <Button type="primary" onClick={openPaymentRegister}>{detail.direction === 'receivable' ? '登记收款' : '登记付款'}</Button>}
-            </Space>
-          </section>
-
-          <section>
             <Divider titlePlacement="start" plain>操作记录</Divider>
-            {historyQuery.isLoading ? <Text type="secondary">加载中…</Text> : (historyQuery.data?.length ? historyQuery.data.map((item: SettlementHistory) => (
+            {historyQuery.isError ? <FinanceListError
+              title="操作记录加载失败" error={historyQuery.error}
+              retry={() => void historyQuery.refetch()} retrying={historyQuery.isFetching}
+            /> : historyQuery.isLoading ? <Text type="secondary">加载中…</Text> : (historyQuery.data?.length ? historyQuery.data.map((item: SettlementHistory) => (
               <div key={item.id} className="finance-settlement-history-row">
-                <Text>{item.action}</Text><Text type="secondary">{item.username || '系统'} · {dayjs(item.created_at).format('YYYY-MM-DD HH:mm')}</Text>
+                {item.changes && 'previous_entity_code' in item.changes ? (
+                  <Text style={{ overflowWrap: 'anywhere' }}>
+                    我方主体 · {entityLabel(item.changes.previous_entity_code as EntityCode | null)} → {entityLabel(item.changes.entity_code as EntityCode)}
+                    {item.changes.entity_change_reason ? ` · ${item.changes.entity_change_reason}` : ''}
+                  </Text>
+                ) : <Text>{SETTLEMENT_ACTIONS[item.action] ?? item.action}</Text>}
+                <Text type="secondary">{item.username || '系统'} · {dayjs(item.created_at).format('YYYY-MM-DD HH:mm')}</Text>
               </div>
             )) : <Text type="secondary">暂无操作记录</Text>)}
           </section>
         </Space>}
       </Drawer>
 
-      <Modal title={detail?.direction === 'receivable' ? '登记我方开票' : '登记收到发票'} open={invoiceModalOpen} onCancel={() => setInvoiceModalOpen(false)} onOk={() => invoiceForm.submit()} confirmLoading={invoiceMutation.isPending} destroyOnHidden>
-        <Form form={invoiceForm} layout="vertical" onFinish={(values) => invoiceMutation.mutate(values)}>
-          <div className="finance-settlement-form-grid">
-            <Form.Item name="invoice_date" label="开票日期" rules={[{ required: true }]}><DatePicker style={{ width: '100%' }} /></Form.Item>
-            <Form.Item name="invoice_no" label="发票号"><Input /></Form.Item>
-            <Form.Item name="invoice_title" label="发票抬头"><Input /></Form.Item>
-            <Form.Item name="invoice_tax_no" label="纳税人识别号"><Input /></Form.Item>
-            <Form.Item name="invoice_type" label="发票类型"><Select allowClear options={[{ label: '增值税普通发票', value: 'vat_normal' }, { label: '增值税专用发票', value: 'vat_special' }]} /></Form.Item>
-            <Form.Item name="invoice_amount" label="开票金额"><InputNumber min={0} precision={2} prefix="¥" style={{ width: '100%' }} /></Form.Item>
-          </div>
-          <Form.Item name="invoice_item_name" label="发票内容"><Input /></Form.Item>
-          <Form.Item label="发票文件" required extra="上传成功后自动把开票状态更新为已开票">
-            <Upload showUploadList={false} accept=".pdf,.jpg,.jpeg,.png" beforeUpload={(file) => { if (validateInvoiceAttachment(file)) setPendingInvoiceFile(file); return Upload.LIST_IGNORE; }}>
-              <Button icon={<UploadOutlined />}>{pendingInvoiceFile?.name || '选择发票文件'}</Button>
-            </Upload>
-          </Form.Item>
-          <Form.Item name="notes" label="备注"><Input.TextArea rows={2} /></Form.Item>
-        </Form>
-      </Modal>
-
-      <Modal title={detail?.direction === 'receivable' ? '登记收款' : '登记付款'} open={paymentModalOpen} onCancel={() => setPaymentModalOpen(false)} onOk={() => paymentForm.submit()} confirmLoading={paymentMutation.isPending} destroyOnHidden>
-        <Form form={paymentForm} layout="vertical" onFinish={(values) => paymentMutation.mutate(values)}>
-          <Form.Item name="amount" label="本次金额" rules={[{ required: true, message: '请输入本次金额' }]}><InputNumber min={0.01} precision={2} prefix="¥" style={{ width: '100%' }} /></Form.Item>
-          <Form.Item name="paid_date" label={detail?.direction === 'receivable' ? '收款日期' : '付款日期'} rules={[{ required: true }]}><DatePicker style={{ width: '100%' }} /></Form.Item>
-          <Form.Item name="on_time" label="是否按时"><Select allowClear options={[{ label: '按时', value: true }, { label: '逾期', value: false }]} /></Form.Item>
-          <Form.Item label="收付款凭证（选填）"><Upload showUploadList={false} accept=".pdf,.jpg,.jpeg,.png" beforeUpload={(file) => { if (validateInvoiceAttachment(file, '收付款凭证')) setPendingPaymentFile(file); return Upload.LIST_IGNORE; }}><Button icon={<UploadOutlined />}>{pendingPaymentFile?.name || '选择凭证'}</Button></Upload></Form.Item>
-          <Form.Item name="notes" label="备注"><Input.TextArea rows={2} /></Form.Item>
-        </Form>
-      </Modal>
     </div>
   );
 }
@@ -1683,7 +1632,9 @@ function ChannelReturnsPanel({ isAdmin }: { isAdmin: boolean }) {
   const [modalOpen, setModalOpen] = useState(false);
   const [filters, setFilters] = useState<ChannelReturnReceiptListParams>({});
   const [page, setPage] = useState(1);
-  const params = { ...filters, page, page_size: FINANCE_DETAIL_PAGE_SIZE };
+  const [searchParams, setSearchParams] = useSearchParams();
+  const receiptId = Number(searchParams.get('receipt_id')) || undefined;
+  const params = { ...filters, receipt_id: receiptId, page, page_size: FINANCE_DETAIL_PAGE_SIZE };
   const selectedPartnerId = Form.useWatch('partner_id', form);
 
   const partnersQuery = useQuery({
@@ -1714,7 +1665,7 @@ function ChannelReturnsPanel({ isAdmin }: { isAdmin: boolean }) {
       message.success('已登记退报款实收');
       setModalOpen(false);
       setPage(1);
-      await queryClient.invalidateQueries({ queryKey: channelReturnQueryKeys.all });
+      await invalidateChannelReturns(queryClient);
     },
     onError: error => message.error(getApiErrorMessage(error, '登记退报款失败')),
   });
@@ -1723,7 +1674,7 @@ function ChannelReturnsPanel({ isAdmin }: { isAdmin: boolean }) {
     onSuccess: async (_response, id) => {
       message.success('已删除误录的退报款');
       if (page > 1 && receipts?.rows.length === 1 && receipts.rows[0].id === id) setPage(page - 1);
-      await queryClient.invalidateQueries({ queryKey: channelReturnQueryKeys.all });
+      await invalidateChannelReturns(queryClient);
     },
     onError: error => message.error(getApiErrorMessage(error, '删除退报款失败')),
   });
@@ -1761,6 +1712,7 @@ function ChannelReturnsPanel({ isAdmin }: { isAdmin: boolean }) {
   };
 
   const columns: TableColumnsType<ChannelReturnReceipt> = [
+    { title: '我方主体', dataIndex: 'entity_code', width: 96, render: entityLabel },
     { title: '收款日期', dataIndex: 'received_date', width: 110 },
     {
       title: '机构', dataIndex: 'partner_id', width: 170,
@@ -1775,7 +1727,7 @@ function ChannelReturnsPanel({ isAdmin }: { isAdmin: boolean }) {
         </Text>}
       </Space>
     ) },
-    { title: '关联结算', dataIndex: 'settlement_id', width: 100, render: (id: number | null) => id == null ? '—' : `#${id}` },
+    { title: '关联结算', dataIndex: 'settlement_id', width: 100, render: (id: number | null) => id == null ? '—' : <Link to={`/finance?tab=settlements&settlement_id=${id}`}>#{id}</Link> },
     { title: '收款凭证号', dataIndex: 'reference_no', width: 145, ellipsis: true, render: (value: string | null) => value || '—' },
     { title: '备注', dataIndex: 'notes', width: 180, ellipsis: true, render: (value: string | null) => value || '—' },
     ...(isAdmin ? [{
@@ -1797,12 +1749,15 @@ function ChannelReturnsPanel({ isAdmin }: { isAdmin: boolean }) {
 
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+      {receiptId && <Button onClick={() => setSearchParams({ tab: 'channel-returns' })}>清除退报款定位 #{receiptId}</Button>}
       <Alert type="info" showIcon title="退报款只入公司实收账，不开具发票，不计入可开票额度，不触发开票/冲红待办。" />
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={12}><MetricCard label="退报实收笔数" value={receiptsQuery.isError ? '—' : receipts?.total ?? '—'} suffix="笔" loading={receiptsQuery.isLoading} /></Col>
         <Col xs={24} sm={12}><MetricCard label="累计退报实收金额" value={receiptsQuery.isError ? '—' : formatMoney(receipts?.total_amount, '—')} tone="success" loading={receiptsQuery.isLoading} /></Col>
       </Row>
       <div className="finance-toolbar-filters">
+        <Select allowClear placeholder="全部主体" aria-label="退报款主体" className="finance-filter-status"
+          options={entityFilters} value={filters.entity_code} onChange={entity_code => updateFilters({ entity_code })} />
         <Select<number> aria-label="按机构筛选退报款" allowClear showSearch optionFilterProp="label"
           className="finance-filter-partner" placeholder="全部机构" options={partnerOptions} value={filters.partner_id}
           disabled={partnersQuery.isError} loading={partnersQuery.isFetching}
@@ -1970,24 +1925,34 @@ function MakeupFreightPanel() {
 // =========================================================================== //
 export default function FinanceManagement() {
   const { isAdmin } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = searchParams.get('tab');
+  const tabs = [
+    { key: 'overview', label: '应收应付', children: <FinanceOverview /> },
+    { key: 'billing', label: '渠道对账', children: <ChannelBilling /> },
+    { key: 'zto-billing', label: '中通月结', children: <ZtoBilling /> },
+    { key: 'invoices', label: '订单发票', children: <InvoicesPanel isAdmin={isAdmin} /> },
+    { key: 'settlements', label: '渠道结算', children: <SettlementsPanel isAdmin={isAdmin} /> },
+    { key: 'postal-receipts', label: '邮局收款', children: <PostalReceiptsPanel /> },
+    { key: 'channel-returns', label: '退报款实收账', children: <ChannelReturnsPanel isAdmin={isAdmin} /> },
+    { key: 'makeup-freight', label: '中通补发运费对账', children: <MakeupFreightPanel /> },
+    { key: 'source-fees', label: '运费来源核对', children: <OrderSources financeView /> },
+    ...(isAdmin ? [{ key: 'entities', label: '我方主体', children: <FinancialEntities /> }] : []),
+  ];
   return (
     <div className="finance-page">
       <PageHeader
         title="财务工作台"
-        description="集中处理订单发票、渠道结算、邮局回款、退报款实收与补发运费对账"
+        description="按主体核对应收应付，追溯订单、渠道结算和每笔票款"
         actions={<Text type="secondary">{isAdmin ? '管理员 · 可登记与维护' : '只读模式'}</Text>}
       />
       <section className="finance-workspace">
         <Tabs
           className="finance-workspace-tabs"
-          items={[
-            { key: 'invoices', label: '订单发票', children: <InvoicesPanel isAdmin={isAdmin} /> },
-            { key: 'settlements', label: '渠道结算', children: <SettlementsPanel isAdmin={isAdmin} /> },
-            { key: 'postal-receipts', label: '邮局收款', children: <PostalReceiptsPanel /> },
-            { key: 'channel-returns', label: '退报款实收账', children: <ChannelReturnsPanel isAdmin={isAdmin} /> },
-            { key: 'makeup-freight', label: '中通补发运费对账', children: <MakeupFreightPanel /> },
-            { key: 'source-fees', label: '运费来源核对', children: <OrderSources financeView /> },
-          ]}
+          activeKey={tabs.find(item => item.key === tab)?.key ?? 'invoices'}
+          onChange={key => setSearchParams({ tab: key })}
+          destroyOnHidden
+          items={tabs}
         />
       </section>
     </div>

@@ -454,3 +454,196 @@ def test_order_created_after_delivery_backfills_link(api_client):
     assert linked.status_code == 200, linked.text
     assert linked.json()["order_id"] == order["id"]
     assert linked.json()["link_status"] == "linked"
+
+
+def test_timeline_tracks_postal_invoice_and_actual_shipment_per_package(db):
+    from app.models import Invoice, ShippingDetail
+    from app.models.shipping_waybill import ShippingPackage
+    from app.models.shipping_deferral import ShippingPackageAllocation
+
+    order, item, target, delivery = _seed_cross_year_order(db)
+    delivery.order_id = order.id
+    delivery.fulfillment_target_id = target.id
+    db.add(Invoice(order_id=order.id, invoice_no="TEST-001", amount=Decimal("20.40")))
+    db.add(Invoice(order_id=order.id, invoice_type="red_reversal", amount=Decimal("5.00")))
+    first, second, pending = [
+        ShippingDetail(order_id=order.id, order_item_id=item.id, fulfillment_target_id=target.id,
+                       issue_number=number, sheet_name="test", channel="test", name="测试收件人",
+                       actual_name="实际收件人", actual_address="实际地址", quantity=1)
+        for number in (101, 102, 103)
+    ]
+    db.add_all([first, second, pending])
+    db.flush()
+    package = ShippingPackage(shipping_detail_id=second.id, quantity=2, carrier="测试",
+                              tracking_no="SHIP-TEST", shipped_at=datetime(2026, 10, 14))
+    db.add(package)
+    db.flush()
+    db.add_all([ShippingPackageAllocation(shipping_package_id=package.id, shipping_detail_id=row.id,
+                                         quantity=1) for row in (first, second)])
+    db.commit()
+    rows = list_order_timeline(db, order.id)
+    assert len(rows) == len({row["stream_id"] for row in rows}) == 5
+    assert all(OrderEventOut.model_validate(row) for row in rows)
+    events = {row["event_type"]: row["payload_json"] for row in rows}
+    assert events["invoice_registered"]["amount"] == "20.40"
+    assert events["invoice_reversed"]["amount"] == "5.00"
+    assert events["postal_delivery_registered"]["delivery_no"] == f"{delivery.year}-{delivery.delivery_no}"
+    parcels = [row["payload_json"] for row in rows if row["source"] == "shipment"]
+    assert {row["issue_number"] for row in parcels} == {101, 102}
+    assert all(row["tracking_no"] == "SHIP-TEST" and row["shipped_quantity"] == 1 for row in parcels)
+    assert all(row["recipient_name"] == "实际收件人" and row["shipped_address"] == "实际地址" for row in parcels)
+
+
+def test_postal_extension_summary_is_independent_from_reader_expiry(api_client):
+    client, testing_session = api_client
+    with testing_session() as session:
+        _, item, _, _ = _seed_cross_year_order(session)
+        item.fulfillment_type = FulfillmentType.extension
+        session.commit()
+
+    params = {"target_month": "2027-01"}
+    summary = client.get("/api/postal/renewals/summary", params=params)
+    assert summary.status_code == 200
+    assert summary.json()["pending_copies"] == 1
+    assert summary.json() == client.get("/api/postal/renewals", params=params).json()["summary"]
+    assert client.get("/api/postal/renewals/summary", params={"target_month": "2027-13"}).status_code == 400
+
+
+def test_postal_gap_limits_generated_period_and_flags_partial_copies(db):
+    order, item, target, delivery = _seed_cross_year_order(db)
+    delivery.order_id = order.id
+    delivery.order_item_id = item.id
+    delivery.fulfillment_target_id = target.id
+    delivery.coverage_start_date = date(2027, 3, 1)
+    delivery.coverage_end_date = date(2027, 7, 31)
+    target.quantity = item.total_quantity = 2
+    delivery.copies = 1
+    db.commit()
+
+    january = list_renewals(db, "2027-01")
+    assert january["rows"][0]["proposed_end_date"] == date(2027, 2, 28)
+    assert january["summary"] == list_renewals(db, "2027-01", summary_only=True)["summary"]
+    result = generate_renewals(db, target_month="2027-01", fulfillment_target_ids=[target.id],
+                               confirm_period_mismatch=True)
+    assert result["created_count"] == 1
+    assert result["created"][0].coverage_end_date == date(2027, 2, 28)
+    assert list_renewals(db, "2027-03")["summary"]["needs_link_count"] == 1
+    assert generate_renewals(db, target_month="2027-03", fulfillment_target_ids=[target.id],
+                             confirm_period_mismatch=True)["created_count"] == 0
+
+
+def test_renewal_selects_allocation_in_force_and_respects_next_change(db):
+    from app.models import PublicationSchedule
+
+    _, item, old, _ = _seed_cross_year_order(db)
+    old.allocation.effective_until_issue = 110
+    future = FulfillmentAllocation(order_item_id=item.id, version_no=2, effective_from_issue=111)
+    db.add_all([future,
+                PublicationSchedule(year=2027, issue_number=110, publish_date=date(2027, 1, 25)),
+                PublicationSchedule(year=2027, issue_number=111, publish_date=date(2027, 2, 1))])
+    db.flush()
+    new = FulfillmentTarget(order_item_id=item.id, allocation_id=future.id, recipient_name="次月读者",
+                            recipient_address="次月新址", quantity=1, shipping_channel="post_office")
+    db.add(new)
+    db.commit()
+    january = list_renewals(db, "2027-01")["rows"]
+    assert len(january) == 1 and january[0]["fulfillment_target_id"] == old.id
+    assert january[0]["proposed_end_date"] == date(2027, 1, 31)
+    february = list_renewals(db, "2027-02")["rows"]
+    assert len(february) == 1 and february[0]["recipient_address"] == "次月新址"
+
+
+def test_refund_stops_same_year_new_postal_slots_even_without_current_ledger(db):
+    from app.models import PublicationSchedule
+    from app.schemas.order import RefundIn
+    from app.services.order_action_service import preview_order_action
+    from app.services.order_service import refund_order
+
+    order, _, target, _ = _seed_cross_year_order(db)
+    db.add_all([
+        PublicationSchedule(year=2027, issue_number=100, publish_date=date(2027, 1, 4)),
+        PublicationSchedule(year=2027, issue_number=101, publish_date=date(2027, 1, 11)),
+    ])
+    db.commit()
+    body = RefundIn(amount=Decimal("10.00"), stop_from_issue=101)
+    preview = preview_order_action(db, order.id, body)
+    assert preview.vacated_postal_delivery_ids == []
+    refund_order(db, order.id, amount=body.amount, stop_from_issue=101, preview_token=preview.preview_token)
+
+    assert list_renewals(db, "2027-02")["total"] == 0
+    assert list_renewals(db, "2027-02", summary_only=True)["summary"]["pending_copies"] == 0
+    forced = generate_renewals(db, target_month="2027-02", fulfillment_target_ids=[target.id],
+                              confirm_period_mismatch=True)
+    assert forced["created_count"] == 0
+    assert db.query(PostalDelivery).filter_by(year=2027).count() == 0
+    # 停发期之前仍有 1 月 4 日的有效刊期。
+    assert list_renewals(db, "2027-01")["summary"]["pending_detail_count"] == 1
+
+
+def test_postal_old_allocation_ledger_blocks_overlapping_new_target(db):
+    from app.models import PublicationSchedule
+    from app.schemas.order import OrderItemsUpdate
+    from app.services.order_service import update_order_items
+
+    order, item, old, _ = _seed_cross_year_order(db)
+    db.add_all([
+        PublicationSchedule(year=2027, issue_number=100, publish_date=date(2027, 1, 4)),
+        PublicationSchedule(year=2027, issue_number=101, publish_date=date(2027, 1, 11)),
+    ])
+    db.commit()
+    original = generate_renewals(db, target_month="2027-01", fulfillment_target_ids=[old.id],
+                                 confirm_period_mismatch=True)["created"][0]
+    update_order_items(db, order.id, OrderItemsUpdate(
+        effective_from_issue=101, change_reason="合成换址", items=[dict(
+            id=item.id, fulfillment_type="subscription", delivery_method="post_office",
+            coverage_start_date=item.coverage_start_date, coverage_end_date=item.coverage_end_date,
+            subtotal=item.subtotal, unit_price=item.unit_price, total_quantity=1,
+            targets=[dict(recipient_name=old.recipient_name, recipient_phone=old.recipient_phone,
+                          recipient_address="合成新址", quantity=1, shipping_channel="post_office")],
+        )],
+    ))
+    new = db.query(FulfillmentTarget).filter(FulfillmentTarget.id != old.id).one()
+    result = list_renewals(db, "2027-02")
+    assert [(row["fulfillment_target_id"], row["status"]) for row in result["rows"]] == [(new.id, "needs_link")]
+    assert result["summary"]["needs_link_count"] == 1
+    assert result["summary"] == list_renewals(db, "2027-02", summary_only=True)["summary"]
+    forced = generate_renewals(db, target_month="2027-02", fulfillment_target_ids=[new.id],
+                              confirm_period_mismatch=True)
+    assert forced["created_count"] == 0
+    assert db.query(PostalDelivery).filter_by(year=2027).one().id == original.id
+
+
+def test_midmonth_version_change_requires_review_for_both_segments(db):
+    from app.models import PublicationSchedule
+
+    _, item, old, _ = _seed_cross_year_order(db)
+    item.coverage_start_date = date(2027, 1, 1)
+    item.coverage_end_date = date(2027, 12, 31)
+    item.subtotal = item.unit_price = Decimal("120.00")
+    old.allocation.effective_until_issue = 100
+    new_allocation = FulfillmentAllocation(order_item_id=item.id, version_no=2, effective_from_issue=101)
+    db.add_all([
+        new_allocation,
+        PublicationSchedule(year=2027, issue_number=100, publish_date=date(2027, 1, 4)),
+        PublicationSchedule(year=2027, issue_number=101, publish_date=date(2027, 1, 11)),
+    ])
+    db.flush()
+    new = FulfillmentTarget(order_item_id=item.id, allocation_id=new_allocation.id,
+                            recipient_name=old.recipient_name, recipient_phone=old.recipient_phone,
+                            recipient_address="合成新址", quantity=1, shipping_channel="post_office")
+    db.add(new)
+    db.commit()
+
+    result = list_renewals(db, "2027-01")
+    assert {row["fulfillment_target_id"]: row["status"] for row in result["rows"]} == {
+        old.id: "needs_link", new.id: "needs_link",
+    }
+    assert result["summary"]["needs_link_count"] == 2
+    assert result["summary"]["pending_copies"] == 0
+    assert result["summary"] == list_renewals(db, "2027-01", summary_only=True)["summary"]
+    # 月中拆分不能把 1 月金额计入两段，单独勾选任一段同样须核对。
+    for selected in ([old.id, new.id], [old.id], [new.id]):
+        forced = generate_renewals(db, target_month="2027-01", fulfillment_target_ids=selected,
+                                  confirm_period_mismatch=True)
+        assert forced["created_count"] == 0
+    assert db.query(PostalDelivery).filter_by(year=2027).count() == 0

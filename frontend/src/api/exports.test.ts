@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import api from './client';
 import {
+  downloadIssueArchive,
   downloadIssueReportExport,
   downloadIssueShippingExport,
   getIssueReportExportFallbackFilename,
@@ -37,6 +38,13 @@ describe('downloadIssueShippingExport', () => {
       responseType: 'blob',
     });
   });
+});
+
+it('requests the archive through the authenticated client for shipping and history', async () => {
+  const data = new Blob(['zip']);
+  vi.mocked(api.get).mockResolvedValue({ data });
+  expect((await downloadIssueArchive(19)).data).toBe(data);
+  expect(api.get).toHaveBeenCalledWith('/issues/19/export/all', { responseType: 'blob' });
 });
 
 describe('downloadIssueReportExport', () => {

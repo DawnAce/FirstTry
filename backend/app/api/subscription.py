@@ -1,6 +1,6 @@
 """邮局订报数据生成模块 REST API（挂 ``/api/subscription``）。
 
-读对所有登录用户开放；写（建批次 / 上传导入 / 设为有效 / 生成）要求 ``require_admin``。
+登录用户可查阅批次；下载含收件信息的产物及写操作要求 ``require_admin``。
 接口能力边界照文档 §11。关键动作写 operation_log。
 """
 
@@ -183,7 +183,8 @@ def list_artifacts(batch_id: int, db: Session = Depends(get_db), _user: User = D
 
 
 @router.get("/artifacts/{artifact_id}/download")
-def download_artifact(artifact_id: int, db: Session = Depends(get_db), _user: User = Depends(get_current_user)):
+def download_artifact(artifact_id: int, db: Session = Depends(get_db), _user: User = Depends(require_admin)):
+    """管理员下载含订户信息的投递文件。"""
     art = db.query(SubscriptionOutputArtifact).filter(SubscriptionOutputArtifact.id == artifact_id).first()
     if art is None:
         raise HTTPException(status_code=404, detail="产物不存在")

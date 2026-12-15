@@ -42,8 +42,8 @@ export interface DashboardData {
 export const getDashboard = () =>
   api.get<DashboardData>('/dashboard');
 
-export const getIssues = (skip = 0, limit = 20) =>
-  api.get<Issue[]>('/issues', { params: { skip, limit } });
+export const getIssues = (skip = 0, limit = 20, issueNumber?: number) =>
+  api.get<Issue[]>('/issues', { params: { skip, limit, issue_number: issueNumber } });
 
 export const getNextIssue = () =>
   api.get<NextIssueInfo>('/issues/next');

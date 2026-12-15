@@ -1,15 +1,39 @@
+import type { EntityCode } from '../api/financialEntities';
 import dayjs from 'dayjs';
 import type { Demand } from '../api/channelDemands';
 import type { Invoice, InvoiceOrderRow, InvoiceType } from '../api/finance';
 import type {
   DeliveryMethod, FulfillmentAllocationOut, FulfillmentTargetOut, OrderCommercialStatus,
-  OrderInvoiceState, OrderItemOut, OrderOut, OrderPaymentMethod, OrderStatus,
+  OrderInvoiceState, OrderItemOut, OrderOut, OrderPaymentMethod, OrderStatus, PaymentOut, RefundOut,
 } from '../api/orders';
 import type { PostalDelivery } from '../api/postal';
 import { canonicalPlatform } from '../api/salesSources';
 import type { SemanticTone } from '../components/UiPrimitives';
 import { demandStatusLabel } from '../pages/channelDemandUtils';
 import { commercialStatusColor, commercialStatusLabel, formatCurrency, paymentMethodLabel, statusLabel } from '../pages/orderUtils';
+
+export const entityNames: Record<EntityCode, string> = {
+  press: '《中国经营报》社有限公司',
+  media: '北京营报传媒文化发展有限责任公司',
+};
+
+export const entityOptions = (Object.keys(entityNames) as EntityCode[]).map(value => ({
+  value, label: entityNames[value],
+}));
+
+export function entityLabel(code?: EntityCode | null): string {
+  if (!code) return '待确认';
+  return code === 'press' ? '报社' : '营报传媒';
+}
+
+export function effectiveCash(entry: PaymentOut | RefundOut): string {
+  return entry.adjustments?.at(-1)?.amount_after ?? entry.amount;
+}
+
+export const entityFilters = [
+  ...entityOptions.map(({ value }) => ({ value, label: entityLabel(value) })),
+  { value: 'pending' as const, label: '待确认' },
+];
 
 export interface DisplayMetadata {
   label: string;
@@ -96,6 +120,13 @@ export function formatMoney(value: MoneyValue, fallback = '¥0.00'): string {
   return amount === undefined ? fallback : formatCurrency(amount);
 }
 
+const unitCostFormatter = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+
+export function formatUnitCost(value: MoneyValue): string {
+  const amount = readMoney(value);
+  return amount === undefined ? '—' : `¥${unitCostFormatter.format(amount)}`;
+}
+
 export interface InvoiceReversalInput extends Pick<InvoiceOrderRow, 'order_voided'> {
   total_amount: MoneyValue;
   refunded_amount: MoneyValue;
@@ -151,14 +182,14 @@ export function computeInvoiceReversalMetrics(row: InvoiceReversalInput) {
 
 type RecipientTarget = Pick<FulfillmentTargetOut,
   'id' | 'status' | 'replaced_by_target_id' | 'recipient_name' | 'recipient_phone' | 'recipient_address' |
-  'recipient_postal_code' | 'resolved_shipping_channel' | 'shipping_channel' | 'source_delivery_managed'
+  'recipient_postal_code' | 'resolved_shipping_channel' | 'shipping_channel' | 'source_delivery_managed' | 'effective_recipient'
 > & {
   // Some callers already normalize target-level postal methods; API orders use the channel fields above.
   delivery_method?: DeliveryMethod | 'post' | 'postal' | null;
 };
 
-type RecipientItem = Pick<OrderItemOut, 'id' | 'status' | 'delivery_method'> & {
-  allocations: readonly (Pick<FulfillmentAllocationOut, 'version_no' | 'effective_until_issue'> & {
+type RecipientItem = Pick<OrderItemOut, 'id' | 'status' | 'delivery_method' | 'delivery_segments'> & {
+  allocations: readonly (Pick<FulfillmentAllocationOut, 'version_no' | 'effective_from_issue' | 'effective_until_issue'> & {
     targets: readonly RecipientTarget[];
   })[];
 };
@@ -181,19 +212,45 @@ function isPostalTarget(item: RecipientItem, target: RecipientTarget): boolean {
   return target.shipping_channel === 'post_office';
 }
 
+/** 两期之间继续使用已出刊的版本，避免把下一期的换址或转投提前当作当前地址。 */
+export function effectiveTargets<T extends RecipientTarget>(
+  item: Pick<RecipientItem, 'status' | 'delivery_segments'> & {
+    allocations: readonly (Pick<FulfillmentAllocationOut, 'version_no' | 'effective_from_issue' | 'effective_until_issue'> & {
+      targets: readonly T[];
+    })[];
+  },
+): T[] {
+  if (item.status === 'cancelled') return [];
+  const segments = item.delivery_segments ?? [];
+  const today = dayjs().format('YYYY-MM-DD');
+  if (!segments.some(segment => segment.start_date <= today) &&
+      item.allocations.some(row => row.version_no > 1 && row.effective_from_issue != null)) {
+    // 刊期表缺失或仅有未来版本，沿用原版，避免提前展示换址。
+    return item.allocations.find(row => row.version_no === 1)?.targets.filter(target => target.status === 'active') ?? [];
+  }
+  if (segments.length) {
+    const dates = segments.flatMap(segment => [segment.start_date, segment.end_date]).sort();
+    const boundary = dates.filter(day => day <= today).at(-1) ?? dates[0];
+    const ids = new Set(segments.filter(segment => segment.start_date <= boundary && segment.end_date >= boundary)
+      .map(segment => segment.target_id));
+    return item.allocations.flatMap(allocation => allocation.targets)
+      .filter(target => target.status === 'active' && ids.has(target.id));
+  }
+  const allocation = item.allocations.filter(row => row.effective_until_issue == null)
+    .sort((a, b) => b.version_no - a.version_no)[0];
+  return allocation?.targets.filter(target => target.status === 'active' && target.replaced_by_target_id == null) ?? [];
+}
+
 /** Resolve a representative recipient in order-item/target display order, never from payer fields. */
 export function resolveEffectiveRecipient(
   order: RecipientOrder | null | undefined,
   postalDeliveries: readonly PostalDelivery[] = [],
+  targetId?: number,
 ): EffectiveRecipient | null {
   const today = dayjs().format('YYYY-MM-DD');
   for (const item of order?.items ?? []) {
-    if (item.status === 'cancelled') continue;
-    const allocation = item.allocations.reduce<RecipientItem['allocations'][number] | undefined>((latest, candidate) => (
-      candidate.effective_until_issue == null && (!latest || candidate.version_no > latest.version_no) ? candidate : latest
-    ), undefined);
-    for (const target of allocation?.targets ?? []) {
-      if (target.status !== 'active' || target.replaced_by_target_id != null) continue;
+    for (const target of effectiveTargets(item)) {
+      if (targetId != null && target.id !== targetId) continue;
       // /postal/deliveries already excludes archives; the date bounds exclude truncated/future ledger segments.
       // Never match by name alone, or select a record linked to a different target/order.
       const delivery = isPostalTarget(item, target) ? postalDeliveries.filter(row => (
@@ -204,7 +261,7 @@ export function resolveEffectiveRecipient(
       )).sort((a, b) => (
         (b.coverage_start_date ?? '').localeCompare(a.coverage_start_date ?? '') || b.id - a.id
       ))[0] : undefined;
-      const recipient = delivery ?? target;
+      const recipient = delivery ?? target.effective_recipient ?? target;
       if (!recipient.recipient_name.trim()) continue;
       return {
         recipient_name: recipient.recipient_name,

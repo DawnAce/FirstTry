@@ -23,6 +23,7 @@ import {
 } from '../api/orders';
 import type { IssueGapRow, ReconUnshippedRow } from '../api/orders';
 import { shipShippingDetail } from '../api/shippingDetails';
+import { invalidateLogisticsSyncDomain } from '../api/invalidation';
 import { getIssues } from '../api/issues';
 import { PageHeader } from '../components/UiPrimitives';
 
@@ -109,9 +110,7 @@ export default function IssueDispatch() {
       if (data.orders_conflict) parts.push(`${data.orders_conflict} 单冲突（人工改过，已跳过）`);
       if (data.orders_skipped) parts.push(`${data.orders_skipped} 单跳过`);
       message.success(parts.join('；'));
-      queryClient.invalidateQueries({ queryKey: ['issueGap', issueNumber] });
-      queryClient.invalidateQueries({ queryKey: ['issueRecon', issueNumber] });
-      queryClient.invalidateQueries({ queryKey: ['shippingDetails'] });
+      void invalidateLogisticsSyncDomain(queryClient);
     },
     onError: () => message.error('批量排发失败'),
   });
@@ -126,8 +125,7 @@ export default function IssueDispatch() {
     mutationFn: async () => (await shipAllForIssue(issueNumber as number)).data,
     onSuccess: (data) => {
       message.success(`已标记 ${data.shipped_rows} 行为已发`);
-      queryClient.invalidateQueries({ queryKey: ['issueRecon', issueNumber] });
-      queryClient.invalidateQueries({ queryKey: ['shippingDetails'] });
+      void invalidateLogisticsSyncDomain(queryClient);
     },
     onError: () => message.error('标记已发失败'),
   });
@@ -136,8 +134,7 @@ export default function IssueDispatch() {
     mutationFn: async (detailId: number) => (await shipShippingDetail(detailId)).data,
     onSuccess: () => {
       message.success('已标记该行已发');
-      queryClient.invalidateQueries({ queryKey: ['issueRecon', issueNumber] });
-      queryClient.invalidateQueries({ queryKey: ['shippingDetails'] });
+      void invalidateLogisticsSyncDomain(queryClient);
     },
     onError: () => message.error('标记失败'),
   });

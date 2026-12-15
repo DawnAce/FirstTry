@@ -1,6 +1,6 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import { demandKeys } from './channelDemands';
-import { invoiceQueryKeys, settlementQueryKeys } from './finance';
+import { channelReturnQueryKeys, invoiceQueryKeys, settlementQueryKeys } from './finance';
 import { orderQueryKeys } from './orders';
 
 const reportPrefix = ['report'] as const;
@@ -13,14 +13,20 @@ const shippingDetailsAllPrefix = ['shippingDetailsAll'] as const;
 const shippingFulfillmentPrefix = ['shippingFulfillment'] as const;
 const waybillImportPrefix = ['waybillImportDraft'] as const;
 const logisticsOverview = ['logistics-overview'] as const;
+const circulationPrefix = ['circulation'] as const;
 
 export const appQueryKeys = {
   orders: orderQueryKeys,
   invoices: invoiceQueryKeys,
   settlements: settlementQueryKeys,
+  financeOverview: ['finance-overview'] as const,
+  operations: ['operations'] as const,
+  channelBilling: ['channel-billing'] as const,
+  ztoBilling: ['zto-billing'] as const,
   channelDemands: demandKeys,
   orderPortal: ['orders', 'portal-summary'] as const,
   orderCoverage: ['order-coverage'] as const,
+  subscriptionReminders: ['orders', 'subscription-reminders'] as const,
   orderSyncPreview: (orderId: number) => [...orderQueryKeys.detail(orderId), 'sync-preview'] as const,
   postalDeliveries: ['postalDeliveries'] as const,
   postalDelivery: ['postalDelivery'] as const,
@@ -31,6 +37,7 @@ export const appQueryKeys = {
   reportSources: (issueId: number) => [...reportSourcesPrefix, issueId] as const,
   issue: (issueId: number) => [...issuePrefix, issueId] as const,
   issues: issuesPrefix,
+  circulation: (issueId: number) => [...circulationPrefix, issueId] as const,
   reportHistory: [...issuesPrefix, 'history'] as const,
   dashboard: ['dashboard'] as const,
   shipping: (issueId: number) => [...shippingPrefix, issueId] as const,
@@ -51,6 +58,32 @@ async function invalidate(qc: QueryClient, keys: readonly QueryKey[]): Promise<v
   await Promise.all(keys.map(queryKey => qc.invalidateQueries({ queryKey })));
 }
 
+const circulationKeys = [circulationPrefix, appQueryKeys.channelBilling, appQueryKeys.ztoBilling, appQueryKeys.operations];
+
+export function invalidateCirculationQueries(qc: QueryClient): Promise<void> {
+  return invalidate(qc, circulationKeys);
+}
+
+export function invalidateSettlementDomain(qc: QueryClient): Promise<void> {
+  return invalidate(qc, [
+    settlementQueryKeys.all, ...circulationKeys, channelReturnQueryKeys.all, appQueryKeys.financeOverview,
+  ]);
+}
+
+export function invalidateZtoBillingDomain(qc: QueryClient): Promise<void> {
+  return invalidate(qc, [
+    appQueryKeys.ztoBilling, settlementQueryKeys.all, appQueryKeys.financeOverview, appQueryKeys.operations, ['operationLogs'],
+  ]);
+}
+
+export function invalidateChannelReturns(qc: QueryClient): Promise<void> {
+  return invalidate(qc, [channelReturnQueryKeys.all, appQueryKeys.financeOverview, appQueryKeys.operations]);
+}
+
+export function invalidatePostalFinance(qc: QueryClient): Promise<void> {
+  return invalidate(qc, [['postalFinance']]);
+}
+
 function issueKeys(issueId: number | undefined, ...prefixes: readonly QueryKey[]): QueryKey[] {
   // Existing routes such as ShippingPreview still use string URL params for their keys.
   // Keep the new public factories numeric while refreshing both representations during migration.
@@ -59,8 +92,8 @@ function issueKeys(issueId: number | undefined, ...prefixes: readonly QueryKey[]
 
 function orders(orderId?: number): QueryKey[] {
   return [
-    ...(orderId == null ? [orderQueryKeys.all] : [orderQueryKeys.lists(), orderQueryKeys.detail(orderId), appQueryKeys.orderPortal]),
-    appQueryKeys.orderCoverage,
+    ...(orderId == null ? [orderQueryKeys.all] : [orderQueryKeys.lists(), orderQueryKeys.detail(orderId), appQueryKeys.orderPortal, appQueryKeys.subscriptionReminders]),
+    appQueryKeys.orderCoverage, ...circulationKeys, appQueryKeys.financeOverview, ['analytics', 'outstanding'],
   ];
 }
 
@@ -97,7 +130,7 @@ export function invalidateOrderDomain(qc: QueryClient, opts: OrderScope & {
     ...orders(opts.orderId),
     ...(opts.includeFinance ? [invoiceQueryKeys.all] : []),
     ...(opts.includePostal ? postalKeys : []),
-    ...(opts.includeLogistics ? logistics() : []),
+    ...(opts.includeLogistics ? [...logistics(), reportPrefix] : []),
   ]);
 }
 
@@ -114,7 +147,7 @@ export function invalidatePostalChangeDomain(qc: QueryClient, { orderId }: Order
 }
 
 export function invalidateReportDomain(qc: QueryClient, { issueId }: IssueScope = {}): Promise<void> {
-  return invalidate(qc, [...reports(issueId), demandKeys.all, appQueryKeys.logisticsOverview]);
+  return invalidate(qc, [...reports(issueId), demandKeys.all, ...logistics(issueId), ...circulationKeys]);
 }
 
 export function invalidateChannelDemandDomain(

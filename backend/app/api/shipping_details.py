@@ -1,8 +1,7 @@
 from datetime import date, datetime, time
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, with_expression
 from typing import List, Optional
 from app.database import get_db
 from app.models import Issue
@@ -28,9 +27,11 @@ from app.schemas.shipping_detail import (
     ShippingPlanImportPreviewOut,
     ShippingDetailUpdate,
     ShippingDetailOut,
+    ShippingDetailListOut,
 )
 from app.services.address_service import normalize_address
 from app.services import postal_complaint_makeup_service as makeup_svc
+from app.services.shipping_plan import require_unlinked_shipping, valid_shipping_plan_row
 from app.services.shipping_plan_import_service import (
     commit_shipping_plan_import,
     preview_shipping_plan_import,
@@ -38,6 +39,7 @@ from app.services.shipping_plan_import_service import (
 from app.services.shipping_suspension_service import (
     PLAN_STATUS_ADJUSTMENT_SOURCE,
     delete_plan_status_adjustments,
+    require_dispatchable,
     sync_plan_status_adjustment,
 )
 from app.upload import read_upload
@@ -145,10 +147,8 @@ def _copy_shipping_details_from_previous(
         db.query(ShippingDetail.id)
         .filter(
             ShippingDetail.issue_number == issue_number,
-            ShippingDetail.source_type.notin_([
-                ShippingDetailSourceType.complaint_makeup,
-                ShippingDetailSourceType.recurring_generated,
-            ]),
+            valid_shipping_plan_row(),
+            ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.recurring_generated),
         )
         .with_for_update()
         .all()
@@ -160,14 +160,10 @@ def _copy_shipping_details_from_previous(
         db.query(ShippingDetail)
         .filter(
             ShippingDetail.issue_number == previous_issue_number,
-            or_(
-                ShippingDetail.source_type.is_(None),
-                ShippingDetail.source_type.notin_([
-                    ShippingDetailSourceType.order_generated,
-                    ShippingDetailSourceType.complaint_makeup,
-                    ShippingDetailSourceType.recurring_generated,
-                ]),
-            ),
+            valid_shipping_plan_row(),
+            ShippingDetail.order_id.is_(None),
+            ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.order_generated),
+            ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.recurring_generated),
         )
         .order_by(ShippingDetail.id)
         .all()
@@ -241,7 +237,7 @@ def _ensure_no_fulfillment_history(details: list[ShippingDetail], *, bulk: bool 
         )
 
 
-@router.get("", response_model=List[ShippingDetailOut])
+@router.get("", response_model=List[ShippingDetailListOut])
 def list_shipping_details(
     issue_number: Optional[int] = None,
     channel: Optional[str] = None,
@@ -255,7 +251,10 @@ def list_shipping_details(
     limit: int = 200,
     db: Session = Depends(get_db),
 ):
-    query = db.query(ShippingDetail)
+    """保留补发和失效历史；in_shipping_plan 标识计入当期计划的明细。"""
+    query = db.query(ShippingDetail).options(
+        with_expression(ShippingDetail.in_shipping_plan, valid_shipping_plan_row()),
+    ).populate_existing()
     if issue_number is not None:
         query = query.filter(ShippingDetail.issue_number == issue_number)
     if channel:
@@ -395,6 +394,9 @@ def batch_update_shipping_details(
     _ensure_all_ids_found(data.ids, details)
 
     update_data = data.updates.model_dump(exclude_unset=True)
+    require_unlinked_shipping(db, data.ids)
+    if "status" in update_data:
+        require_dispatchable(db, data.ids, editing_plan=True)
     affected_count = 0
     for detail in details:
         old_snapshot = _snapshot(detail)
@@ -405,7 +407,7 @@ def batch_update_shipping_details(
         if (
             changes
             and old_snapshot.get("source_type") == ShippingDetailSourceType.order_generated
-            and detail.sync_status != ShippingDetailSyncStatus.manually_modified
+            and detail.sync_status == ShippingDetailSyncStatus.synced
         ):
             detail.sync_status = ShippingDetailSyncStatus.manually_modified
             new_snapshot = _snapshot(detail)
@@ -441,6 +443,12 @@ def update_shipping_detail(
         raise HTTPException(status_code=404, detail="发货明细不存在")
     old_snapshot = _snapshot(detail)
     update_data = data.model_dump(exclude_unset=True)
+    plan_fields = update_data.keys() - {"shipped_at", "shipped_quantity", "tracking_no"}
+    if any(getattr(detail, key) != update_data[key] for key in plan_fields):
+        require_unlinked_shipping(db, [detail_id])
+    if {"status", "quantity", "shipped_at", "shipped_quantity", "tracking_no"} & update_data.keys():
+        writes_shipment = bool({"shipped_at", "shipped_quantity", "tracking_no"} & update_data.keys())
+        require_dispatchable(db, [detail_id], editing_plan=not writes_shipment)
     if update_data.get("address"):
         parsed = normalize_address(update_data["address"])
         update_data["address"] = parsed["address"]
@@ -462,7 +470,7 @@ def update_shipping_detail(
     if (
         changes
         and old_snapshot.get("source_type") == ShippingDetailSourceType.order_generated
-        and detail.sync_status != ShippingDetailSyncStatus.manually_modified
+        and detail.sync_status == ShippingDetailSyncStatus.synced
     ):
         detail.sync_status = ShippingDetailSyncStatus.manually_modified
         new_snapshot = _snapshot(detail)
@@ -575,6 +583,7 @@ def ship_shipping_detail(
             status_code=400,
             detail="马飞—库房留存不能标记已发货，只能按“转库留存/库存入库”核销",
         )
+    require_dispatchable(db, [detail.id])
     old_snapshot = _snapshot(detail)
     ship_date = data.shipped_at or date.today()
     detail.shipped_at = datetime.combine(ship_date, time())
@@ -612,6 +621,7 @@ def unship_shipping_detail(
     detail = db.query(ShippingDetail).filter(ShippingDetail.id == detail_id).first()
     if not detail:
         raise HTTPException(status_code=404, detail="发货明细不存在")
+    require_dispatchable(db, [detail.id])
     old_snapshot = _snapshot(detail)
     detail.shipped_at = None
     detail.shipped_quantity = None
@@ -648,6 +658,7 @@ def batch_delete_shipping_details(
     if any(d.source_type == ShippingDetailSourceType.recurring_generated for d in details):
         raise HTTPException(status_code=409, detail="系统固定生成的发货明细不能手工删除")
     _ensure_no_fulfillment_history(details)
+    require_unlinked_shipping(db, data.ids)
 
     for detail in details:
         record_operation(
@@ -691,6 +702,7 @@ def clear_shipping_details_by_issue(
     )
     affected_count = len(details)
     _ensure_no_fulfillment_history(details, bulk=True)
+    require_unlinked_shipping(db, [detail.id for detail in details])
     record_operation(
         db,
         user=_user,
@@ -726,6 +738,7 @@ def delete_shipping_detail(
     if detail.source_type == ShippingDetailSourceType.recurring_generated:
         raise HTTPException(status_code=409, detail="系统固定生成的发货明细不能手工删除")
     _ensure_no_fulfillment_history([detail])
+    require_unlinked_shipping(db, [detail.id])
     record_operation(
         db,
         user=user,

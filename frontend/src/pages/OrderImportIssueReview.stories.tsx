@@ -166,7 +166,7 @@ export const DarkCompactReview: Story = {
 
 export const ReadOnlyIssueReview: Story = {
   name: '只读账号不能核对期号',
-  parameters: { auth: { ...meta.parameters.auth, isAdmin: false, canMutate: false } },
+  parameters: { auth: { ...meta.parameters.auth, user: { role: 'viewer' }, isAdmin: false, canMutate: false } },
   play: async ({ canvasElement }) => {
     const body = within(canvasElement.ownerDocument.body);
     await userEvent.upload(canvasElement.querySelector('input[type="file"]') as HTMLInputElement, new File(['synthetic'], 'synthetic-issue.xlsx'));

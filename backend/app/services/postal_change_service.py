@@ -8,7 +8,6 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.models import (
-    FulfillmentAllocation,
     FulfillmentTarget,
     OrderItem,
     PostalAddressChange,
@@ -17,11 +16,11 @@ from app.models import (
     PostalDelivery,
     PostalFollowUp,
     PostalTicketEventType,
-    ShippingChannel,
-    TargetStatus,
 )
 from app.services.address_service import normalize_address
 from app.services import postal_common as pc
+from app.services.order_delivery_policy import targets_by_date
+from app.services.postal_delivery_service import address_effective_date, delivery_recipients
 
 _MISSING = object()
 
@@ -276,26 +275,18 @@ def sync_follow_up_timeline(
     event.handled_at = handled_at
 
 
-def _current_targets_query(db: Session, delivery: PostalDelivery):
-    q = (
-        db.query(FulfillmentTarget)
-        .join(OrderItem, FulfillmentTarget.order_item_id == OrderItem.id)
-        .join(FulfillmentAllocation, FulfillmentTarget.allocation_id == FulfillmentAllocation.id)
-        .filter(OrderItem.order_id == delivery.order_id)
-        .filter(FulfillmentTarget.status == TargetStatus.active)
-        .filter(FulfillmentTarget.shipping_channel == ShippingChannel.post_office)
-        .filter(FulfillmentAllocation.effective_until_issue.is_(None))
+def _resolve_current_target(db: Session, delivery: PostalDelivery, on_date: date) -> FulfillmentTarget:
+    """按工单生效日定位邮局目标；无显式绑定时只接受唯一候选。"""
+    q = db.query(OrderItem.id).filter(
+        OrderItem.order_id == delivery.order_id, OrderItem.status == "active",
+        OrderItem.delivery_method == "post_office",
     )
     if delivery.order_item_id:
         q = q.filter(OrderItem.id == delivery.order_item_id)
-    return q
-
-
-def _resolve_current_target(db: Session, delivery: PostalDelivery) -> FulfillmentTarget:
-    """精确定位邮局履约目标；没有显式绑定时只接受唯一候选，绝不按 id 猜测。"""
-    q = _current_targets_query(db, delivery)
+    versions = targets_by_date(db, [(item_id, on_date) for (item_id,) in q.with_for_update()])
+    candidates = [target for targets in versions.values() for target in targets]
     if delivery.fulfillment_target_id:
-        target = q.filter(FulfillmentTarget.id == delivery.fulfillment_target_id).first()
+        target = next((t for t in candidates if t.id == delivery.fulfillment_target_id), None)
         if target is None:
             raise HTTPException(
                 status_code=409,
@@ -303,7 +294,6 @@ def _resolve_current_target(db: Session, delivery: PostalDelivery) -> Fulfillmen
             )
         return target
 
-    candidates = q.order_by(FulfillmentTarget.id).limit(2).all()
     if not candidates:
         raise HTTPException(
             status_code=409,
@@ -322,11 +312,7 @@ def _resolve_current_target(db: Session, delivery: PostalDelivery) -> Fulfillmen
 
 
 def apply_address_change(db: Session, change_id: int, operator_id: Optional[int] = None) -> PostalAddressChange:
-    """应用新地址：把新姓名/电话/地址写回**投递记录**，之后的月度明细即用新地址。
-
-    投递记录若挂了真实订单，一并更新订单当前收报人。无关联订单也能应用（写投递记录即可）；
-    但必须先关联到一条投递记录（未匹配则无处可写、报错提示先导入读者名册）。
-    """
+    """按投递段和生效日确认换址，未来变更由工单保存，读数及排发时按日解析。"""
     ac = (
         db.query(PostalAddressChange)
         .filter(PostalAddressChange.id == change_id)
@@ -353,8 +339,43 @@ def apply_address_change(db: Session, change_id: int, operator_id: Optional[int]
     if rec.is_archived or rec.slot_status != "normal":
         raise HTTPException(status_code=409, detail="已归档、停投或顶替的台账只读，不可应用信息变更")
 
-    # 有真实订单时必须先精确确定目标；歧义或失效在写任何地址字段前阻断。
-    target = _resolve_current_target(db, rec) if rec.order_id else None
+    start = address_effective_date(ac)
+    if ac.effective_start_month and not start:
+        raise HTTPException(422, "请填写有效的变更后起投时间，如 0401 或 2027-04-01")
+    today = date.today()
+    target = _resolve_current_target(db, rec, start or today) if rec.order_id else None
+    ac.order_id = rec.order_id
+    ac.snap_name, ac.snap_phone, ac.snap_address, ac.snap_postal_code = delivery_recipients(db, [rec])[rec.id]
+    ac.old_name = ac.old_name or ac.snap_name
+    ac.old_phone = ac.old_phone or ac.snap_phone
+    ac.old_address = ac.old_address or ac.snap_address
+    scheduled = start and start > today
+    if not scheduled:
+        _write_recipient(rec, ac, target)
+    elif ac.new_copies is not None:
+        rec.copies = ac.new_copies
+
+    _sync_allocations(ac)
+    ac.applied_to_order = True
+    ac.applied_by = operator_id
+    ac.applied_at = datetime.now()
+    result = "已同步履约订单" if target else "仅更新投递明细"
+    if start:
+        result = f"{start.isoformat()} 起生效，" + (f"履约目标 #{target.id}" if target else "投递名册")
+    db.add(PostalComplaintHandlingRecord(
+        ticket_id=ac.id,
+        event_type=PostalTicketEventType.address_applied,
+        handled_at=ac.applied_at,
+        handled_by=operator_id,
+        action="应用新地址",
+        follow_result=result,
+    ))
+    db.commit()
+    db.refresh(ac)
+    return ac
+
+
+def _write_recipient(rec: PostalDelivery, ac: PostalAddressChange, target: FulfillmentTarget | None) -> None:
 
     # 写回投递记录（下一版月度明细即用新地址）。
     if ac.new_name:
@@ -381,23 +402,6 @@ def apply_address_change(db: Session, change_id: int, operator_id: Optional[int]
             target.recipient_phone = ac.new_phone
         if ac.new_address:
             target.recipient_address = ac.new_address
-
-    _sync_allocations(ac)
-    ac.applied_to_order = True
-    ac.applied_by = operator_id
-    ac.applied_at = datetime.now()
-    db.add(PostalComplaintHandlingRecord(
-        ticket_id=ac.id,
-        event_type=PostalTicketEventType.address_applied,
-        handled_at=ac.applied_at,
-        handled_by=operator_id,
-        action="应用新地址",
-        follow_result="已同步履约订单" if target is not None else "仅更新投递明细",
-    ))
-    db.commit()
-    db.refresh(ac)
-    return ac
-
 
 # --- 手工 CRUD：改地址 -----------------------------------------------
 

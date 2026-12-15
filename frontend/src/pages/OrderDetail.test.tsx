@@ -6,11 +6,15 @@ import type { PostalDelivery } from '../api/postal';
 import OrderDetail from './OrderDetail';
 
 const state = vi.hoisted(() => ({
+  role: 'admin',
   tab: 'items',
   status: 'active' as OrderStatus,
   commercialStatus: 'pending_payment' as OrderCommercialStatus,
 }));
-vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ isAdmin: true, canMutate: true }) }));
+vi.mock('../contexts/AuthContext', async () => {
+  const { capabilitiesForRole } = await import('../permissions');
+  return { useAuth: () => capabilitiesForRole(state.role) };
+});
 vi.mock('react-router-dom', () => ({
   useNavigate: () => vi.fn(), useParams: () => ({ id: '21' }), useLocation: () => ({ state: null, search: '' }),
 }));
@@ -20,7 +24,8 @@ vi.mock('@tanstack/react-query', () => ({
   useQueryClient: vi.fn(), useMutation: () => ({ isPending: false }), useQueries: () => [],
   useQuery: ({ queryKey }: { queryKey: unknown[] }) => {
     if (queryKey[0] === 'orders' && queryKey[1] === 'detail' && queryKey.length === 3) {
-      return { data: { ...order, status: state.status, commercial_status: state.commercialStatus } };
+      const items = state.tab === 'shipping' ? order.items.map(item => ({ ...item, delivery_method: 'zto_mf' })) : order.items;
+      return { data: { ...order, items, status: state.status, commercial_status: state.commercialStatus } };
     }
     if (queryKey[0] === 'postalDeliveries') return { data: { rows: deliveries, total: deliveries.length } };
     return {};
@@ -77,7 +82,21 @@ const deliveries = [
 ];
 
 describe('订单详情', () => {
-  beforeEach(() => Object.assign(state, { tab: 'items', status: 'active', commercialStatus: 'pending_payment' }));
+  beforeEach(() => Object.assign(state, { role: 'admin', tab: 'items', status: 'active', commercialStatus: 'pending_payment' }));
+
+  it('操作员保留编辑入口，收款、邮局变更和发货同步由管理员执行', () => {
+    state.role = 'operator';
+    state.tab = 'fulfillment-dossier';
+    const items = renderToStaticMarkup(<OrderDetail />);
+    expect(items).toMatch(/编\s*辑/);
+    expect(items).not.toMatch(/修改收件信息|记一笔收款|取消订单|记退款/);
+    state.tab = 'payments';
+    expect(renderToStaticMarkup(<OrderDetail />)).not.toContain('记一笔收款');
+    state.tab = 'shipping';
+    expect(renderToStaticMarkup(<OrderDetail />)).not.toMatch(/预览同步|确认同步|同步全部期/);
+    state.role = 'admin';
+    expect(renderToStaticMarkup(<OrderDetail />)).toContain('同步全部期');
+  });
 
   it.each(['items', 'fulfillment-dossier'])('在 %s 只使用同目标当前邮局地址，中通目标保留自身地址', (tab) => {
     state.tab = tab;

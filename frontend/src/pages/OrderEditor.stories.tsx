@@ -10,6 +10,7 @@ const meta = {
   tags: ['ai-generated'],
   decorators: [withRouter],
   parameters: {
+    auth: { user: { role: 'admin' }, isAdmin: true },
     reactRouter: reactRouterParameters({ routing: { path: '/orders/new' } }),
     msw: {
       handlers: [
@@ -53,6 +54,16 @@ export const QuickEntry: Story = {
     await expect(canvas.getByLabelText('来源店铺')).toBeRequired()
     await expect(canvas.getByLabelText('来源单号')).toBeRequired()
     await expect(canvas.getByLabelText('已付金额')).toBeRequired()
+  },
+}
+
+export const OperatorEntry: Story = {
+  name: '订单操作员录入，实付由管理员登记',
+  parameters: { auth: { user: { role: 'operator' }, isAdmin: false } },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByLabelText('已付金额')).toHaveAttribute('readonly')
+    await expect(canvas.getByLabelText('已付金额')).toHaveValue('¥0.00')
+    await expect(canvas.getByRole('button', { name: /保存草稿/ })).toBeEnabled()
   },
 }
 

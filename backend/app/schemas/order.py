@@ -21,6 +21,7 @@ from typing import Annotated, List, Optional, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
+from app.models.financial_entity import EntityCode
 from app.models.fulfillment_target import ShippingChannel, TargetStatus
 from app.models.order import (
     OrderCommercialStatus,
@@ -149,6 +150,7 @@ class OrderItemIn(BaseModel):
 
 class OrderCreate(BaseModel):
     """Payload for POST /orders (draft or pending_confirmation)."""
+    entity_code: EntityCode | None = None
 
     external_order_no: Optional[str] = Field(default=None, max_length=128)
     order_date: date
@@ -218,10 +220,15 @@ class OrderUpdate(BaseModel):
     items_update: Optional["OrderItemsUpdate"] = None
 
 
-class OrderVoidIn(BaseModel):
+class OrderActionIn(BaseModel):
+    # 旧客户端可以直接提交，新客户端带上影响预览的校验值。
+    preview_token: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class OrderVoidIn(OrderActionIn):
     """Payload for POST /orders/{id}/void."""
 
-    reason: str = Field(min_length=1, max_length=255)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 
 
 class RefundMakeupIn(BaseModel):
@@ -234,7 +241,7 @@ class RefundMakeupIn(BaseModel):
     notes: Optional[str] = None
 
 
-class RefundIn(BaseModel):
+class RefundIn(OrderActionIn):
     """Payload for POST /orders/{id}/refund — one refund line (full or partial).
 
     The two optional scope knobs cover all three partial-refund shapes:
@@ -243,39 +250,73 @@ class RefundIn(BaseModel):
     * ``stop_from_issue`` set         → stop delivery from that issue onward
     """
 
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     reason: Optional[str] = Field(default=None, max_length=500)
     order_item_id: Optional[int] = Field(default=None, gt=0)
     item_ids: Optional[list[Annotated[int, Field(gt=0)]]] = Field(default=None, min_length=1)
     stop_from_issue: Optional[int] = Field(default=None, ge=1)
     makeup: Optional[RefundMakeupIn] = None
+    refunded_at: Optional[date] = None
 
     @model_validator(mode="after")
     def validate_stop_scope(self) -> "RefundIn":
         if self.order_item_id is not None and self.item_ids is not None:
             raise ValueError("order_item_id 与 item_ids 只能选择其中一种")
         return self
-    # 退款业务日期；省略则服务端取记账当天。
-    refunded_at: Optional[date] = None
 
 
-class OrderCancelIn(BaseModel):
+class OrderCancelIn(OrderActionIn):
     """Payload for POST /orders/{id}/cancel.
 
     Cancelling also records a full refund of the outstanding paid amount
     (实付 − 已退) and stops all delivery.
     """
 
-    reason: str = Field(min_length=1, max_length=255)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+
+
+class OrderActionPreview(BaseModel):
+    action: Literal["refund", "cancel", "void"]
+    order_id: int
+    preview_token: str
+    refund_amount: Decimal
+    refunded_amount_after: Decimal
+    net_paid_after: Decimal
+    effective_invoicable_amount: Decimal
+    remaining_invoice_amount: Decimal
+    required_red_reversal_amount: Decimal
+    invoice_state: str
+    stop_scope: Literal["none", "selected", "all"]
+    stop_from_issue: int | None
+    item_ids: list[int]
+    stopped_shipping_details: int
+    stopped_quantity: int
+    retained_shipped_quantity: int
+    cancelled_deferrals: int
+    vacated_postal_delivery_ids: list[int]
+    makeup_quantity: int
+    makeup_responsibility: Literal["zto", "non_zto"] | None
+    freight_exempt: bool
+    warnings: list[str]
 
 
 class PaymentIn(BaseModel):
     """Payload for POST /orders/{id}/payments — 记一笔收款（到账）。"""
 
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] | None = None
+    expected_paid_amount: Decimal | None = None
     method: Optional[str] = Field(default=None, max_length=32)
     collected_at: Optional[date] = None  # 省略则取记账当天
     notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class OrderCashAdjustmentIn(BaseModel):
+    kind: Literal["payment", "refund"]
+    entry_id: int = Field(gt=0)
+    expected_version: int = Field(ge=0)
+    amount: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
 class BulkConfirmIn(BaseModel):
@@ -288,7 +329,14 @@ class BulkVoidIn(BaseModel):
     """Payload for POST /orders/bulk-void (one shared reason for all)."""
 
     order_ids: List[int] = Field(min_length=1)
-    reason: str = Field(min_length=1, max_length=255)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    preview_tokens: dict[int, Annotated[str, Field(min_length=1, max_length=128)]] | None = None
+
+    @model_validator(mode="after")
+    def validate_tokens(self) -> "BulkVoidIn":
+        if self.preview_tokens is not None and set(self.order_ids) != set(self.preview_tokens):
+            raise ValueError("批量作废预览须覆盖本次选择的每一笔订单")
+        return self
 
 
 class BulkDeleteIn(BaseModel):
@@ -373,6 +421,13 @@ class CoveragePreviewOut(BaseModel):
 # =============================================================================
 
 
+class EffectiveRecipientOut(BaseModel):
+    recipient_name: str
+    recipient_phone: str | None
+    recipient_address: str
+    recipient_postal_code: str | None
+
+
 class FulfillmentTargetOut(BaseModel):
     id: int
     recipient_name: str
@@ -387,6 +442,7 @@ class FulfillmentTargetOut(BaseModel):
     status: TargetStatus
     replaced_by_target_id: int | None = None
     source_delivery_managed: bool = False
+    effective_recipient: EffectiveRecipientOut | None = None
     resolved_shipping_channel: ShippingChannel | None = None
     delivery_warning: str | None = None
     notes: Optional[str]
@@ -472,8 +528,20 @@ class OrderEventOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class OrderCashAdjustmentOut(BaseModel):
+    version: int
+    amount_before: Decimal
+    amount_after: Decimal
+    reason: str
+    operator_id: int
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class RefundOut(BaseModel):
     id: int
+    adjustments: list[OrderCashAdjustmentOut] = Field(default_factory=list)
     order_item_id: Optional[int]
     amount: Decimal
     reason: Optional[str]
@@ -487,6 +555,7 @@ class RefundOut(BaseModel):
 
 class PaymentOut(BaseModel):
     id: int
+    adjustments: list[OrderCashAdjustmentOut] = Field(default_factory=list)
     amount: Decimal
     method: Optional[str]
     collected_at: date
@@ -498,6 +567,8 @@ class PaymentOut(BaseModel):
 
 
 class OrderOut(BaseModel):
+    entity_code: EntityCode | None = None
+    entity_confirmed: bool = False
     id: int
     order_code: Optional[str]
     external_order_no: Optional[str]
@@ -520,6 +591,8 @@ class OrderOut(BaseModel):
     invoice_state: str = "not_required"
     normal_invoiced_amount: Decimal = Decimal("0")
     remaining_invoice_amount: Decimal = Decimal("0")
+    effective_invoicable_amount: Decimal = Decimal("0")
+    required_red_reversal_amount: Decimal = Decimal("0")
     needs_red_reversal: bool = False
     status: OrderStatus
     commercial_status: Optional[OrderCommercialStatus] = None
@@ -543,6 +616,7 @@ class OrderListRow(BaseModel):
     instance — because it aggregates across items (``total_quantity``,
     ``coverage_*``) and computes drift.
     """
+    entity_code: EntityCode | None = None
 
     id: int
     source_count: int = 0

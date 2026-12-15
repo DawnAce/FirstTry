@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Alert, Button, Card, Input, Progress, Segmented, Select, Space, Table, Tag } from 'antd';
 import {
-  DownloadOutlined,
   RightOutlined,
   SearchOutlined,
   UploadOutlined,
@@ -14,6 +13,7 @@ import { getPeriodsOverview } from '../api/logisticsOverview';
 import type { PeriodRow, PlanStatus, WaybillStatus } from '../api/logisticsOverview';
 import { PageHeader } from '../components/UiPrimitives';
 import { useAuth } from '../contexts/AuthContext';
+import { IssueArchiveButton } from '../components/IssueArchiveButton';
 
 const planStatusColor: Record<PlanStatus, string> = {
   未创建: 'default',
@@ -57,7 +57,7 @@ export default function LogisticsIssues({ mode = 'plan' }: { mode?: LogisticsIss
   const rows = useMemo(() => {
     const periods = data?.rows ?? [];
     return mode === 'actual'
-      ? periods.filter((row) => row.detail_count > 0 || row.shipping_total > 0)
+      ? periods.filter((row) => row.detail_count > 0 || row.shipping_total > 0 || row.handled_total > 0)
       : periods;
   }, [data, mode]);
   const yearOptions = useMemo(() => {
@@ -138,14 +138,14 @@ export default function LogisticsIssues({ mode = 'plan' }: { mode?: LogisticsIss
       render: (status: PlanStatus) => <Tag color={planStatusColor[status]}>{status}</Tag>,
     },
     {
-      title: '计划应发',
+      title: '中通报数',
       dataIndex: 'report_zt_total',
       width: 104,
       align: 'right',
       render: (value: number) => <span className="logistics-number">{value.toLocaleString()} 份</span>,
     },
     {
-      title: '计划明细',
+      title: '计划总数',
       dataIndex: 'shipping_total',
       width: 104,
       align: 'right',
@@ -154,7 +154,7 @@ export default function LogisticsIssues({ mode = 'plan' }: { mode?: LogisticsIss
         : <span className="logistics-muted">尚未导入</span>,
     },
     {
-      title: '收件明细',
+      title: '有效明细',
       dataIndex: 'detail_count',
       width: 96,
       align: 'right',
@@ -186,11 +186,8 @@ export default function LogisticsIssues({ mode = 'plan' }: { mode?: LogisticsIss
             event.stopPropagation();
             if (!row.detail_count && isAdmin) navigate(`/logistics/issues/${row.issue_id}?section=plan&action=import`);
             else openIssue(row, 'plan');
-          }}>{row.detail_count ? (['有差异', '有变更'].includes(row.plan_status) ? '处理计划' : '查看计划') : isAdmin ? '导入计划' : '查看计划'} <RightOutlined /></Button>
-          <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="导出本期计划" onClick={(event) => {
-            event.stopPropagation();
-            window.open(`/api/issues/${row.issue_id}/export/all`, '_blank');
-          }} />
+          }}>{!isAdmin ? '查看计划' : !row.detail_count ? '导入计划' : ['有差异', '有变更'].includes(row.plan_status) ? '处理计划' : '查看计划'} <RightOutlined /></Button>
+          <IssueArchiveButton issueId={row.issue_id} compact />
         </Space>
       ),
     },
@@ -216,12 +213,13 @@ export default function LogisticsIssues({ mode = 'plan' }: { mode?: LogisticsIss
       key: 'progress',
       width: 260,
       render: (_, row) => {
-        const percent = row.shipping_total ? Math.min(100, Math.round((row.handled_total / row.shipping_total) * 100)) : 0;
+        const expected = row.expected_quantity ?? row.shipping_total;
+        const percent = expected ? Math.min(100, Math.round((row.handled_total / expected) * 100)) : 0;
         return (
           <div className="logistics-progress-cell">
             <div>
               <strong>{row.actual_shipped_total.toLocaleString()}</strong>
-              <span> / {row.shipping_total.toLocaleString()} 份实际寄出</span>
+              <span> 份实际寄出 · 核销基准 {expected.toLocaleString()} 份</span>
               {row.handled_total !== row.actual_shipped_total && <small>已处理 {row.handled_total.toLocaleString()} 份</small>}
             </div>
             <Progress percent={percent} showInfo={false} size="small" status={row.waybill_status === '需核对' ? 'exception' : 'normal'} />
@@ -230,11 +228,14 @@ export default function LogisticsIssues({ mode = 'plan' }: { mode?: LogisticsIss
       },
     },
     {
-      title: '待处理',
+      title: '核销待补',
       dataIndex: 'pending_quantity',
       width: 92,
       align: 'right',
-      render: (value: number) => <span className={value ? 'logistics-number is-warning' : 'logistics-number'}>{value.toLocaleString()} 份</span>,
+      render: (value: number, row) => {
+        const pending = row.reconciliation_pending_quantity ?? value;
+        return <span className={pending ? 'logistics-number is-warning' : 'logistics-number'}>{pending.toLocaleString()} 份</span>;
+      },
     },
     {
       title: '最后更新',
@@ -261,10 +262,7 @@ export default function LogisticsIssues({ mode = 'plan' }: { mode?: LogisticsIss
                 ? '继续处理'
                 : row.waybill_status === '需核对' ? '去核对' : '查看发货'} <RightOutlined />
           </Button>
-          <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="导出实际发货" onClick={(event) => {
-            event.stopPropagation();
-            window.open(`/api/issues/${row.issue_id}/export/all`, '_blank');
-          }} />
+          <IssueArchiveButton issueId={row.issue_id} compact />
         </Space>
       ),
     },

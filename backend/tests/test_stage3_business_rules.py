@@ -1,6 +1,6 @@
 """Stage 3 business invariants over a disposable SQLite API/database."""
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
 from types import SimpleNamespace
@@ -138,6 +138,11 @@ def test_money_only_and_multi_item_refund_are_scoped(env):
     assert client.get("/api/postal/deliveries", params={"slot_status": "normal"}).json()["total"] == 3
     response = client.post(f"/api/orders/{oid}/refund", json={"amount": 20, "item_ids": selected, "stop_from_issue": 2613})
     assert response.status_code == 200, response.text
+    correction = client.post(f"/api/orders/{oid}/cash-adjustments", json={
+        "kind": "refund", "entry_id": response.json()["refunds"][-1]["id"], "expected_version": 0,
+        "amount": 15, "reason": "按回单核对金额",
+    })
+    assert correction.status_code == 200 and float(correction.json()["refunded_amount"]) == 20
     with sessions() as db:
         assert db.query(Refund).count() == 2  # one money entry for each submission
         assert set(refund_delivery_stops(db, [oid])[oid]) == {(item_id, 2613) for item_id in selected}
@@ -211,7 +216,14 @@ def test_midmonth_replacement_and_renewal_require_period_confirmation(env):
     assert accepted.status_code == 200 and accepted.json()["created_count"] == 1
 
 
-def test_renewal_does_not_use_future_address_before_its_effective_month(env):
+def test_renewal_does_not_use_future_address_before_its_effective_month(env, monkeypatch):
+    from app.services import postal_delivery_service
+
+    class EffectiveDay(date):
+        @classmethod
+        def today(cls):
+            return date(2027, 2, 1)
+
     client, sessions, _ = env
     with sessions.begin() as db:
         order, _, target, delivery = _order(db, "address-rule")
@@ -221,7 +233,7 @@ def test_renewal_does_not_use_future_address_before_its_effective_month(env):
             order_id=order.id, postal_delivery_id=delivery.id, year=2027, effective_start_month="0201",
             old_address=old_address, new_address=future_address, applied_to_order=True,
         ))
-        tid = target.id
+        tid, original_id = target.id, delivery.id
     route = "/api/postal/renewals"
     january = client.get(route, params={"target_month": "2027-01"}).json()["rows"][0]
     february = client.get(route, params={"target_month": "2027-02"}).json()["rows"][0]
@@ -229,6 +241,93 @@ def test_renewal_does_not_use_future_address_before_its_effective_month(env):
     generated = client.post(route + "/generate", json={"target_month": "2027-01", "fulfillment_target_ids": [tid],
                                                       "confirm_period_mismatch": True})
     assert generated.status_code == 200 and generated.json()["created"][0]["recipient_address"] == old_address
+    renewal_id = generated.json()["created"][0]["id"]
+    monkeypatch.setattr(postal_delivery_service, "date", EffectiveDay)
+    assert client.get(f"/api/postal/deliveries/{original_id}").json()["recipient_address"] == old_address
+    assert client.get(f"/api/postal/deliveries/{renewal_id}").json()["recipient_address"] == future_address
+
+
+def test_missing_schedule_cannot_activate_a_future_allocation(env):
+    from app.services.order_delivery_policy import targets_on_date
+
+    _, sessions, _ = env
+    with sessions.begin() as db:
+        _, item, target, _ = _order(db, "missing", start=date(2027, 1, 1), ledger=False)
+        target.allocation.effective_from_issue = 2701
+        target.allocation.effective_until_issue = 2705
+        allocation = FulfillmentAllocation(order_item_id=item.id, version_no=2, effective_from_issue=2706)
+        db.add(allocation)
+        db.flush()
+        successor = FulfillmentTarget(order_item_id=item.id, allocation_id=allocation.id,
+                                      recipient_name=target.recipient_name, recipient_address="第二版收件地",
+                                      shipping_channel="post_office", quantity=1)
+        db.add(successor)
+        db.flush()
+        assert targets_on_date(db, item.id, date(2027, 1, 1)) == [target]
+        db.add(PublicationSchedule(year=2027, issue_number=2706, publish_date=date(2027, 2, 8)))
+        db.flush()
+        assert targets_on_date(db, item.id, date(2027, 1, 1)) == [target]
+        assert targets_on_date(db, item.id, date(2027, 2, 8)) == [successor]
+
+
+def test_postal_version_matches_effective_issue_and_earlier_handover(env):
+    from app.services.order_delivery_policy import targets_by_date, targets_on_date
+
+    client, sessions, _ = env
+    with sessions.begin() as db:
+        _, _, _, old = _order(db, "handover")
+        order, item, target, _ = _order(db, "receiving", ledger=False)
+        target.allocation.effective_until_issue = 2613
+        allocation = FulfillmentAllocation(order_item_id=item.id, version_no=2, effective_from_issue=2614)
+        db.add(allocation)
+        db.flush()
+        successor = FulfillmentTarget(order_item_id=item.id, allocation_id=allocation.id,
+                                      recipient_name=target.recipient_name, recipient_address="第二版收件地",
+                                      shipping_channel="post_office", quantity=1)
+        db.add_all([successor, PublicationSchedule(year=2026, issue_number=2614, publish_date=date(2026, 4, 6))])
+        db.flush()
+        days = [date(2026, 3, 1), date(2026, 3, 30), date(2026, 4, 5), date(2026, 4, 6)]
+        groups = targets_by_date(db, [(item.id, day) for day in days])
+        assert [groups[item.id, day] for day in days] == [[target], [target], [target], [successor]]
+        assert targets_on_date(db, item.id, days[-1]) == [successor]
+        old_id, order_id, target_id, successor_id = old.id, order.id, target.id, successor.id
+    response = client.post(f"/api/postal/deliveries/{old_id}/replace", json={
+        "recipient_name": "合成读者receiving", "new_order_id": order_id,
+        "handover_start_date": "2026-03-30", "formal_start_date": "2026-04-06",
+        "formal_end_date": "2026-12-31", "confirm_period_mismatch": True,
+    })
+    assert response.status_code == 200, response.text
+    assert [(row["fulfillment_target_id"], row["recipient_address"]) for row in response.json()["created"]] == [
+        (target_id, "合成地址"), (successor_id, "第二版收件地"),
+    ]
+
+
+def test_applied_future_postal_changes_resolve_per_field_and_day(env):
+    from app.services.postal_delivery_service import postal_recipient_on
+
+    client, sessions, _ = env
+    today = date.today()
+    with sessions.begin() as db:
+        _, _, target, delivery = _order(db, "version")
+        delivery.coverage_end_date = today + timedelta(days=100)
+        delivery_id, target_id, no = delivery.id, target.id, delivery.delivery_no
+    for days, change in [(15, {"new_address": "新址二"}), (2, {"new_address": "新址一"}),
+                         (4, {"new_name": "合成变更读者", "new_phone": "00000000000"})]:
+        response = client.post("/api/postal/tickets", json={
+            "type": "address", "year": 2026, "delivery_no": no,
+            "effective_start_month": (today + timedelta(days=days)).isoformat(), **change,
+        })
+        assert response.status_code == 201, response.text
+        assert client.post(f"/api/postal/tickets/{response.json()['id']}/apply").status_code == 200
+    assert client.get(f"/api/postal/deliveries/{delivery_id}").json()["recipient_address"] == "合成地址"
+    assert client.get("/api/postal/deliveries").json()["rows"][0]["recipient_name"] == "合成读者version"
+    with sessions() as db:
+        changes = db.query(PostalAddressChange).all()
+        target = db.get(FulfillmentTarget, target_id)
+        assert target.recipient_address == "合成地址"
+        assert postal_recipient_on(target, today + timedelta(days=2), changes)[:3] == ("合成读者version", None, "新址一")
+        assert postal_recipient_on(target, today + timedelta(days=4), changes)[:3] == ("合成变更读者", "00000000000", "新址一")
+        assert postal_recipient_on(target, today + timedelta(days=15), changes)[:3] == ("合成变更读者", "00000000000", "新址二")
 
 
 def test_subscription_reupload_never_revives_protected_slots(env):
@@ -340,6 +439,9 @@ def test_channel_return_receipt_is_not_invoiceable(env):
     created = client.post(route, json=body)
     assert created.status_code == 201, created.text
     receipt_id = created.json()["id"]
+    assert client.get(route, params={"receipt_id": receipt_id}).json()["rows"] == [created.json()]
+    assert client.get(route, params={"receipt_id": receipt_id + 1}).json()["total"] == 0
+    assert client.get(route, params={"receipt_id": 0}).status_code == 422
     assert client.get(route, params={"partner_id": pid, "date_from": "2026-04-02", "date_to": "2026-04-02"}).json() == {
         "rows": [created.json()], "total": 1, "total_amount": "12.34",
     }

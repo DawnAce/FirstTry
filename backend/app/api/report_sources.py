@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user
+from app.auth import get_current_user, require_admin
 from app.database import get_db
 from app.models import Issue, ReportEntry, ReportSourceItem, User
 from app.schemas.report_source import (
@@ -117,8 +117,9 @@ def get_issue_report_sources(issue_id: int, db: Session = Depends(get_db)):
     )
 
 
-@router.get("/{document_id}/download")
+@router.get("/{document_id}/download", dependencies=[Depends(require_admin)])
 def download_report_source(document_id: int, db: Session = Depends(get_db)):
+    """管理员下载报数来源原件。"""
     document = get_document(db, document_id)
     try:
         path = attachment_service.resolve_path(document.stored_path)

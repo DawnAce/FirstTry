@@ -72,6 +72,7 @@ const order: OrderOut = {
         quantity: 1,
         // 历史目标可能仍保留默认快递渠道；详情应以订单明细的投递方式为准。
         shipping_channel: 'zto_outsource',
+        source_delivery_managed: false,
         effective_from_issue: null,
         effective_until_issue: null,
         status: 'active',
@@ -214,7 +215,7 @@ export const Overview: Story = {
   name: '订单详情总览',
   play: async ({ canvas }) => {
     await expect(await canvas.findByText('1 / 49 期')).toBeVisible()
-    await expect(canvas.getByText('已开具')).toBeVisible()
+    await expect(canvas.getByText('已开票')).toBeVisible()
     await expect(canvas.getByText('累计已开 ¥240.00')).toBeVisible()
     await expect(canvas.getByRole('button', { name: /查看发票/ })).toBeVisible()
     await expect(canvas.getByText('已履约')).toBeVisible()
@@ -333,5 +334,29 @@ export const FulfillmentDossier: Story = {
     await expect(dossierPanel.getAllByText('北京市海淀区中关村大街 27 号')[0]).toBeVisible()
     await expect(dossierPanel.getByText('投诉 #701')).toBeVisible()
     await expect(dossierPanel.getByText('投诉 #702')).toBeVisible()
+  },
+}
+
+export const CashAdjustments: Story = {
+  name: '订单流水更正与版本校验',
+  parameters: {
+    msw: { handlers: [
+      ...meta.parameters.msw.handlers,
+      http.post('/api/orders/96/cash-adjustments', async ({ request }) => {
+        const body = await request.json() as Record<string, unknown>
+        const valid = body.kind === 'payment' && body.entry_id === 1 && body.amount === 200
+          && body.expected_version === 0 && body.reason === '核对回单'
+        return HttpResponse.json({ detail: valid ? '原流水版本已变化' : '更正参数有误' }, { status: 409 })
+      }),
+    ] },
+  },
+  play: async ({ canvas, canvasElement, userEvent }) => {
+    await userEvent.click(await canvas.findByRole('tab', { name: /收款记录/ }))
+    await userEvent.click(await canvas.findByRole('button', { name: '更正金额' }))
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText('更正后金额'), '200')
+    await userEvent.type(within(dialog).getByLabelText('更正原因'), '核对回单')
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认更正' }))
+    await waitFor(() => expect(within(dialog).getByText('原流水版本已变化')).toBeVisible())
   },
 }

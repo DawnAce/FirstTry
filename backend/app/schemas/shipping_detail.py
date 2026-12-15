@@ -268,3 +268,7 @@ class ShippingPackageDocumentOut(BaseModel):
 
 
 ShippingDetailOut.model_rebuild()
+
+
+class ShippingDetailListOut(ShippingDetailOut):
+    in_shipping_plan: bool

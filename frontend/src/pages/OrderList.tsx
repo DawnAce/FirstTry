@@ -1,3 +1,6 @@
+import OrderActionReview from './OrderActionReview';
+import type { EntityFilter } from '../api/financialEntities';
+import { entityFilters, entityLabel } from '../utils/displayDictionary';
 import { itemDeliveryLabel } from './orderDeliveryDisplay';
 import { SOURCE_PLATFORM_OPTIONS as PLATFORM_OPTIONS } from '../api/salesSources';
 import { useMemo, useState } from 'react';
@@ -23,7 +26,6 @@ import {
   Popconfirm,
   Progress,
   Select,
-  Space,
   Spin,
   Table,
   Tag,
@@ -49,7 +51,6 @@ import type { Dayjs } from 'dayjs';
 import {
   bulkConfirmOrders,
   bulkDeleteOrders,
-  bulkVoidOrders,
   confirmOrder,
   deleteOrder,
   exportOrders,
@@ -57,7 +58,6 @@ import {
   listOrders,
   listOrderEvents,
   orderQueryKeys,
-  voidOrder,
 } from '../api/orders';
 import type {
   ListOrdersParams,
@@ -114,6 +114,7 @@ interface FilterState {
   payer_name_like?: string;
   campaign?: string;
   source_platform?: string;
+  entity_code?: EntityFilter;
   order_date_range?: [Dayjs, Dayjs] | null;
   coverage_range?: [Dayjs, Dayjs] | null;
   drift: DriftFilter;
@@ -135,6 +136,7 @@ function buildQueryParams(filters: FilterState, page: number, view: OrderView): 
   if (filters.search) params.search = filters.search.trim();
   if (filters.payer_name_like) params.payer_name_like = filters.payer_name_like.trim();
   if (filters.campaign) params.campaign = filters.campaign.trim();
+  if (filters.entity_code) params.entity_code = filters.entity_code;
   if (filters.source_platform) params.source_platform = filters.source_platform;
   if (filters.order_date_range?.[0]) {
     params.order_date_start = filters.order_date_range[0].format('YYYY-MM-DD');
@@ -164,7 +166,7 @@ function progressPercent(row: OrderListRow): number {
 export default function OrderList() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { isAdmin, canMutate } = useAuth();
+  const { isAdmin, canEditOrders, canExportSensitive } = useAuth();
   const [form] = Form.useForm<FilterState>();
   const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
   const sourceSearchParams = { search: filters.search, pending: true, limit: 5 };
@@ -177,6 +179,8 @@ export default function OrderList() {
   const [sorter, setSorter] = useState<{ field?: SortField; order?: 'asc' | 'desc' }>({});
   const [selectedKeys, setSelectedKeys] = useState<number[]>([]);
   const [coverageScope, setCoverageScope] = useState<{ orderIds?: number[] } | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [voidableKeys, setVoidableKeys] = useState<number[]>([]);
   const [voidModalOpen, setVoidModalOpen] = useState(false);
   const [voidingRow, setVoidingRow] = useState<OrderListRow | null>(null);
   const [voidReason, setVoidReason] = useState('');
@@ -219,18 +223,6 @@ export default function OrderList() {
     [rows, selectedKeys],
   );
 
-  const voidMutation = useMutation({
-    mutationFn: ({ id, reason }: { id: number; reason: string }) => voidOrder(id, reason),
-    onSuccess: (_data, { id }) => {
-      message.success('订单已作废');
-      invalidateOrderChanges(id);
-      setVoidModalOpen(false);
-      setVoidingRow(null);
-      setVoidReason('');
-    },
-    onError: (error) => message.error(getApiErrorMessage(error, '作废失败')),
-  });
-
   const confirmMutation = useMutation({
     mutationFn: (id: number) => confirmOrder(id),
     onSuccess: (_data, id) => {
@@ -247,24 +239,13 @@ export default function OrderList() {
       message.warning(`${verb} ${res.succeeded.length} 单成功，${res.failed.length} 单失败（如状态不符）`);
     }
     setSelectedKeys([]);
-    if (res.succeeded.length > 0) invalidateOrderChanges();
+    if (res.succeeded.length > 0 && verb !== '作废') invalidateOrderChanges();
   };
 
   const bulkConfirmMutation = useMutation({
     mutationFn: (ids: number[]) => bulkConfirmOrders(ids).then((r) => r.data),
     onSuccess: (res) => reportBulk(res, '确认'),
     onError: (error) => message.error(getApiErrorMessage(error, '批量确认失败')),
-  });
-
-  const bulkVoidMutation = useMutation({
-    mutationFn: ({ ids, reason }: { ids: number[]; reason: string }) =>
-      bulkVoidOrders(ids, reason).then((r) => r.data),
-    onSuccess: (res) => {
-      reportBulk(res, '作废');
-      setBulkVoidOpen(false);
-      setBulkVoidReason('');
-    },
-    onError: (error) => message.error(getApiErrorMessage(error, '批量作废失败')),
   });
 
   const deleteMutation = useMutation({
@@ -367,14 +348,14 @@ export default function OrderList() {
       message.warning('请填写作废理由（至少 2 个字符）');
       return;
     }
-    voidMutation.mutate({ id: voidingRow.id, reason });
+    setReviewOpen(true);
   };
 
   const handleDeleteClick = (row: OrderListRow) => {
     Modal.confirm({
       title: `删除订单 ${row.order_code ?? `#${row.id}`}`,
       icon: <DeleteOutlined />,
-      content: '将永久删除该订单及其明细、收款和事件记录，不可恢复。仅用于清理草稿、误建或测试数据。',
+      content: '将永久删除该订单及其明细和事件记录。已有收退款流水或发票的订单需保留凭证，无法删除。',
       okText: '确认删除',
       okButtonProps: { danger: true },
       cancelText: '取消',
@@ -387,6 +368,10 @@ export default function OrderList() {
     if (filters.search) chips.push({ key: 'search', label: `关键词：${filters.search}` });
     if (filters.payer_name_like) chips.push({ key: 'payer_name_like', label: `付款主体：${filters.payer_name_like}` });
     if (filters.campaign) chips.push({ key: 'campaign', label: `活动：${filters.campaign}` });
+    if (filters.entity_code) {
+      const code = filters.entity_code === 'pending' ? null : filters.entity_code;
+      chips.push({ key: 'entity_code', label: `我方主体 · ${entityLabel(code)}` });
+    }
     if (filters.source_platform) chips.push({ key: 'source_platform', label: filters.source_platform });
     if (filters.order_date_range) {
       chips.push({ key: 'order_date_range', label: `下单：${filters.order_date_range[0].format('YYYY-MM-DD')} ～ ${filters.order_date_range[1].format('YYYY-MM-DD')}` });
@@ -401,7 +386,7 @@ export default function OrderList() {
 
   const actionMenu = (row: OrderListRow): MenuProps['items'] => {
     const items: MenuProps['items'] = [];
-    if (canMutate && canConfirmOrder(row.status)) {
+    if (canEditOrders && canConfirmOrder(row.status)) {
       items.push({ key: 'confirm', icon: <CheckOutlined />, label: '确认生效', onClick: () => confirmMutation.mutate(row.id) });
     }
     if (isAdmin && canVoidOrder(row.status)) {
@@ -448,7 +433,7 @@ export default function OrderList() {
         return (
           <div className="order-list-customer-cell">
             <strong>{row.payer_name}</strong>
-            <small>付款主体</small>
+            <small>我方主体 · {entityLabel(row.entity_code)}</small>
             <div>
               <b>{formatMoney(row.total_amount)}</b>
               {!closed && <StatusPill tone={paid ? 'success' : 'danger'} dot={false}>{paid ? '已付清' : `欠 ${formatMoney(row.outstanding_amount)}`}</StatusPill>}
@@ -517,8 +502,9 @@ export default function OrderList() {
       <PageHeader
         title="订单管理"
         description="统一查看订单、履约、收款与售后状态"
-        actions={<Space>
+        actions={<>
           <Button onClick={() => navigate('/orders/channel-demands')}>机构／渠道需求</Button>
+          <Button onClick={() => navigate('/orders/reminders')}>续订提醒</Button>
           <Button onClick={() => navigate(`/orders/sources${filters.search ? `?search=${encodeURIComponent(filters.search)}` : ''}`)}>来源交易</Button>
           <Button
             icon={<ReloadOutlined />}
@@ -527,13 +513,14 @@ export default function OrderList() {
           >
             刷新
           </Button>
-          {isAdmin && <Button onClick={() => setCoverageScope({})}>待补订期</Button>}
-          {isAdmin && (
+          {canEditOrders && <Button onClick={() => setCoverageScope({})}>待补订期</Button>}
+          {isAdmin && <Button onClick={() => navigate('/orders/dispatch')}>按期排发</Button>}
+          {canExportSensitive && (
             <Button icon={<DownloadOutlined />} onClick={handleExport} loading={exporting}>
               导出
             </Button>
           )}
-          {canMutate && (
+          {canEditOrders && (
             <Button
               aria-label="电商导入"
               icon={<UploadOutlined />}
@@ -542,14 +529,14 @@ export default function OrderList() {
               电商导入
             </Button>
           )}
-          {canMutate && <Button
+          {canEditOrders && <Button
             type="primary"
             icon={<PlusOutlined />}
             onClick={() => navigate('/orders/new')}
           >
             新建订单
           </Button>}
-        </Space>}
+        </>}
       />
 
       <div className="order-list-rules"><EcommerceRules /></div>
@@ -605,6 +592,9 @@ export default function OrderList() {
               </Form.Item>
               <Form.Item name="campaign" label="活动">
                 <Input allowClear placeholder="如 2026-618" />
+              </Form.Item>
+              <Form.Item name="entity_code" label="我方主体">
+                <Select allowClear placeholder="全部主体" options={entityFilters} />
               </Form.Item>
               <Form.Item name="source_platform" label="渠道 / 平台">
                 <Select allowClear placeholder="全部平台" options={PLATFORM_OPTIONS} />
@@ -665,10 +655,13 @@ export default function OrderList() {
             onChange={handleTableChange}
             locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有找到匹配的订单" /> }}
             rowSelection={
-              isAdmin
+              canEditOrders
                 ? {
                     selectedRowKeys: selectedKeys,
-                    onChange: (keys) => setSelectedKeys(keys as number[]),
+                    onChange: (keys, selected) => {
+                      setSelectedKeys(keys as number[]);
+                      setVoidableKeys(selected.filter(row => canVoidOrder(row.status)).map(row => row.id));
+                    },
                     preserveSelectedRowKeys: true,
                   }
                 : undefined
@@ -693,7 +686,7 @@ export default function OrderList() {
         )}
       </section>
 
-      {isAdmin && !ordersQuery.isError && selectedKeys.length > 0 && (
+      {canEditOrders && !ordersQuery.isError && selectedKeys.length > 0 && (
         <div className="order-list-bulk-bar">
           <span>已选择 <strong>{selectedKeys.length}</strong> 笔订单</span>
           <Button size="small" disabled={selectedKeys.length > 500} onClick={() => setCoverageScope({ orderIds: selectedKeys })}>批量补订期</Button>
@@ -705,18 +698,19 @@ export default function OrderList() {
           >
             批量确认生效
           </Button>
-          <Button
+          {isAdmin && <Button
             size="small"
             danger
             icon={<StopOutlined />}
+            disabled={!voidableKeys.length}
             onClick={() => {
               setBulkVoidReason('');
               setBulkVoidOpen(true);
             }}
           >
             批量作废
-          </Button>
-          <Popconfirm
+          </Button>}
+          {isAdmin && <Popconfirm
             title={`批量删除 ${deletableSelectedIds.length} 单`}
             description={
               <span>
@@ -741,7 +735,7 @@ export default function OrderList() {
             >
               批量删除{deletableSelectedIds.length > 0 ? ` (${deletableSelectedIds.length})` : ''}
             </Button>
-          </Popconfirm>
+          </Popconfirm>}
           <Button size="small" type="link" onClick={() => setSelectedKeys([])}>
             取消选择
           </Button>
@@ -750,16 +744,39 @@ export default function OrderList() {
 
       <OrderQuickPreview row={previewRow} search={filters.search} onClose={() => setPreviewRow(null)} />
 
+      {isAdmin && reviewOpen && <OrderActionReview
+        request={voidingRow ? {
+          action: 'void', payload: { reason: voidReason.trim() },
+          orderId: voidingRow.id, label: voidingRow.order_code || `订单 #${voidingRow.id}`,
+        } : {
+          action: 'void', payload: { reason: bulkVoidReason.trim() },
+          bulkIds: voidableKeys, label: `${voidableKeys.length} 单`,
+        }}
+        onBack={() => setReviewOpen(false)}
+        onDone={(result) => {
+          if (result) {
+            reportBulk(result, '作废');
+            if (result.failed.length) Modal.warning({
+              title: '部分订单未作废，请重新核对',
+              content: result.failed.map(row => <p key={row.order_id}>订单 #{row.order_id} · {row.detail}</p>),
+            });
+          }
+          setReviewOpen(false);
+          setVoidingRow(null);
+          setVoidModalOpen(false);
+          setBulkVoidOpen(false);
+        }}
+      />}
+
       <Modal
         title={voidingRow ? `作废订单 ${voidingRow.order_code ?? `#${voidingRow.id}`}` : '作废订单'}
-        open={voidModalOpen}
+        open={voidModalOpen && !reviewOpen}
         onCancel={() => {
           setVoidModalOpen(false);
           setVoidingRow(null);
         }}
         onOk={handleVoidSubmit}
-        okText="确认作废"
-        okButtonProps={{ danger: true, loading: voidMutation.isPending }}
+        okText="预览作废影响"
         cancelText="取消"
       >
         <p style={{ marginBottom: 8 }}>请输入作废理由，提交后订单将变为「已作废」状态：</p>
@@ -767,15 +784,15 @@ export default function OrderList() {
           value={voidReason}
           onChange={(e) => setVoidReason(e.target.value)}
           rows={3}
-          maxLength={500}
+          maxLength={255}
           showCount
           placeholder="例如：客户取消、重复下单……"
         />
       </Modal>
 
       <Modal
-        title={`批量作废 ${selectedKeys.length} 单`}
-        open={bulkVoidOpen}
+        title={`批量作废 ${voidableKeys.length} 单`}
+        open={bulkVoidOpen && !reviewOpen}
         onCancel={() => setBulkVoidOpen(false)}
         onOk={() => {
           const reason = bulkVoidReason.trim();
@@ -783,20 +800,19 @@ export default function OrderList() {
             message.warning('请填写作废理由（至少 2 个字符）');
             return;
           }
-          bulkVoidMutation.mutate({ ids: selectedKeys, reason });
+          setReviewOpen(true);
         }}
-        okText="确认批量作废"
-        okButtonProps={{ danger: true, loading: bulkVoidMutation.isPending }}
+        okText="预览批量作废影响"
         cancelText="取消"
       >
         <p style={{ marginBottom: 8 }}>
-          将对选中的 {selectedKeys.length} 单统一作废（已作废的会跳过）。请输入作废理由：
+          选中 {selectedKeys.length} 单，其中 {voidableKeys.length} 单可作废。请填写作废理由。
         </p>
         <Input.TextArea
           value={bulkVoidReason}
           onChange={(e) => setBulkVoidReason(e.target.value)}
           rows={3}
-          maxLength={500}
+          maxLength={255}
           showCount
           placeholder="例如：批量重复下单、活动取消……"
         />
@@ -902,6 +918,7 @@ export function OrderQuickPreview({ row: previewRow, search, onClose }: {
               <div><dt>收件人</dt><dd>{previewPostalQuery.isError ? '收件人待核对' : previewPostalQuery.isLoading
                 ? '正在核对投递信息…' : previewRecipient?.recipient_name ?? '未分配有效收件人'}</dd></div>
               <div><dt>付款主体</dt><dd>{previewOrder.payer_name}</dd></div>
+              <div><dt>我方主体</dt><dd>{entityLabel(previewOrder.entity_code)}</dd></div>
               <div><dt>应收金额</dt><dd>{formatMoney(previewOrder.total_amount)}</dd></div>
               <div><dt>实收金额</dt><dd>{formatMoney(previewOrder.paid_amount)}</dd></div>
               {previewRefund > 0 ? <div><dt>已退金额</dt><dd>{formatMoney(previewRefund)}</dd></div>
@@ -928,7 +945,7 @@ export function OrderQuickPreview({ row: previewRow, search, onClose }: {
           ) : previewEventsQuery.isLoading ? <Spin size="small" /> : previewEventsQuery.data?.length ? (
             <ol className="order-list-preview-timeline">
               {previewEventsQuery.data.slice(0, 3).map((event) => (
-                <li key={event.id}><i /><div><strong>{eventTypeLabel(event.event_type)}</strong><small>{new Date(event.created_at).toLocaleString('zh-CN', { hour12: false })}</small></div></li>
+                <li key={event.stream_id ?? event.id}><i /><div><strong>{eventTypeLabel(event.event_type)}</strong><small>{new Date(event.created_at).toLocaleString('zh-CN', { hour12: false })}</small></div></li>
               ))}
             </ol>
           ) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无动态" />}

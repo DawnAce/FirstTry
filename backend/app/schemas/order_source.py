@@ -150,6 +150,8 @@ class SourceDeliveryPreviewOut(BaseModel):
     order_id: int
     target_id: int
     recipient_name: str
+    recipient_phone: str | None = None
+    recipient_address: str | None = None
     from_channel: str
     to_channel: str
     postal_records: list[dict[str, Any]] = Field(default_factory=list)

@@ -20,7 +20,8 @@ from app.schemas.order_source import SourceDeliveryIn, SourceDeliveryUndoIn
 from app.services.order_source_service import get_source, bump_version, source_event, target_version, _sql_normalize, normalize
 from app.services.order_source_finance_service import finance_state
 from app.services.order_event_logger import log_event
-from app.services.order_delivery_policy import managed_target_ids, target_channel
+from app.services.order_delivery_policy import applies_to_issue, managed_target_ids, target_channel
+from app.services.postal_delivery_service import address_histories, postal_recipient_on
 
 
 def _digest(value: object) -> str:
@@ -82,12 +83,14 @@ def options(db: Session, source_id: int, link_id: int) -> dict:
         PublicationSchedule.issue_number.isnot(None), PublicationSchedule.is_suspended.is_(False),
         PublicationSchedule.publish_date > date.today(),
         PublicationSchedule.publish_date >= item.coverage_start_date,
-        PublicationSchedule.publish_date <= item.coverage_end_date).order_by(PublicationSchedule.publish_date).limit(200).all()
+        PublicationSchedule.publish_date <= item.coverage_end_date).order_by(PublicationSchedule.publish_date).all()
+    rows = [row for row in rows if applies_to_issue(allocation, row.issue_number)
+            and applies_to_issue(target, row.issue_number)]
     first = first_issue(db, item)
     return {"target_id": target.id, "recipient_name": target.recipient_name,
             "shipping_channel": _channel(db, item, target),
-            "full_period_issue": first.issue_number, "full_period_available": first.publish_date > date.today(),
-            "issues": [{"issue_number": row.issue_number, "publish_date": row.publish_date} for row in rows]}
+            "full_period_issue": first.issue_number, "full_period_available": first in rows,
+            "issues": [{"issue_number": row.issue_number, "publish_date": row.publish_date} for row in rows[:200]]}
 
 
 def _schedule(db: Session, item: OrderItem, issue_number: int, lock: bool = False) -> PublicationSchedule:
@@ -114,9 +117,18 @@ def _schedule(db: Session, item: OrderItem, issue_number: int, lock: bool = Fals
     return schedule
 
 
-def _guard_shipping(db: Session, item: OrderItem, target: FulfillmentTarget, issue_number: int, lock: bool = False) -> None:
-    same_reader = (_sql_normalize(ShippingDetail.name) == normalize(target.recipient_name)) & (
-        _sql_normalize(ShippingDetail.address) == normalize(target.recipient_address))
+def _reader_match(name, address, target: FulfillmentTarget, recipient: tuple | None):
+    """无关联的手工记录可能按原址或已生效工单登记。"""
+    pairs = {(normalize(target.recipient_name), normalize(target.recipient_address))}
+    if recipient:
+        pairs.add((normalize(recipient[0]), normalize(recipient[2])))
+    return or_(*[(_sql_normalize(name) == reader) & (_sql_normalize(address) == location)
+                 for reader, location in pairs])
+
+
+def _guard_shipping(db: Session, item: OrderItem, target: FulfillmentTarget, issue_number: int,
+                    lock: bool = False, *, recipient: tuple | None = None) -> None:
+    same_reader = _reader_match(ShippingDetail.name, ShippingDetail.address, target, recipient)
     bound = []
     if target.id is not None:
         bound.append(ShippingDetail.fulfillment_target_id == target.id)
@@ -130,9 +142,8 @@ def _guard_shipping(db: Session, item: OrderItem, target: FulfillmentTarget, iss
 
 
 def _postal_candidates(db: Session, item: OrderItem, target: FulfillmentTarget,
-                       effective_date: date, lock: bool = False) -> list[PostalDelivery]:
-    exact_contact = (_sql_normalize(PostalDelivery.recipient_name) == normalize(target.recipient_name)) & (
-        _sql_normalize(PostalDelivery.recipient_address) == normalize(target.recipient_address))
+                       effective_date: date, lock: bool, *, recipient: tuple) -> list[PostalDelivery]:
+    exact_contact = _reader_match(PostalDelivery.recipient_name, PostalDelivery.recipient_address, target, recipient)
     bound = []
     if target.id is not None:
         bound.append(PostalDelivery.fulfillment_target_id == target.id)
@@ -172,6 +183,8 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
     if _channel(db, item, target) == data.shipping_channel:
         raise HTTPException(409, "当前目标已使用该投递方式，无需重复转换")
     schedule = _schedule(db, item, data.effective_from_issue, lock)
+    if not applies_to_issue(allocation, data.effective_from_issue):
+        raise HTTPException(409, "生效刊期超出当前履约版本，请重新选择")
     if data.scope == "full_period" and schedule.issue_number != first_issue(db, item).issue_number:
         raise HTTPException(422, "全订期中通必须从订期内首个正式刊期开始")
     if target.effective_from_issue is not None and (data.effective_from_issue < target.effective_from_issue
@@ -179,8 +192,12 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
         raise HTTPException(409, "更正应从当前安排之后的刊期生效；尚未执行的安排可使用撤回")
     if target.effective_until_issue is not None and data.effective_from_issue > target.effective_until_issue:
         raise HTTPException(409, "生效期超出当前收件目标范围")
-    _guard_shipping(db, item, target, data.effective_from_issue, lock)
-    postal = _postal_candidates(db, item, target, schedule.publish_date, lock)
+    changes = address_histories(db, [item.id], lock=lock)[target.id] if item.id else []
+    recipient = postal_recipient_on(target, schedule.publish_date, changes)
+    if not recipient[0] or not recipient[2]:
+        raise HTTPException(409, "生效期收件信息不完整，请先核对原地址及换址工单")
+    _guard_shipping(db, item, target, data.effective_from_issue, lock, recipient=recipient)
+    postal = _postal_candidates(db, item, target, schedule.publish_date, lock, recipient=recipient)
     if any(row.slot_status != "normal" for row in postal
            if row.order_id == order.id or row.fulfillment_target_id == target.id):
         raise HTTPException(409, "该订单已有停投或顶替的台账，请在邮局投递明细核对")
@@ -196,6 +213,7 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
         if row.id in selected and row.coverage_start_date is None:
             raise HTTPException(409, f"邮局记录 #{row.id} 缺少起投日，请先补齐记录，再转投")
     evidence = {"version": source.lock_version, "target": target_version(order, item, target),
+                "recipient": recipient, "address_changes": [(change.id, change.updated_at) for change in changes],
                 "allocation": [allocation.id, allocation.version_no, allocation.effective_from_issue, allocation.effective_until_issue],
                 "link": [link.id, link.target_id, link.delivery_from_issue, link.amount, link.refund_amount],
                 "allocations": [(row.target_id, row.amount, row.refund_amount) for row in links],
@@ -203,7 +221,8 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
                 "postal": [_postal_state(row) for row in postal], "selected": sorted(selected), "channel": data.shipping_channel, "scope": data.scope}
     return {"expected_state": _digest(evidence), "effective_date": schedule.publish_date,
             "postal_until_date": schedule.publish_date - timedelta(days=1), "order_id": order.id,
-            "target_id": target.id, "recipient_name": target.recipient_name,
+            "target_id": target.id, "recipient_name": recipient[0],
+            "recipient_phone": recipient[1], "recipient_address": recipient[2], "recipient_postal_code": recipient[3],
             "from_channel": _channel(db, item, target), "to_channel": data.shipping_channel,
             "postal_records": [{"id": row.id, "delivery_no": f"{row.year}-{row.delivery_no}",
                 "recipient_name": row.recipient_name, "recipient_phone": row.recipient_phone,
@@ -238,8 +257,8 @@ def apply(db: Session, source_id: int, data: SourceDeliveryIn, operator_id: int 
         PublicationSchedule.publish_date < result["effective_date"]).order_by(PublicationSchedule.publish_date.desc()).first()
     target.effective_until_issue = previous_issue.issue_number if previous_issue else data.effective_from_issue - 1
     new = FulfillmentTarget(order_item_id=item.id, allocation_id=allocation.id,
-        recipient_name=target.recipient_name, recipient_phone=target.recipient_phone,
-        recipient_address=target.recipient_address, recipient_postal_code=target.recipient_postal_code,
+        recipient_name=result["recipient_name"], recipient_phone=result["recipient_phone"],
+        recipient_address=result["recipient_address"], recipient_postal_code=result["recipient_postal_code"],
         quantity=target.quantity, shipping_channel=ShippingChannel(data.shipping_channel),
         distribution_unit_id=None, effective_from_issue=data.effective_from_issue,
         effective_until_issue=prior["target_until"], status=TargetStatus.active,

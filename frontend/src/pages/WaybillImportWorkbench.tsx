@@ -40,7 +40,7 @@ import dayjs from 'dayjs';
 import { invalidateLogisticsSyncDomain } from '../api/invalidation';
 import { getIssue } from '../api/issues';
 import { getReport } from '../api/reports';
-import { getShippingDetails } from '../api/shippingDetails';
+import { getIssueShippingDetails } from '../api/shippingDetails';
 import type { ShippingDetail } from '../api/shippingDetails';
 import {
   addWaybillImportRow,
@@ -67,7 +67,7 @@ import type {
   WaybillImportRow,
   WaybillImportRowInput,
 } from '../api/shippingWaybills';
-import { logisticsApiErrorMessage } from './logisticsIssueState';
+import { inShippingPlan, logisticsApiErrorMessage, planTotals, resolveFulfillmentPanelState } from './logisticsIssueState';
 import {
   buildWaybillConfirmationNotice,
   buildWaybillGroupSuggestions,
@@ -250,8 +250,8 @@ export default function WaybillImportWorkbench() {
     enabled: Number.isFinite(issueId),
   });
   const detailsQuery = useQuery({
-    queryKey: ['shippingDetailsAll', issueQuery.data?.issue_number, 'waybill-workbench'],
-    queryFn: async () => (await getShippingDetails({ issue_number: issueQuery.data!.issue_number, limit: 5000 })).data,
+    queryKey: ['shippingDetailsAll', issueQuery.data?.issue_number],
+    queryFn: () => getIssueShippingDetails(issueQuery.data!.issue_number),
     enabled: issueQuery.data?.issue_number != null,
   });
   const pendingDeferralsQuery = useQuery({
@@ -273,7 +273,7 @@ export default function WaybillImportWorkbench() {
   );
 
   const batch = batchOverride === undefined ? draftQuery.data ?? null : batchOverride;
-  const details = useMemo(() => detailsQuery.data ?? [], [detailsQuery.data]);
+  const details = useMemo(() => detailsQuery.data?.filter(inShippingPlan) ?? [], [detailsQuery.data]);
   const detailsById = useMemo(() => new Map(details.map((detail) => [detail.id, detail])), [details]);
   const editingMafeiDetail = editingRow?.shipping_detail_id
     ? detailsById.get(editingRow.shipping_detail_id)
@@ -303,20 +303,18 @@ export default function WaybillImportWorkbench() {
     () => buildWaybillGroupSuggestions(batch?.rows ?? [], details),
     [batch, details],
   );
-  const detailsPlanQuantity = useMemo(
-    () => details.filter((detail) => (
-      detail.source_type !== 'complaint_makeup' && detail.status !== '停发'
-    ))
-      .reduce((sum, detail) => sum + detail.quantity, 0),
-    [details],
-  );
+  const plan = useMemo(() => planTotals(details), [details]);
   const confirmedReportQuantity = reportQuery.data?.confirmation_summary?.confirmed_report_total
     ?? reportQuery.data?.shipping_check?.report_zt_total
     ?? null;
-  const currentPlanQuantity = reportQuery.data?.confirmation_summary?.current_shipping_total ?? detailsPlanQuantity;
+  const currentPlanQuantity = reportQuery.data?.shipping_check?.shipping_total
+    ?? fulfillmentQuery.data?.planned_quantity
+    ?? (detailsQuery.isSuccess ? plan.planned : null);
   const confirmationSummary = reportQuery.data?.confirmation_summary;
-  const planDelta = confirmedReportQuantity == null ? null : currentPlanQuantity - confirmedReportQuantity;
-  const planAttributedQuantity = confirmationSummary?.plan_attributed_quantity ?? 0;
+  const currentExpectedQuantity = confirmationSummary?.current_shipping_total
+    ?? (detailsQuery.isSuccess ? plan.expected : null);
+  const planDelta = confirmedReportQuantity == null || currentPlanQuantity == null ? null : currentPlanQuantity - confirmedReportQuantity;
+  const planAttributedQuantity = confirmationSummary?.plan_attributed_quantity ?? plan.stopped;
   const planUnexplainedDelta = confirmationSummary?.plan_unexplained_delta ?? planDelta;
   const planReconciled = confirmationSummary?.plan_is_reconciled ?? planDelta === 0;
   const adjustmentQuantity = fulfillmentQuery.data?.adjustment_quantity ?? 0;
@@ -327,8 +325,15 @@ export default function WaybillImportWorkbench() {
   const monthEndDeferredQuantity = fulfillmentQuery.data?.month_end_deferred_quantity ?? deferredQuantity;
   const gapDetails = fulfillmentQuery.data?.gap_details ?? [];
   const remainingFileGap = remainingPlanGapQuantity(gapDetails);
-  const displayedHandledQuantity = (batch?.matched_quantity ?? 0) + adjustmentQuantity;
-  const displayedPendingQuantity = Math.max((batch?.expected_quantity ?? 0) - displayedHandledQuantity, 0);
+  const displayedHandledQuantity = fulfillmentQuery.data?.handled_quantity ?? 0;
+  const fulfillmentState = resolveFulfillmentPanelState({
+    loading: fulfillmentQuery.isLoading,
+    error: fulfillmentQuery.isError,
+    status: fulfillmentQuery.data?.status,
+  });
+  const projectedQuantity = displayedHandledQuantity + (batch?.status === 'previewed' ? batch.matched_quantity : 0);
+  const expectedQuantity = fulfillmentQuery.data?.expected_quantity ?? batch?.expected_quantity ?? 0;
+  const displayedPendingQuantity = Math.max(expectedQuantity - projectedQuantity, 0);
   const unexplainedPendingQuantity = batch?.status === 'previewed'
     ? Math.max(displayedPendingQuantity - deferredQuantity, 0)
     : fulfillmentQuery.data?.unexplained_pending_quantity
@@ -366,10 +371,7 @@ export default function WaybillImportWorkbench() {
 
   const suggestedAdjustmentDetail = useMemo(() => {
     if (!remainingFileGap) return undefined;
-    const candidates = details.filter((detail) => (
-      detail.source_type !== 'complaint_makeup'
-      && Math.max(detail.quantity - detail.handled_quantity, 0) === remainingFileGap
-    ));
+    const candidates = details.filter((detail) => Math.max(detail.quantity - detail.handled_quantity, 0) === remainingFileGap);
     return candidates.length === 1 ? candidates[0] : undefined;
   }, [details, remainingFileGap]);
 
@@ -510,11 +512,7 @@ export default function WaybillImportWorkbench() {
       setBatch(response.data);
       queryClient.setQueryData(['waybillImportDraft', issueId], response.data);
       if (response.data.status === 'confirmed') {
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-          queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-          queryClient.invalidateQueries({ queryKey: ['shippingFulfillment', issueId] }),
-        ]);
+        await invalidateLogisticsSyncDomain(queryClient, { issueId });
       }
       closeEditor();
       message.success(editingRow ? '本行修改已自动保存' : '已补充一行并重新核对');
@@ -574,11 +572,7 @@ export default function WaybillImportWorkbench() {
       const response = await convertWaybillImportRowToWarehouseStockIn(batch.id, row.id);
       setBatch(response.data);
       queryClient.setQueryData(['waybillImportDraft', issueId], response.data);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingFulfillment', issueId] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       if (response.data.unmatched_rows === 0 && response.data.pending_quantity > 0) setFilter('gap');
       if (editingRow?.id === row.id) closeEditor();
       message.success('已转库留存并完成库存入库，原导入行已保留为转库凭证');
@@ -596,11 +590,7 @@ export default function WaybillImportWorkbench() {
       const response = await bulkMatchWaybillImportRows(batch.id, rowIds, shippingDetailId);
       setBatch(response.data);
       queryClient.setQueryData(['waybillImportDraft', issueId], response.data);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingFulfillment', issueId] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       message.success(`已关联 ${rowIds.length} 个运单`);
     } catch (error) {
       message.error(logisticsApiErrorMessage(error, '批量关联失败'));
@@ -629,11 +619,7 @@ export default function WaybillImportWorkbench() {
       );
       queryClient.setQueryData(['shippingFulfillment', issueId], response.data);
       setSelectedGapIds([]);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDeferrals', 'pending'] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       const label = deferralType === 'twice_monthly_consolidation' ? '每月两次合寄' : '待月底合寄';
       message.success(`已登记 ${selected.reduce((sum, item) => sum + item.remaining_quantity, 0)} 份${label}`);
     } catch (error) {
@@ -667,12 +653,7 @@ export default function WaybillImportWorkbench() {
       setTransferName('');
       setTransferPhone('');
       setTransferAddress('');
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['report', issueId] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingFulfillment', issueId] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       message.success('计划份数已完成净额转移，总计划保持不变');
     } catch (error) {
       message.error(logisticsApiErrorMessage(error, '计划纠错失败'));
@@ -693,11 +674,7 @@ export default function WaybillImportWorkbench() {
         adjustmentType,
       );
       queryClient.setQueryData(['shippingFulfillment', issueId], response.data);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['report', issueId] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       setAdjustmentOpen(false);
       message.success(adjustmentType === 'warehouse_stock_in'
         ? `已将 ${adjustmentSelectedQuantity} 份登记为转库留存/库存入库`
@@ -717,11 +694,7 @@ export default function WaybillImportWorkbench() {
     try {
       const response = await deleteFulfillmentAdjustment(adjustment.id);
       queryClient.setQueryData(['shippingFulfillment', issueId], response.data);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['report', issueId] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       setFilter('gap');
       message.success('已撤销旧口径核销，请在计划缺口中重新登记“每月两次合寄”');
     } catch (error) {
@@ -737,11 +710,7 @@ export default function WaybillImportWorkbench() {
     try {
       const response = await attributeFulfillmentAdjustment(attributionAdjustment.id, adjustmentDetailId);
       queryClient.setQueryData(['shippingFulfillment', issueId], response.data);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['report', issueId] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetails'] }),
-        queryClient.invalidateQueries({ queryKey: ['shippingDetailsAll'] }),
-      ]);
+      await invalidateLogisticsSyncDomain(queryClient, { issueId });
       setAttributionAdjustment(null);
       setAdjustmentDetailId(undefined);
       message.success('已补充无需发货记录的明细归属');
@@ -958,6 +927,10 @@ export default function WaybillImportWorkbench() {
       type="error"
       title="工作台部分数据加载失败"
       description={logisticsApiErrorMessage(draftQuery.error || issueQuery.error || detailsQuery.error || reportQuery.error || fulfillmentQuery.error, '请重新加载页面')}
+      action={<Button onClick={() => void Promise.all([
+        draftQuery.refetch(), issueQuery.refetch(), reportQuery.refetch(), fulfillmentQuery.refetch(),
+        ...(issueQuery.data ? [detailsQuery.refetch()] : []),
+      ])}>重新加载</Button>}
     />}
 
     {!batch ? <Card className="waybill-empty-card">
@@ -981,8 +954,8 @@ export default function WaybillImportWorkbench() {
             <span className="waybill-status-icon"><CheckCircleOutlined /></span>
             <div><small>发货计划对账</small><b>{planReconciled ? '计划已对平' : '计划仍有差异'}</b></div>
           </div>
-          <div className="waybill-status-metric"><span>确认报数</span><b>{confirmedReportQuantity?.toLocaleString() ?? '—'}</b><small>份</small></div>
-          <div className="waybill-status-metric"><span>当前计划</span><b>{currentPlanQuantity.toLocaleString()}</b><small>份</small></div>
+          <div className="waybill-status-metric"><span>{confirmationSummary ? '确认报数' : '中通报数'}</span><b>{confirmedReportQuantity?.toLocaleString() ?? '—'}</b><small>份</small></div>
+          <div className="waybill-status-metric"><span>计划总数</span><b>{currentPlanQuantity?.toLocaleString() ?? '—'}</b><small>应发 {currentExpectedQuantity?.toLocaleString() ?? '—'} 份</small></div>
           <div className="waybill-status-metric"><span>已归因停发</span><b>{planAttributedQuantity.toLocaleString()}</b><small>份</small></div>
           <div className="waybill-status-metric"><span>未解释差异</span><b>{planUnexplainedDelta == null ? '—' : Math.abs(planUnexplainedDelta).toLocaleString()}</b><small>份</small></div>
         </div>
@@ -990,12 +963,12 @@ export default function WaybillImportWorkbench() {
 
       <Card className="waybill-status-card" styles={{ body: { padding: 0 } }}>
         <div className="waybill-status-row has-seven-metrics">
-          <div className={`waybill-status-result ${fulfillmentQuery.data?.shipment_status === 'partial' ? 'is-partial' : displayedPendingQuantity ? 'is-partial' : 'is-success'}`}>
+          <div className={`waybill-status-result ${fulfillmentState.kind === 'shipped' ? 'is-success' : 'is-partial'}`}>
             <span className="waybill-status-icon"><FileExcelOutlined /></span>
-            <div><small>实际发货与核销</small><b>{fulfillmentQuery.data?.status === 'shipped' && fulfillmentQuery.data.shipment_status === 'partial' ? '核销已完成 · 部分发货' : displayedPendingQuantity ? '部分已发货' : '全部已发货'}</b></div>
+            <div><small>实际发货与核销</small><b>{fulfillmentState.label}</b></div>
           </div>
-          <div className="waybill-status-metric"><span>计划总数</span><b>{batch.expected_quantity.toLocaleString()}</b><small>份 · 核销基准</small></div>
-          <div className="waybill-status-metric"><span>实际发出</span><b>{(fulfillmentQuery.data?.actual_shipped_quantity ?? batch.matched_quantity).toLocaleString()}</b><small>份</small></div>
+          <div className="waybill-status-metric"><span>核销基准</span><b>{expectedQuantity.toLocaleString()}</b><small>份</small></div>
+          <div className="waybill-status-metric"><span>实际发出</span><b>{fulfillmentQuery.data?.actual_shipped_quantity.toLocaleString() ?? '—'}</b><small>份</small></div>
           <div className="waybill-status-metric"><span>无需发货</span><b>{noShipmentQuantity.toLocaleString()}</b><small>份</small></div>
           <div className="waybill-status-metric is-success"><span>转库留存</span><b>{warehouseStockInQuantity.toLocaleString()}</b><small>份 · 库存入库</small></div>
           <div className="waybill-status-metric is-warning"><span>待每月两次合寄</span><b>{twiceMonthlyDeferredQuantity.toLocaleString()}</b><small>份 · 延期待寄</small></div>
@@ -1454,10 +1427,9 @@ export default function WaybillImportWorkbench() {
         value={adjustmentDetailId}
         placeholder={adjustmentType === 'warehouse_stock_in' ? '选择马飞—库房留存明细' : '选择这笔无需发货对应的收件明细'}
         options={details.filter((detail) => (
-          detail.source_type !== 'complaint_makeup'
-          && (adjustmentType === 'warehouse_stock_in'
+          adjustmentType === 'warehouse_stock_in'
             ? detail.name.trim() === '马飞' && detail.channel.trim() === '库房留存'
-            : !(detail.name.trim() === '马飞' && detail.channel.trim() === '库房留存'))
+            : !(detail.name.trim() === '马飞' && detail.channel.trim() === '库房留存')
         )).map((detail) => ({
           value: detail.id,
           label: detailLabel(detail),
@@ -1509,7 +1481,7 @@ export default function WaybillImportWorkbench() {
         optionFilterProp="label"
         value={adjustmentDetailId}
         placeholder="按姓名、电话或地址搜索本期发货明细"
-        options={details.filter((detail) => detail.source_type !== 'complaint_makeup').map((detail) => ({
+        options={details.map((detail) => ({
           value: detail.id,
           label: detailLabel(detail),
         }))}

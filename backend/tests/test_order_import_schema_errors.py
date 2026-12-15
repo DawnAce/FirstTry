@@ -19,7 +19,7 @@ from test_order_sources import db, workbook
 def client(db):
     app = FastAPI()
     app.include_router(order_import.router)
-    user = SimpleNamespace(id=1)
+    user = SimpleNamespace(id=1, role="admin")
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[require_admin] = lambda: user

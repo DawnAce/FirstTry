@@ -4,7 +4,10 @@ import type { PeriodRow } from '../api/logisticsOverview';
 import LogisticsIssues from './LogisticsIssues';
 
 const state = vi.hoisted(() => ({ rows: [] as PeriodRow[], isLoading: false, isError: false, canMutate: true }));
-vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ isAdmin: state.canMutate, canMutate: state.canMutate }) }));
+vi.mock('../contexts/AuthContext', async () => {
+  const { capabilitiesForRole } = await import('../permissions');
+  return { useAuth: () => capabilitiesForRole(state.canMutate ? 'admin' : 'operator') };
+});
 vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn() }));
 vi.mock('@tanstack/react-query', () => ({
   useQuery: () => ({ data: state.isLoading ? undefined : { rows: state.rows }, isLoading: state.isLoading, isError: state.isError, refetch: vi.fn() }),
@@ -84,6 +87,10 @@ describe('LogisticsIssues published period view', () => {
     expect(html).toContain('第 2671 期');
     expect(html).toContain('查看发货');
     expect(html).not.toContain('上传运单');
+    expect(html).not.toContain('打包导出报数和发货明细');
+    expect(renderToStaticMarkup(<LogisticsIssues mode="plan" />)).not.toContain('打包导出报数和发货明细');
+    state.canMutate = true;
+    expect(renderToStaticMarkup(<LogisticsIssues mode="actual" />)).toContain('打包导出报数和发货明细');
   });
 
   it('handles an empty response without inventing a year', () => {

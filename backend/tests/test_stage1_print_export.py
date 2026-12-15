@@ -1,5 +1,5 @@
 """阶段一：以合成刊期、报数及中通资料验证事务和导出差异。"""
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 from zipfile import ZipFile
 
@@ -16,6 +16,8 @@ from app.api.reports import confirm_report
 from app.auth import get_current_user
 from app.database import Base, get_db
 from app.main import app
+from app.services.overview_service import build_overview
+from app.services.shipping_waybill_service import fulfillment_summary
 from app.models import (
     Issue, IssueAuditSnapshot, IssueStatus, OperationLog, Order, OrderEntryMethod, OrderStatus,
     PublicationSchedule, ReportEntry, ReportItemTemplate, ShippingDetail,
@@ -207,3 +209,56 @@ def test_confirm_export_excel_share_valid_plan_and_keep_makeup_separate(env):
     assert client.get(f'{export_url}/all').status_code == 403
     user.role = UserRole.admin
     assert db.query(IssueAuditSnapshot).count() == 4
+
+
+def test_plan_totals_match_across_detail_overview_fulfillment_and_confirm(env):
+    client, db, _ = env
+    issue = _draft(db)
+    issue.publish_date = date(2025, 8, 4)
+    db.add(PublicationSchedule(year=2025, issue_number=issue.issue_number, publish_date=issue.publish_date))
+    void = Order(status=OrderStatus.void, payer_name='合成作废订单', order_date=date(2025, 8, 1),
+                 entry_method=OrderEntryMethod.manual)
+    db.add(void)
+    db.flush()
+    for fields in (
+        dict(name='留存', quantity=2, channel='库房留存'),
+        dict(name='正常', quantity=4),
+        dict(name='停发', quantity=1),
+        dict(name='孤立', quantity=7, sync_status=ShippingDetailSyncStatus.orphaned),
+        dict(name='作废未寄', quantity=9, order_id=void.id),
+        dict(name='作废前实寄', quantity=2, order_id=void.id, shipped_at=datetime(2025, 8, 4), shipped_quantity=1),
+        dict(name='补发单列', quantity=3, source_type=ShippingDetailSourceType.complaint_makeup),
+    ):
+        db.add(ShippingDetail(**({'issue_number': issue.issue_number, 'sheet_name': '合成', 'channel': '合成'} | fields)))
+    db.commit()
+    stopped = db.query(ShippingDetail).filter_by(name='停发').one()
+    assert client.put(f'/api/shipping-details/{stopped.id}', json={'status': '停发'}).status_code == 200
+    report_url = f'/api/issues/{issue.id}/report'
+    assert client.post(f'{report_url}/confirm').json()['zt_shipping_total'] == 7
+    report = client.get(report_url).json()
+    assert report['shipping_check']['shipping_total'] == 7
+    assert report['shipping_check']['is_match']
+    assert report['confirmation_summary']['current_shipping_total'] == 6
+    assert not report['confirmation_summary']['has_shipping_drift']
+    assert report['confirmation_summary']['plan_is_reconciled']
+    details = client.get('/api/shipping-details', params={'issue_number': issue.issue_number}).json()
+    assert len(details) == 7
+    assert {row['name'] for row in details if row['in_shipping_plan']} == {'留存', '正常', '停发'}
+    overview = build_overview(db, scope='periods', year=2025).rows[0]
+    summary = fulfillment_summary(db, issue.id)
+    assert overview.detail_count == 3
+    assert overview.shipping_total == summary.planned_quantity == 7
+    assert overview.actual_shipped_total == summary.actual_shipped_quantity == 1
+    assert overview.handled_total == summary.handled_quantity == 2
+    assert overview.pending_quantity == summary.pending_quantity == 5
+    assert summary.pending_detail_count == 2
+    assert client.get(f'/api/issues/{issue.id}/export/shipping').status_code == 200
+
+    # 计划超额一份时，不能用恰好一份的停发来抵消超额。
+    db.query(ShippingDetail).filter_by(name='正常').one().quantity += 1
+    db.commit()
+    changed = client.get(report_url).json()
+    assert changed['shipping_check']['delta'] == -1
+    assert changed['confirmation_summary']['plan_unexplained_delta'] == 1
+    assert not changed['confirmation_summary']['plan_is_reconciled']
+    assert client.get(f'/api/issues/{issue.id}/export/shipping').status_code == 409

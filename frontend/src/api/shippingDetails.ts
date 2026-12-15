@@ -65,6 +65,7 @@ export function getMakeupFreightReconciliation(params?: MakeupFreightReconciliat
 export interface ShippingDetail {
   id: number;
   issue_number: number;
+  in_shipping_plan?: boolean;
   sheet_name: string;
   channel: string;
   sub_channel: string | null;
@@ -277,6 +278,16 @@ export interface ShippingPlanImportCommitResult {
 
 export const getShippingDetails= (params?: Record<string, any>): Promise<AxiosResponse<ShippingDetail[]>> =>
   api.get<ShippingDetail[]>('/shipping-details', { params });
+
+export async function getIssueShippingDetails(issueNumber: number): Promise<ShippingDetail[]> {
+  const limit = 5000;
+  const details: ShippingDetail[] = [];
+  while (true) {
+    const { data } = await getShippingDetails({ issue_number: issueNumber, skip: details.length, limit });
+    details.push(...data);
+    if (data.length < limit) return details;
+  }
+}
 
 export const createShippingDetail = (data: ShippingDetailCreate): Promise<AxiosResponse<ShippingDetail>> =>
   api.post<ShippingDetail>('/shipping-details', data);

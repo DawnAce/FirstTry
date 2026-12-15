@@ -1,7 +1,7 @@
 import enum
 
 from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, Enum as SAEnum, ForeignKey, Index, Integer, String, Text, false
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import query_expression, relationship
 from sqlalchemy.sql import func
 from app.database import Base
 
@@ -38,6 +38,8 @@ class ShippingDetailSyncStatus(str, enum.Enum):
 class ShippingDetail(Base):
     __tablename__ = "shipping_details"
 
+    # 列表查询按最新订单状态计算，不持久化判定结果。
+    in_shipping_plan = query_expression()
     id = Column(Integer, primary_key=True, autoincrement=True)
     issue_number = Column(Integer, nullable=False, index=True)
     sheet_name = Column(String(50), nullable=False)
@@ -67,11 +69,11 @@ class ShippingDetail(Base):
     period_count = Column(Integer)
     confirmation = Column(String(50))
     company = Column(String(100), nullable=True, index=True)
-    shipped_at = Column(DateTime, nullable=True)
+    shipped_at = Column(DateTime, nullable=True, index=True)
     # 实发份数（标已发时默认 = 计划 quantity，可改成部分发）；运单号（可空，有则填）。
     # 「已发」标记 = shipped_at 非空。应发(Σquantity) − 已发(Σshipped_quantity) = 缺口。
     shipped_quantity = Column(Integer, nullable=True)
-    tracking_no = Column(String(64), nullable=True)
+    tracking_no = Column(String(64), nullable=True, index=True)
     # 运单核销要求。数据质量状态仍由 ``status`` 表达，二者不可混用。
     shipping_requirement = Column(
         String(32), nullable=False, default="tracking_required", server_default="tracking_required", index=True
@@ -159,7 +161,7 @@ class ShippingDetail(Base):
             return package_quantity
         if self.shipped_at is not None:
             return self.shipped_quantity if self.shipped_quantity is not None else (self.quantity or 0)
-        return 0
+        return max(self.shipped_quantity or 0, 0)
 
     @property
     def is_mafei_warehouse_retention(self) -> bool:

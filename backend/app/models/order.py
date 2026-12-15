@@ -1,4 +1,5 @@
 import enum
+from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
@@ -13,8 +14,12 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
+    or_,
 )
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql import func
 
 from app.database import Base
@@ -70,10 +75,19 @@ class OrderCommercialStatus(str, enum.Enum):
     cancelled = "cancelled"                # 已取消 / 已关闭
 
 
+def _default_entity(context) -> str | None:
+    from app.services.financial_entity_service import order_entity
+
+    values = context.get_current_parameters()
+    return order_entity(values.get("source_platform"), values.get("source_store"), values.get("payment_method"))
+
+
 class Order(Base):
     __tablename__ = "orders"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    entity_code = Column(String(16), ForeignKey("financial_entities.code"), nullable=True, default=_default_entity)
+    entity_confirmed = Column(Boolean, nullable=False, default=False, server_default="0")
     order_code = Column(String(64), nullable=True, index=True)
     external_order_no = Column(String(128), nullable=True, index=True)
     order_date = Column(Date, nullable=False)
@@ -92,7 +106,7 @@ class Order(Base):
     # 原价 / pre-discount list price (from the CBJ 原价 column). NULL for manual or
     # legacy orders that never captured it. Discount depth = original_amount − paid.
     original_amount = Column(Numeric(10, 2), nullable=True)
-    # 已退款累计金额（冗余 SUM(refunds.amount)，便于筛选/净额统计）。
+    # 已退款累计金额包含原始流水与逐笔作废、更正差额。
     # 商业状态：0 → 不变；0<refunded<paid → partial_refund；>=paid → refunded。
     refunded_amount = Column(
         Numeric(10, 2), default=0, server_default="0", nullable=False
@@ -111,6 +125,23 @@ class Order(Base):
     # Commercial status (e-commerce orders): our curated value + the raw platform
     # string for reference. NULL for manual orders.
     commercial_status = Column(SAEnum(OrderCommercialStatus), nullable=True)
+
+    @hybrid_property
+    def outstanding_amount(self) -> Decimal:
+        """终态停止追款。部分退款同时减少应收净额和实收净额。"""
+        if self.status == OrderStatus.void or self.commercial_status in (
+            OrderCommercialStatus.refunded, OrderCommercialStatus.cancelled,
+        ):
+            return Decimal("0.00")
+        return max(Decimal(str(self.total_amount or 0)) - Decimal(str(self.paid_amount or 0)), Decimal("0.00"))
+
+    @outstanding_amount.expression
+    def outstanding_amount(cls) -> ColumnElement[Decimal]:
+        closed = or_(cls.status == OrderStatus.void, cls.commercial_status.in_(
+            [OrderCommercialStatus.refunded, OrderCommercialStatus.cancelled],
+        ))
+        return case((closed, 0), (cls.total_amount > cls.paid_amount, cls.total_amount - cls.paid_amount), else_=0)
+
     source_status_raw = Column(String(64), nullable=True)
     # Historical-archive import marker (mode == "historical"): the order is补录 for
     # records and is NOT auto-synced to shipping. It is NOT hard-excluded, though —

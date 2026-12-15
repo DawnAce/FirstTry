@@ -7,12 +7,17 @@ import OrderEditor from './OrderEditor';
 import { extractFormValidation } from './OrderEditor.validation';
 
 const editor = vi.hoisted(() => ({
+  role: 'admin',
   status: 'active' as OrderStatus,
   save: undefined as (() => Promise<void>) | undefined,
   values: {} as Record<string, unknown>,
   updateOrder: vi.fn(),
   invalidateQueries: vi.fn(),
 }));
+vi.mock('../contexts/AuthContext', async () => {
+  const { capabilitiesForRole } = await import('../permissions');
+  return { useAuth: () => capabilitiesForRole(editor.role) };
+});
 vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn(), useParams: () => ({ id: '21' }) }));
 vi.mock('@tanstack/react-query', () => ({
   useQueryClient: () => ({ invalidateQueries: editor.invalidateQueries }),
@@ -64,6 +69,7 @@ describe('extractFormValidation', () => {
 
 describe('已付金额编辑权限', () => {
   beforeEach(() => {
+    editor.role = 'admin';
     editor.status = 'active';
     editor.save = undefined;
     editor.values = {
@@ -88,12 +94,24 @@ describe('已付金额编辑权限', () => {
     expect(editor.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['logistics-overview'] });
   });
 
-  it('草稿仍允许随订单保存已付金额', async () => {
+  it('管理员可随草稿保存已付金额', async () => {
     editor.status = 'draft';
     const html = renderToStaticMarkup(createElement(OrderEditor));
     expect(html).not.toContain('生效订单请通过详情页「记收款 / 记退款」流水调整');
     expect(editor.save).toBeTypeOf('function');
     await editor.save?.();
     expect(editor.updateOrder).toHaveBeenCalledExactlyOnceWith(21, expect.objectContaining({ paid_amount: 999 }));
+  });
+
+  it.each(['active', 'draft'] as const)('操作员编辑 %s 订单仅显示已付金额，忽略表单残留金额', async status => {
+    editor.role = 'operator';
+    editor.status = status;
+    const html = renderToStaticMarkup(createElement(OrderEditor));
+    expect(html.match(/<input[^>]*id="order-paid-amount"[^>]*>/)?.[0]).toMatch(/readonly/i);
+    expect(html).toContain('¥1,250.00');
+    expect(html).toContain('收退款由管理员登记');
+    await editor.save?.();
+    expect(editor.updateOrder).toHaveBeenCalledExactlyOnceWith(21, expect.objectContaining({ notes: '测试备注' }));
+    expect(editor.updateOrder.mock.calls[0][1]).not.toHaveProperty('paid_amount');
   });
 });

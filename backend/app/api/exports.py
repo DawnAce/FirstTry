@@ -6,13 +6,14 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Issue, IssueAuditSnapshot, IssueStatus, ShippingDetail, User, UserRole
-from app.auth import get_current_user
+from app.auth import get_current_user, require_admin
 from app.services.issue_service import compute_zt_report_totals
 from app.services.operation_log_service import record_operation
 from app.services.excel_service import (
     export_report_excel, export_shipping_excel,
-    get_report_filename, get_shipping_filename, shipping_plan_rows, shipping_plan_total,
+    get_report_filename, get_shipping_filename,
 )
+from app.services.shipping_plan import shipping_plan_rows, shipping_plan_total
 
 router = APIRouter(prefix="/api/issues/{issue_id}/export", tags=["export"])
 
@@ -39,11 +40,6 @@ def _get_export_ready_issue(
     return issue, report_total, shipping_total, plan_rows
 
 
-def _require_shipping_export_permission(user: User) -> None:
-    if user.role == UserRole.viewer:
-        raise HTTPException(status_code=403, detail="只读账号不能导出包含收件信息的发货原件")
-
-
 def _persist_export_snapshot(
     issue: Issue,
     snapshot_type: str,
@@ -64,8 +60,8 @@ def _persist_export_snapshot(
 
 
 def _should_audit_export(user: User) -> bool:
-    """Viewer downloads must not change logs or audit snapshots."""
-    return user.role.value != "viewer"
+    """只读下载印数表不新增操作日志或快照。"""
+    return user.role == UserRole.admin
 
 
 @router.get("/report")
@@ -94,9 +90,8 @@ def export_report(issue_id: int, db: Session = Depends(get_db), user: User = Dep
 
 
 @router.get("/shipping")
-def export_shipping(issue_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """下载经对账的中通发货原件，只允许非只读账号。"""
-    _require_shipping_export_permission(user)
+def export_shipping(issue_id: int, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    """管理员下载经对账的中通发货原件。"""
     issue, report_total, shipping_total, plan_rows = _get_export_ready_issue(db, issue_id, include_shipping=True)
 
     output = export_shipping_excel(issue_id, db, plan_rows=plan_rows)
@@ -121,9 +116,8 @@ def export_shipping(issue_id: int, db: Session = Depends(get_db), user: User = D
 
 
 @router.get("/all")
-def export_all(issue_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """下载报数和发货原件，沿用同一发货门禁和权限。"""
-    _require_shipping_export_permission(user)
+def export_all(issue_id: int, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    """管理员打包下载报数和发货原件，沿用同一发货门禁。"""
     issue, report_total, shipping_total, plan_rows = _get_export_ready_issue(db, issue_id, include_shipping=True)
 
     report_bytes = export_report_excel(issue_id, db)
