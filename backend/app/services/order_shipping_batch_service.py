@@ -34,7 +34,7 @@ from app.models import (
     ShippingDetailSourceType,
     User,
 )
-from app.models.order_item import FulfillmentType, PublicationFormat
+from app.models.order_item import FulfillmentType, Publication, PublicationFormat
 from app.schemas.order import (
     BatchSyncConflict,
     BatchSyncSummary,
@@ -92,7 +92,7 @@ def _candidate_order_ids_for_issue(db: Session, issue: Issue) -> list[int]:
         .filter(Order.status == OrderStatus.active)
         .filter(Order.is_historical_archive.is_(False))
         .filter(OrderItem.status == OrderItemStatus.active)
-        .filter(OrderItem.publication_format == PublicationFormat.paper)
+        .filter(OrderItem.publication == Publication.cbj, OrderItem.publication_format == PublicationFormat.paper)
         .filter(or_(coverage_clause, single_clause))
         .distinct()
         .order_by(Order.id)
@@ -205,7 +205,7 @@ def _expected_issue_numbers_for_order(db: Session, order: Order) -> set[int]:
     for item in order.items:
         if item.status != OrderItemStatus.active:
             continue
-        if item.publication_format != PublicationFormat.paper:
+        if item.publication != Publication.cbj or item.publication_format != PublicationFormat.paper:
             continue
         if item.fulfillment_type in _SINGLE_ISSUE_TYPES:
             if item.issue_number is not None:

@@ -10,7 +10,7 @@ class OrderSource(Base):
     platform = Column(String(64), nullable=False)
     store = Column(String(128), nullable=False, default="")
     external_order_no = Column(String(128), nullable=False, index=True)
-    kind = Column(String(32), nullable=False)  # subscription / shipping_fee / record
+    kind = Column(String(32), nullable=False)  # subscription / shipping_fee / digital / record
     revision = Column(Integer, nullable=False, default=1)
     lock_version = Column(Integer, nullable=False, default=1)
     order_date = Column(Date, nullable=True, index=True)

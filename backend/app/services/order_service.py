@@ -83,9 +83,11 @@ from app.schemas.order import (
 )
 from app.services.expected_issues_calculator import compute_expected_issues
 from app.cache import invalidate_overview_cache
-from app.services.shipping_plan import shipped_detail_row, valid_shipping_plan_row
+from app.services.shipping_plan import (
+    require_unlinked_shipping, shipped_detail_row, shipping_item_id, valid_shipping_plan_row,
+)
 from app.services.order_code_service import generate_order_code
-from app.services.order_action_service import ActionPayload, locked_order_action
+from app.services.order_action_service import ActionPayload, locked_order_action, shipping_stop
 from app.services.order_event_logger import log_event
 from app.services.financial_entity_service import order_entity, refresh_order_entity, validate_collection
 from app.services.order_pricing_service import build_pricing_preview
@@ -197,7 +199,7 @@ def _update_existing_item(
             outside.append(PublicationSchedule.publish_date > item_data.coverage_end_date)
         linked = db.query(ShippingDetail.id).join(
             PublicationSchedule, PublicationSchedule.issue_number == ShippingDetail.issue_number,
-        ).filter(ShippingDetail.order_item_id == item.id,
+        ).filter(ShippingDetail.order_id == order.id, shipping_item_id() == item.id,
                  ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned)
         if outside and item_data.coverage_start_date and item_data.coverage_end_date:
             linked = linked.filter(or_(*outside))
@@ -1272,6 +1274,23 @@ def update_order_items(
             detail="请求中存在重复的明细 ID",
         )
 
+    orphaned_by_item: dict[int, list[int]] = {}
+    if removed and order.status == OrderStatus.active:
+        stop = shipping_stop(db, order, sorted(removed), data.effective_from_issue, lock=True)
+        if stop.retained_quantity or stop.partial:
+            raise HTTPException(409, "移除范围内已有实寄，请选择尚未发货的后续生效期")
+        if (stop.unshipped or stop.deferrals) and not can_manage_shipping:
+            raise HTTPException(403, "移除范围内已有发货或合寄计划，请由管理员处理")
+        require_unlinked_shipping(db, [row.id for row in stop.unshipped])
+        stop.apply(db, data.effective_from_issue, operator_id)
+        item_for_target = {
+            target.id: item_id for item_id in removed
+            for allocation in existing_items[item_id].allocations for target in allocation.targets
+        }
+        for row in stop.unshipped:
+            removed_id = row.order_item_id or item_for_target[row.fulfillment_target_id]
+            orphaned_by_item.setdefault(removed_id, []).append(row.id)
+
     for item_id, item in existing_items.items():
         if item_id not in submitted_ids:
             item.status = OrderItemStatus.cancelled
@@ -1285,6 +1304,7 @@ def update_order_items(
                 event_type=OrderEventType.item_removed,
                 payload={
                     "item_id": item_id,
+                    "orphaned_shipping_ids": orphaned_by_item.get(item_id, []),
                     "effective_from_issue": data.effective_from_issue,
                     "change_reason": data.change_reason,
                 },
@@ -1386,9 +1406,7 @@ def compute_fulfillment_progress(
     else:
         linked = db.query(ShippingDetail).filter(
             ShippingDetail.order_id == order_item.order_id,
-            ShippingDetail.order_item_id == order_item.id,
-            # Complaint makeup rows deliberately have no order-item link; the
-            # explicit item FK guard also keeps them out if legacy data is repaired.
+            shipping_item_id() == order_item.id,
             ShippingDetail.complaint_makeup_item_id.is_(None),
         )
         synced_count = linked.filter(valid_shipping_plan_row()).count()
@@ -1507,7 +1525,7 @@ def _build_order_list_context(db: Session, orders: list[Order]) -> _OrderListCon
     if zto_item_ids:
         rows = (
             db.query(
-                ShippingDetail.order_item_id,
+                OrderItem.id,
                 func.sum(case((valid_shipping_plan_row(), 1), else_=0)),
                 func.coalesce(
                     func.sum(
@@ -1516,12 +1534,15 @@ def _build_order_list_context(db: Session, orders: list[Order]) -> _OrderListCon
                     0,
                 ),
             )
+            .select_from(ShippingDetail)
+            .join(OrderItem, OrderItem.id == shipping_item_id())
             .filter(
-                ShippingDetail.order_item_id.in_(zto_item_ids),
+                OrderItem.id.in_(zto_item_ids),
+                ShippingDetail.order_id == OrderItem.order_id,
                 ShippingDetail.complaint_makeup_item_id.is_(None),
                 ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
             )
-            .group_by(ShippingDetail.order_item_id)
+            .group_by(OrderItem.id)
             .all()
         )
         shipping_counts = {

@@ -564,7 +564,7 @@ OCR 使用 `pypdfium2` 将 PDF 页面以 3 倍比例渲染，再交给本地 `ra
 - **份数 / 单价语义**：`order_items.total_quantity` 与 `fulfillment_targets.quantity` 均指**每期**份数（与覆盖期长度无关）；`order_items.unit_price` 在订阅场景下是单订户在整个覆盖期内的订阅费，单期/零售场景下是每份零售价；`subtotal = total_quantity × unit_price`，公式与期数无关。每期实际印数 = total_quantity × `expected_issues_at_creation`（在详情页进度卡里展示）
 - **订阅定价字段（V1.2A）**：`order_items` 现持久化 `subscription_term`（`half_year` / `one_year` / `custom`）、`delivery_method`（`post_office` / `zto_mf`）与 `term_start_month`（`YYYY-MM`）。这些字段用于保存订阅报价与起订月元数据；覆盖范围的履约权威字段仍然是 `coverage_start_date / coverage_end_date`，因此 2 年等非标周期依旧通过实际日期区间表达。
 - **单期期次标识 `order_items.issue_label`（迁移 `b8e3a1c5d7f0`，`String(32)`、加索引）**：为没有「期号」的刊物（主要是商学院月刊）记录归一化的单期身份，格式 `YYYY-MM` / `YYYY-MM~MM`（合刊）。年月归属于「期」这一层（即本字段），**不写进任何商品名**。中国经营报单期继续使用 `issue_number`（期号），商学院月刊使用 `issue_label`。归一化辅助函数：`app/services/issue_label.py` 的 `normalize_business_school_issue_label()`。本字段也是 §4.15「按期统计」的聚合维度。
-- **原价列 `orders.original_amount`（迁移 `c4f1a9e2b6d3`，`Numeric(10,2)`、可空）**：CBJ 导出的「原价」（折前标价）列原先解析后被丢弃（导入器只写 `total_amount=实付`），现予以持久化；`total_amount` 仍追踪实付。该列支撑 §4.15「按活动统计」的折扣计算：`原价合计 = SUM(COALESCE(original_amount, paid))`，`折扣额 = 原价合计 − 实收`（未捕获原价的订单按「无折扣」计）。
+- **原价列 `orders.original_amount`（迁移 `c4f1a9e2b6d3`，`Numeric(10,2)`、可空）**：CBJ 导出的「原价」（折前标价）列原先解析后被丢弃（导入器只写 `total_amount=实付`），现予以持久化；`total_amount` 仍追踪实付。该列支撑 §4.15「按活动统计」的折扣计算：`原价合计 = SUM(COALESCE(original_amount, paid_amount))`，`折扣额 = 原价合计 − 退款前付款合计`（未捕获原价的订单按「无折扣」计）。
 - 所有金额字段使用 `DECIMAL(10, 2)`（最大 9999 9999.99 元）；前端 TS 用 `string` 传输，避免 JS 浮点损失
 - `OrderEditor.tsx` 在 `validateFields()` 失败时通过 `extractFormValidation()` 保留 Ant Design 返回的字段路径和具体错误；单项错误直接 toast，多项错误沿用汇总弹窗，并滚动 / 聚焦第一处错误。`items` 是列表字段，使用 `#order-items-section` 定位到订单明细卡片。
 - `OrderDetail.tsx` 的下方信息区统一为 7 个标签页：订单内容、履约方案、履约档案、收款记录、关联快递、关联邮局、事件流。标签使用图标和数量徽标；订单内容中的履约目标只展示当前有效投递信息与服务记录数量摘要，不再重复放置变更查看/修改入口；履约档案集中展示当前投递快照、地址变更前后对比、投诉记录和唯一的收件信息修改入口。履约方案继续使用版本工单卡片，投递方式与目标份数使用响应式横向配置条，其中展示口径使用服务端实际投递段：未确认转投的邮局商品按邮局，显式转投后的目标按渠道和生效边界展示；原 `order_items.delivery_method` 留作商业产品属性。收款、邮局关联和事件流分别使用摘要流水卡、投递工单卡与纵向时间线。事件流通过字段映射输出中文业务摘要，不向业务页面暴露 `payload_json` 原始 JSON，并合并订单事件、邮局工单及工单处理事件。实际投递段包含中通的订单可进入快递同步；纯邮局仍展示“不适用”空状态。
@@ -611,7 +611,7 @@ OCR 使用 `pypdfium2` 将 PDF 页面以 3 倍比例渲染，再交给本地 `ra
 | `publication`（可空，套餐为 NULL）/ `publication_format` / `fulfillment_type` / `subscription_term` / `delivery_method` / `billing_type` | 与 `order_items` 快照字段一一对应，解析时直接拷贝 |
 | `coverage_rule`（`term_from_month` / `latest_issue` / `explicit` / `custom`）/ `coverage_start_date` / `coverage_end_date` | 覆盖期算法；起投时间由导入批次提供，不写死在商品上。**注**：后端枚举保留 `explicit`（固定日期），但因其无日期输入、导入端从不读取、选中会 422，**PR#43 已从商品表单「覆盖期算法」下拉移除该选项**（仅 UI 不可选，枚举与逻辑不动） |
 | `list_price` | 仅参考/差异提示——实际记录订单行的**实付价** |
-| `is_bundle` / `components`（JSON） | 套餐拆分：固定价腿 + 一个 `remainder` 腿（中国经营报固定 240、商学院拿余额）；每腿可带 `delivery_method` 逐刊设投递（缺省回落套餐顶层 `delivery_method`）|
+| `is_bundle` / `components`（JSON） | 套餐每个固定价组件取 `fixed_price × quantity`，一个 `remainder` 组件取实付余额。可用 `delivery_method` 逐刊设投递，缺省回落套餐顶层 `delivery_method`。|
 | `active` / `notes` / 时间戳 | |
 
 商品别名追加接口 `POST /api/products/{id}/aliases` 接收 `{alias}`，由 `product_catalog_service.append_product_alias` 处理。沿用商品管理写权限；按 ID 顺序锁定启用商品及目标商品，流式检查与识别器一致的去空白名称/别名冲突，再追加到最新别名数组。重复请求幂等，目标停用或跨商品精确名称冲突返回 409；不接受价格等额外字段，不修改订单或新增商品。前端 `LinkProductAliasModal` 展示目标履约属性与参考价，确认后刷新商品缓存及导入预览；商品价格仍由现有导入器按实付记录。无 schema 变更。
@@ -637,7 +637,9 @@ OCR 使用 `pypdfium2` 将 PDF 页面以 3 倍比例渲染，再交给本地 `ra
 
 **关键不变量与业务规则**：
 - 定价取**实付金额**（促销价如 199/576/10），`list_price` 只用于差异提示。
-- 套餐：中国经营报固定 ¥240，商学院 = 实付 − 固定；余额为负或分摊合计不符时生成金额核对事项，修正为合法分摊后才能导入。**每组件可设自己的投递**（如中国经营报=邮局、商学院=中通）——组件 `delivery_method` 未设则回落套餐顶层。
+- 双刊套餐默认中国经营报每套 240 元，商学院取该商品行实付余额。余额为负或分摊合计不符时生成金额核对事项，修正为合法分摊后才能导入。两刊分别按组件配置投递（如中国经营报走邮局、商学院走中通）。
+- CBJ 先排除论坛门票等忽略商品和运费行，再判断是否仅购买了电子刊。付费电子刊可同单包含赠刊，原件保留整单实付和所有原始行。此类交易使用 `decision=retain` 和 `order_sources.kind=digital`，按原有来源键去重和版本校验。补录日期、状态时将核对记录存入来源审计，原件保留上传值。来源查询的 `pending=true` 排除电子刊，独立运费统计仅计 `shipping_fee`。纸电混购只对纸刊建明细，独立付费电子刊金额计入 `money.excluded`，赠品只记备注。
+- 导入预览和草稿的 `rows[].dual_subscription_splits` 返回每组套餐的 `cbj_index`、`business_school_index`（`items` 零基索引）及 `quantity`。仅同一商品行命中上述全年纸质付费套餐、每套实付 576 元且明细总额可核清时提供。前端按套数填入 240＋336 或 192＋384，使用原 `kind=amount` 核对接口提交金额、依据和草稿版本。`free_gift` 的标价保留在来源原件，订单明细的单价和小计为零。金额列表按明细顺序跳过赠品，兼容旧列表中的零元占位，非零占位返回 422。活动追加赠品在核对金额后生成。
 - 运费补拍行只计入订单总额、不建明细；商品原文或同单运费与投递配置冲突时生成逐明细 `delivery` review；确认最终方式后重算订期，原生中通不误报。
 - 起投时间**人为按批设定**（非写死 15 号）：付款晚于截止日 → 顺延一个月；每单可在预览/订单页改。
 - 状态映射：认得的映到干净枚举，认不得的保留 `None`，由草稿状态核对阻断提交；退款单「收但标记」，绝不静默丢。
@@ -648,7 +650,7 @@ OCR 使用 `pypdfium2` 将 PDF 页面以 3 倍比例渲染，再交给本地 `ra
 
 **新增接口**：`GET/POST/PUT /api/products`、`DELETE /api/products/{id}`（硬删除，返回 204）、`POST /api/products/{id}/deactivate`（软停用）（商品库 CRUD；硬删除安全——`order_items` 是属性快照、不外键引用 `products`）；`POST /api/order-import/preview`（上传 Excel + 批次设置：起投月/截止日 + 活动标签/延长月/赠品刊物+说明）、`POST /api/order-import/commit`（session_id）；`GET /api/orders?campaign=…`（按活动筛）。前端页：`/products`（商品管理，从「营销与交易」门户进入）、`/orders/import`（电商导入，近期 / 历史归档两种模式，含待确认汇总快速新增 + 活动赠品设置）。
 
-**导入分类判定**：`decision` 与 `commercial_status` 分离。`build_import_preview` 先按状态、同平台/店铺范围业务订单、日期和商品得到建单中间结果；`preview_import` 再优先比较已有来源（`source_update`/`duplicate`），仅将纯运费、旧业务订单补原件转为 `retain`，新退款/部分退款订单的商品或日期校验失败保持 `unresolved`，保留原始失败原因和 `unresolved_product`。API 保持六种互斥动作和现有返回结构，页面将 `import` / `retain` 的计数与记录合并为“可导入”，只显示五类结果；`skip_status` 包含状态排除和整单忽略商品，但来源阶段可改变它。警告不自动转 `unresolved`。确认原子写入订单和来源，来源更新须显式确认；`skipped_duplicates` 仅统计确认阶段新增发现的业务订单重复，不含预览重复，`retained_sources` 也不包含来源更新。完整边界见 [order-import-decision-rules.md](order-import-decision-rules.md)。待确认不提前写入来源，补齐后再次上传可正常建单；本次修改分类分支与页面展示，不改变数据库或已有来源记录。
+**导入分类判定**：`decision` 与 `commercial_status` 分离。`build_import_preview` 先按状态、同平台/店铺范围业务订单、日期和商品得到建单中间结果；`preview_import` 再优先比较已有来源（`source_update`/`duplicate`），将纯运费、旧业务订单补原件和 CBJ 单独购买的电子刊归为 `retain`，新退款/部分退款订单的商品或日期校验失败保持 `unresolved`，保留原始失败原因和 `unresolved_product`。API 保持六种互斥动作和现有返回结构，页面将 `import` / `retain` 的计数与记录合并为“可导入”，只显示五类结果；`skip_status` 包含状态排除和整单忽略商品，但来源阶段可改变它。警告不自动转 `unresolved`。确认原子写入订单和来源，来源更新须显式确认；`skipped_duplicates` 仅统计确认阶段新增发现的业务订单重复，不含预览重复，`retained_sources` 也不包含来源更新。完整边界见 [order-import-decision-rules.md](order-import-decision-rules.md)。待确认不提前写入来源，补齐后再次上传可正常建单；本次修改分类分支与页面展示，不改变数据库或已有来源记录。
 
 迁移（均已应用到生产）：
 - `b4d6f8a1c3e5`：补 `ordereventtype` 枚举遗漏的 `item_added/removed/modified`（修复 V1.2 在严格模式 MySQL 上的潜在崩溃）
@@ -676,6 +678,8 @@ OCR 使用 `pypdfium2` 将 PDF 页面以 3 倍比例渲染，再交给本地 `ra
 **起投月与批次范围**：投递明细同时传入 `year/month` 时，按 `year` 及 `coverage_start_date ∈ [当月1日, 次月1日)` 筛选未归档记录；批次投递单位接口则严格限定 `subscription_batch_id = batch_id AND is_archived = false`。`subscription_batch_id IS NULL` 的历史记录即使起投月份相同也不会进入批次窗口。一次性按月数据维护应先复核两类记录及原单位分布，保存后核对目标范围、实际变更数和非投递单位业务字段；审计保留记录标识、原单位、新单位与操作人。维护结果保存在业务数据库，部署代码或应用迁移不会重放这类调整。
 
 订报文件采用“全部内存构建 → 全部落盘 → 单事务切换当前产物”流程；构建、落盘或数据库提交任一步失败时，上一套完整产物继续保持当前状态，本轮已写的半成品文件会清理，并单独记录一条失败生成任务。
+
+生成前和锁定批次切换产物时，`check_postal_export` 按批次内姓名和电话复用重传保护规则，逐条核对有效版本是否仍包含已截断、已归档或顶替中的台账。原读者确认收完且覆盖至年底时可继续交付。生成和当前产物下载遇到冲突或版本已变更返回 HTTP 409，下载端解析 Blob 中的核对提示。保留历史产物的下载权限及原件。
 
 `subscription_batches.unit_price` 表示“每份完整订期单价”：显式配置时，版本金额、明细 Excel 公式和邮局汇总表统一使用 `份数 × unit_price`；未配置时才回退为 `份数 × (13−起始月) × 20`。
 
@@ -1844,13 +1848,13 @@ MySQL 对 `SUM(shipping_details.quantity)` 返回的 `Decimal` 会在报数读�
 | `PUT` | `/api/orders/{id}` | 更新字段，active 状态下仅允许 `ACTIVE_EDITABLE_FIELDS` 白名单，否则 422 |
 | `PUT` | `/api/orders/{id}/items` | 批量编辑 active 订单明细；带 `id` 的明细原地更新，targets 变化时按 `effective_from_issue` 切出新 allocation 版本；无 `id` 的明细新增；缺失的 active 明细标记为 `cancelled` |
 | `POST` | `/api/orders/{id}/confirm` | 草稿 → 生效，自动分配 `order_code`、写入 `expected_issues_at_creation` 快照、记录 `confirmed` 事件 |
-| `POST` | `/api/orders/{id}/void` | 作废订单（任何状态都可），body `{ reason }` 必填；同时把该订单已生成的 `order_generated` 发货明细置 `sync_status=orphaned`（停发，避免被中通导出/发货），作废事件 payload 记 `orphaned_shipping_details` 计数 |
-| `POST` | `/api/orders/{id}/refund` | 记一笔退款（全额/部分），body `{ amount, reason?, order_item_id?, stop_from_issue?, refunded_at? }`。累加 `refunded_amount`、推 `commercial_status`（累计≥实付→`refunded`，否则`partial_refund`）、按范围停发已生成发货行（`order_item_id`=退某明细 / `stop_from_issue`=从该期起 / 都不填=纯退钱不动履约 / 全额退=整单停发）、记 `refunded` 事件；超退余额返回 422。**只改 `commercial_status`，不动内部 `OrderStatus`** |
-| `POST` | `/api/orders/{id}/cancel` | 取消订单，body `{ reason }` 必填。标 `commercial_status=cancelled`、把未退实付（实付−已退）记一笔全额退款、停掉全部已生成发货行、记 `cancelled` 事件。已取消再取消返回 409 |
+| `POST` | `/api/orders/{id}/void` | 作废订单，须填原因。保留原收退款流水及实寄历史，停止未寄部分并处理邮局待顶替。重复作废返回 409 |
+| `POST` | `/api/orders/{id}/refund` | 生效单登记退款，超过可退余额返回 422。部分退款可仅退钱，也可指定明细或停发起始期。全退停止整单未寄部分。按实际退款额更新商业状态和发票额度 |
+| `POST` | `/api/orders/{id}/cancel` | 取消生效订单，须填原因。按实收减已退登记剩余退款，停止未寄部分，保留既有实寄记录，登记取消事件。重复取消返回 409 |
 | `POST` | `/api/orders/{id}/payments` | 记一笔收款（到账），body `{ amount, method?, collected_at?, notes?, request_id?, expected_paid_amount? }`。建 `payment_collections` 流水行 + 累加 `paid_amount` + 记 `payment_recorded` 事件。收款是商业事件、不动 `OrderStatus`；允许超付（欠款按 max(0,应收−实付) 展示） |
 | `GET` | `/api/orders/export` | 按与列表相同的筛选/排序导出 .xlsx（无分页，上限 5 万行）。`StreamingResponse` |
 | `POST` | `/api/orders/bulk-confirm` | 批量确认（draft→active），body `{ order_ids }`。逐单独立提交，单个失败(如已激活)收进 `failed`、不中断。返回 `{ succeeded, failed }` |
-| `POST` | `/api/orders/bulk-void` | 批量作废（一个共享理由），body `{ order_ids, reason }`。逐单作废(各自 orphan 发货行)、单个失败收集、不中断。返回 `{ succeeded, failed }` |
+| `POST` | `/api/orders/bulk-void` | 按共享理由逐单执行作废规则，逐单提交，返回 `{ succeeded, failed }` |
 | `GET` | `/api/orders/{order_id}/shipping-sync/preview?issue_number={issue}` | 预览 active 订单在指定期号将创建/更新/跳过/冲突的 `shipping_details` 行，不修改数据 |
 | `POST` | `/api/orders/{order_id}/shipping-sync/apply` | 按 body `{ "issue_number": 2625 }` 写入无冲突的订单目标到 `shipping_details`；有冲突时返回 409 且不产生部分写入 |
 | `GET` | `/api/orders/shipping-sync/issues/{issue_number}/gap-report` | 某期「谁该排却没排」报表（只读）：候选订单(active+非历史归档+覆盖该期)逐单分类为 待排/需更新/冲突/已同步/跳过(带原因)。`IssueGapReport` |
@@ -1928,7 +1932,7 @@ draft ──confirm──> active ──void──> void
 
 两张表均可按**下单日期**区间筛选，且**只统计 active（已确认 / 已导入）订单**——草稿 / 待确认 / 作废一律不计；**商业状态为 `refunded` / `cancelled` 的订单整单排除**（手工单 `commercial_status` 为 NULL → 照常计入）。**按活动统计的实收为净额**：`total_paid = SUM(paid_amount − refunded_amount)`（部分退款按 `refunded_amount` 净额冲减），另出 `total_refunded` 列；折扣仍按 `折前原价 − 毛实付` 算（不被退款污染）。⚠️ **按份数的口径**（按期统计 / 商学院发行量）的退款净额**暂未做**——退款只冲减金额、份数仍按原覆盖期算，待后续。
 
-- **按活动统计**（by campaign）：仅统计**携带 `campaign` 标签**的订单，列为 活动 / 订单数 / 原价合计 / 实收金额 / 折扣（省 ¥X 及百分比）。折扣公式：`原价合计 = SUM(COALESCE(original_amount, paid))`、`折扣额 = 原价合计 − 实收`（未捕获原价的订单按无折扣计）。
+- **按活动统计**（by campaign）：仅统计**携带 `campaign` 标签**的订单，列为 活动 / 订单数 / 原价合计 / 实收金额 / 折扣（省 ¥X 及百分比）。折扣公式：`原价合计 = SUM(COALESCE(original_amount, paid_amount))`、`折扣额 = 原价合计 − 退款前付款合计`（未捕获原价的订单按无折扣计）。
 - **按期统计**（by issue）：仅统计携带 `issue_label` 的单期行（主要是商学院月刊），列为 刊物 / 期次（`issue_label`）/ 销量（份）/ 销售额 / 行数。
 - **按期发行量**（商学院·含订阅）：某期实际发行量 = 单期销量 + 覆盖该期的订阅份数。订阅按 `[coverage_start, coverage_end]` 落到商学院刊历（`bs_issues` 表，迁移 `a3f1c8e2b5d9`）展开成命中各期，**合刊靠 `issue_label` 去重**、每张计 `quantity`；缺覆盖期的订阅计入 `unexpanded_subscriptions` 单独提示；卖出过但不在刊历的期仍列出（`in_calendar=false`）。`summarize_bs_circulation`。
 
@@ -2017,7 +2021,7 @@ draft ──confirm──> active ──void──> void
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/api/invoices/orders` | 订单发票工作台，返回待开票 / 需冲红 / 已开票统计及每单发票记录 |
-| `POST` / `PUT` / `DELETE` | `/api/invoices[/{id}]` | 发票登记、修改、删除；正票支持分次登记，累计上限按应收扣退款计算，终态归零 |
+| `POST` / `PUT` / `DELETE` | `/api/invoices[/{id}]` | 发票登记、修改、删除。在订单锁内按变更后正票合计减冲红绝对额合计校验，净额上限按应收扣退款计算，终态归零。历史票据金额缺失时不自动释放补开额度 |
 | `POST` | `/api/invoices/{id}/attachment` | 可选上传或替换电子发票，支持 PDF / JPG / PNG，最大 20MB |
 | `GET` | `/api/invoices/{id}/attachment` | 鉴权读取电子发票，供页面预览或下载保存 |
 | `DELETE` | `/api/invoices/{id}/attachment` | 只删除电子发票文件，保留开票记录 |
@@ -2404,6 +2408,8 @@ python -m scripts.backup --verify /path/to/offsite-backups/zgjyb_YYYYMMDD_HHMMSS
 
 `GET /{id}/delivery-options?link_id` 读取订期内正式未来刊期。`POST /{id}/delivery-preview` 返回生效日、邮局截止、候选邮局记录及 expected_state；`POST /{id}/delivery` 必须提交状态签名和 postal_confirmed，重新核对来源、目标、刊期及邮局/发货范围后锁定来源和父订单，原子写入。
 
+运费关联、转投预览及确认、撤回和邮局续投共用 `order_delivery_policy.refund_cutoffs`。按整单和明细的最早停发日限制可选刊期。预览签名纳入实际截止日期，恢复邮局时按该日期写入投递段。撤回若会恢复已停发的投递范围则返回 409。
+
 转投在当前 allocation 中保留单目标替换链及前后期号边界，item.delivery_method 保留原商业产品属性。旧 postal 明细可能保留默认 zto 目标值，继续兼容；只有显式转投目标按新渠道决定后续投递。邮局已开始的记录缩短截止，尚未开始且完全落入新中通范围的记录归档，原值留审计且可按条件撤回；恢复邮局时新建后续投递段且不重复计订阅金额。中通发货仍走现有同步流程。
 
 转投、更正及发货同步写入共用父订单锁，写入前使用 MySQL 当前读重新读取目标与版本，避免 REPEATABLE READ 的旧快照覆盖其他操作。CI 的临时 MySQL 包含双事务目标变更测试；该测试在本地或非 CI 数据库环境跳过，不连接用户业务库。
@@ -2447,6 +2453,12 @@ MySQL 启动工具会检查残留的 PID、socket 和 socket lock：拒绝符号
 - 邮局待续投 `/api/postal/renewals/summary`
 
 本机 `local-data/app-control.py` 在 macOS 上会等待子进程的完整命令行可读，核对启动时间、解释器路径与 Uvicorn 参数后登记进程，再检查服务就绪状态。已在运行时再次启动会沿用现有进程。该工具由本机单独维护，Git 忽略整个 `local-data/` 目录。
+
+### 本机订单与财务联动更新（2026-12-16）
+
+本机已启用双刊分摊、退款冲红、邮局续投、中通查重及跨页刷新修复。此次沿用 `e58f3c4d5a01`。在独立目录完成构建，备份原入口并保留旧静态资源，停止应用后原子替换入口，再启动后端。重启会清空内存中的导入预览，正在核对的批次需重新预览。
+
+启动工具已核对数据库版本及应用就绪状态。静态文件与验证构建逐一匹配。登录后只读核对了首页与待续投明细、首页与财务工作台的待开金额，并从订单发票追溯到同笔订单的来源原件、分摊和订期。
 
 ### 订单按刊期起投（2026-09-22）
 
@@ -2503,8 +2515,12 @@ MySQL 启动工具会检查残留的 PID、socket 和 socket lock：拒绝符号
 
 ## 发行系统第二阶段 · 订单、订期与售后（2026-12-14）
 
+- `invalidateOrderDomain` 与 `invalidatePostalChangeDomain` 按 `customerQueryKeys.all` 刷新客户总数、各页搜索结果和新旧收报人详情，并刷新来源交易的综合收款和运费关联候选。订单写入同时刷新经营统计和全局搜索。订单、发票及物流写入刷新工作台最近操作，按期物流变更同步刷新操作记录。客户抽屉只保存姓名和电话，代表地址从当前查询结果读取，查询确认无履约明细时清除旧址及复制按钮。
+- 订单中通同步和批量排发只选 `cbj` 纸刊。`shipping_plan.eligible_shipping_item` 同时约束计划查询和实际发货，历史已取消明细按履约方案截止期识别旧计划。同步、换址、缩短订期与进度统计按 `shipping_plan.shipping_item_id()` 识别同订单的明细，直接关联优先，旧行可从履约目标回溯。同期同目标多条记录或旧版本仍有有效计划时，预览提示冲突。移除明细复用 `order_action_service.shipping_stop` 锁定生效期起的计划和待合寄记录，已实寄或已关联渠道则阻断。`item_removed` 记录作废的发货明细 ID。
 - `GET /api/subscription-reminders` 供登录用户查询，支持 `as_of`、`window=all|0-30|31-60`、`status=outstanding|pending|partial|review|renewed`、`search`、`skip` 和 `limit`。默认北京时间当日。服务先按有效付费订阅或续订明细及首末刊期解析有效目标和换址版本，按姓名、完整电话、刊物和介质匹配独立订单。日期直接衔接或周报有正式连续刊期证据才可抵扣。按目标份数分配后再搜索、筛选及分页。同一份续订只抵扣一次。汇总应用搜索条件，`due_30`、`due_60` 分别为 0–30、31–60 天，`outstanding_30`、`outstanding_60` 为两档累计待跟进数。
 - `GET /api/postal/renewals/summary?target_month=YYYY-MM` 和待续投明细共用 `postal_renewal_service`。生成时锁定来源订单、目标及投递段，重新检查停发上限、已覆盖区间、目标版本和份数。已有投递段会截短拟补的缺口，同月换版金额及旧版台账重叠等情况返回 `needs_link` 与 `review_reason`。下一年度已有换址工单按生效日期承接。两类提醒分别由订单域和邮局域刷新。
+- `postal_overlap_service` 按姓名、联系方式、投递区间、平台和刊物批量筛查无来源号且未绑定的投递记录。续投列表与提交共用 `needs_link`，停止履约操作在 `warnings` 提示并在事件记录 `unlinked_postal_review_ids`。促销延长期疑似匹配的应投份数归 `pending`，正式关联后按原规则计算。订单和台账均保留原来源。
+- `GET /api/postal/deliveries?search=...` 在汇总和分页前按 `delivery_recipients` 解析已应用的工单及续投承接的换址，编号和来源单号独立匹配。
 - 管理员调用 `POST /api/orders/{id}/refund/preview`、`cancel/preview` 或 `void/preview`，请求体与对应正式操作一致。返回 `OrderActionPreview`，含收退款及发票测算、受影响的明细及数量、待顶替记录、补发及责任。提交时携带 `preview_token`，批量作废传按订单 ID 索引的 `preview_tokens`。服务在行锁内重算，数据或内容变化返回 409。旧调用仍可省略校验值，旧中通直调可指定尚未录入年历的未来期号。新界面预览要求停发期可核对。部分实寄的剩余停发量由 `order_stop` 调整核销，发货、包裹与运单写入共用停发检查。
 - `GET /api/orders/{id}/events` 在读取时合并订单及邮局审计、实际寄出、邮局投递段和开票记录。以 `stream_id` 区分来源和包裹分摊，寄出使用实际寄件快照，投递段来自当前台账，开票和冲红来自现存登记。展示订单详情时用 `effective_invoicable_amount` 与 `required_red_reversal_amount` 核对当前额度及剩余差额。中通换址保留版本链，已排未寄的系统明细按生效期重绑，手改、合寄或实寄冲突时阻断。
 - 兼容迁移 `f2a4b6c8d0e3 → 92fa84d6cb31` 逐项检查既有结构。补缺 `issues.page_count`（默认 24）、`report_revisions`、`temp_print_details`，允许休刊行的 `publication_schedule.issue_number` 为空。保留原库唯一键。旧应用也依赖这些表和字段，降级只回退修订号，保留已登记的版数、休刊行、修订和加印历史。

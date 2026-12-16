@@ -14,7 +14,6 @@
 
 import mimetypes
 from contextlib import suppress
-from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -23,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_admin
 from app.database import get_db
-from app.models import Invoice, InvoiceType, Order, User
+from app.models import Invoice, Order, User
 from app.schemas.financial_entity import EntityFilter
 from app.schemas.finance import (
     InvoiceCreate,
@@ -83,48 +82,6 @@ def _audit(
     )
 
 
-def _validate_normal_amount(
-    db: Session,
-    order: Order,
-    amount: Optional[Decimal],
-    *,
-    exclude_invoice_id: Optional[int] = None,
-) -> None:
-    """正票可分次登记，但累计金额不能超过扣减退款后的有效上限。"""
-    if not order.entity_code:
-        raise HTTPException(422, "开票前请管理员在订单详情确认我方主体")
-    if amount is None or amount <= 0:
-        raise HTTPException(status_code=400, detail="开票金额必须大于 0")
-
-    invoiceable = finance_service.invoiceable_amount(order)
-    if invoiceable == 0:
-        raise HTTPException(status_code=400, detail="该订单的可开正票额度为零，不能登记正票")
-
-    query = db.query(Invoice).filter(
-        Invoice.order_id == order.id,
-        Invoice.invoice_type == InvoiceType.normal,
-    )
-    if exclude_invoice_id is not None:
-        query = query.filter(Invoice.id != exclude_invoice_id)
-    # MySQL REPEATABLE READ 中，先前的普通查询可能已固定旧快照。
-    existing = query.populate_existing().with_for_update().all()
-    if any(invoice.amount is None for invoice in existing):
-        raise HTTPException(
-            status_code=400,
-            detail="该订单已有未填写金额的正票，请先删除或补全原记录",
-        )
-
-    already_invoiced = sum((invoice.amount or Decimal("0") for invoice in existing), Decimal("0"))
-    remaining = max(invoiceable - already_invoiced, Decimal("0.00"))
-    if remaining == 0:
-        raise HTTPException(status_code=400, detail="该订单已足额开票，不能继续登记正票")
-    if amount > remaining:
-        raise HTTPException(
-            status_code=400,
-            detail=f"开票金额超过待开金额 ¥{remaining:.2f}",
-        )
-
-
 @router.get("/orders", response_model=InvoiceOrdersOut)
 def invoice_orders(
     entity_code: EntityFilter | None = None,
@@ -146,13 +103,12 @@ def create_invoice(
     db: Session = Depends(get_db, use_cache=False),
     admin: User = Depends(require_admin),
 ) -> Invoice:
-    """当前读复核可开额度，登记正票或红冲，并保存操作审计。"""
+    """按净已开金额复核可开额度，登记正票或红冲，并保存操作审计。"""
     # 锁订单行，避免两个并发请求同时按相同的待开金额通过校验。
     order = db.query(Order).filter(Order.id == data.order_id).populate_existing().with_for_update().first()
     if order is None:
         raise HTTPException(status_code=400, detail=f"订单 {data.order_id} 不存在")
-    if data.invoice_type == InvoiceType.normal:
-        _validate_normal_amount(db, order, data.amount)
+    finance_service.validate_invoice_change(db, order, data.invoice_type, data.amount)
     invoice = Invoice(**data.model_dump(), created_by=admin.id)
     db.add(invoice)
     db.flush()
@@ -169,7 +125,7 @@ def update_invoice(
     db: Session = Depends(get_db, use_cache=False),
     _admin: User = Depends(require_admin),
 ) -> Invoice:
-    """在订单锁内复核本次修改并保留原发票信息。"""
+    """在订单锁内按替换后的净已开金额校验，审计保留原发票信息。"""
     order, invoice = _locked_invoice(db, invoice_id)
     before = _snapshot(invoice)
     updates = data.model_dump(exclude_unset=True)
@@ -177,8 +133,8 @@ def update_invoice(
     if next_type is None:
         raise HTTPException(422, "发票类型不能为空")
     next_amount = updates.get("amount", invoice.amount)
-    if next_type == InvoiceType.normal:
-        _validate_normal_amount(db, order, next_amount, exclude_invoice_id=invoice.id)
+    if (next_type, next_amount) != (invoice.invoice_type, invoice.amount):
+        finance_service.validate_invoice_change(db, order, next_type, next_amount, previous=invoice)
     for field, value in updates.items():
         setattr(invoice, field, value)
     _audit(db, _admin, order, invoice, "update", before=before, fields=sorted(updates))
@@ -193,8 +149,9 @@ def delete_invoice(
     db: Session = Depends(get_db, use_cache=False),
     _admin: User = Depends(require_admin),
 ) -> None:
-    """删除发票登记，审计与删除同时提交。"""
+    """校验删除后的正票与冲红金额，审计与删除同时提交。"""
     order, invoice = _locked_invoice(db, invoice_id)
+    finance_service.validate_invoice_change(db, order, None, None, previous=invoice)
     stored_path = invoice.attachment_path
     _audit(db, _admin, order, invoice, "delete", before=_snapshot(invoice))
     db.delete(invoice)

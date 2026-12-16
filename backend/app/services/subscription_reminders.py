@@ -123,7 +123,7 @@ class _Calendar:
                 and bisect_right(self.dates, end) == bisect_left(self.dates, start))
 
 
-def _phone(value: str | None) -> str:
+def normalize_reader_phone(value: str | None) -> str:
     digits = normalize(unicode_normalize("NFKC", value or ""))
     digits = re.sub(r"^(?:\+86|0086)", "", digits)
     if not re.fullmatch(r"[0-9]{7,15}", digits) or len(set(digits)) == 1:
@@ -147,7 +147,7 @@ class _Term:
 
     @cached_property
     def phone(self) -> str:
-        return _phone(self.contact)
+        return normalize_reader_phone(self.contact)
 
     def reminder(self, as_of: date) -> SubscriptionReminder:
         item = self.item

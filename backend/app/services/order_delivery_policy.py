@@ -68,6 +68,31 @@ def refund_stops_issue(
     )
 
 
+def refund_cutoffs(
+    db: Session, order_ids: set[int], *, lock: bool = False,
+) -> dict[tuple[int, int | None], date]:
+    """原坑位允许赠阅收完。新投递段只能覆盖停发前的权益。"""
+    stops = refund_delivery_stops(db, order_ids, lock=lock)
+    issues = {number for entries in stops.values() for _, number in entries if number is not None}
+    dates = {}
+    if issues:
+        query = db.query(PublicationSchedule.issue_number, PublicationSchedule.publish_date).filter(
+            PublicationSchedule.issue_number.in_(issues), PublicationSchedule.is_suspended.is_(False),
+        )
+        dates = dict((query.with_for_update() if lock else query).all())
+    cutoffs = {}
+    for order_id, entries in stops.items():
+        for item_id, number in entries:
+            scope = (order_id, item_id)
+            # 无期号的整条明细停发，或旧记录无法对应正式期号，都不得自动续投。
+            cutoffs[scope] = min(cutoffs.get(scope, date.max), dates.get(number, date.min))
+    return cutoffs
+
+
+def item_cutoff(cutoffs: dict[tuple[int, int | None], date], order_id: int, item_id: int) -> date:
+    return min(cutoffs.get((order_id, None), date.max), cutoffs.get((order_id, item_id), date.max))
+
+
 def managed_target_ids(db: Session, item_ids: Iterable[int], *, lock: bool = False) -> set[int]:
     ids = list(item_ids)
     if not ids:
@@ -172,6 +197,7 @@ def candidate_options(db: Session, values: list[tuple[Order, OrderItem, Fulfillm
     if not eligible:
         return {}
     managed = managed_target_ids(db, [item.id for _, item, _ in eligible if item.id is not None])
+    cutoffs = refund_cutoffs(db, {order.id for order, _, _ in eligible if order.id is not None})
     allocation_ids = {target.allocation_id for _, _, target in eligible if target.allocation_id is not None}
     allocations = {row.id: row for row in db.query(FulfillmentAllocation).filter(
         FulfillmentAllocation.id.in_(allocation_ids)).all()} if allocation_ids else {}
@@ -181,7 +207,7 @@ def candidate_options(db: Session, values: list[tuple[Order, OrderItem, Fulfillm
         PublicationSchedule.publish_date <= max(item.coverage_end_date for _, item, _ in eligible)).order_by(
         PublicationSchedule.publish_date).all()
     result = {}
-    for _, item, target in eligible:
+    for order, item, target in eligible:
         allocation = allocations.get(target.allocation_id)
         if allocation and allocation.effective_until_issue is not None:
             continue
@@ -190,7 +216,8 @@ def candidate_options(db: Session, values: list[tuple[Order, OrderItem, Fulfillm
         rows = [row for row in schedules if item.coverage_start_date <= row.publish_date <= item.coverage_end_date]
         if not rows:
             continue
-        available = [row for row in rows if row.publish_date > date.today()
+        cutoff = item_cutoff(cutoffs, order.id, item.id)
+        available = [row for row in rows if date.today() < row.publish_date < cutoff
                      and (allocation is None or applies_to_issue(allocation, row.issue_number))
                      and applies_to_issue(target, row.issue_number)]
         result[id(target)] = {"full_period_issue": rows[0].issue_number,
@@ -206,6 +233,7 @@ def item_segments(db: Session, items: list[OrderItem], managed: set[int]) -> dic
              and item.coverage_start_date and item.coverage_end_date]
     if not dated:
         return {}
+    stops = refund_delivery_stops(db, {item.order_id for item in dated})
     schedules = db.query(PublicationSchedule).filter(PublicationSchedule.issue_number.isnot(None),
         PublicationSchedule.is_suspended.is_(False),
         PublicationSchedule.publish_date >= min(item.coverage_start_date for item in dated),
@@ -217,6 +245,8 @@ def item_segments(db: Session, items: list[OrderItem], managed: set[int]) -> dic
         for schedule in schedules:
             number = schedule.issue_number
             if not item.coverage_start_date <= schedule.publish_date <= item.coverage_end_date:
+                continue
+            if refund_stops_issue(stops.get(item.order_id, ()), item.id, number):
                 continue
             allocations = [a for a in item.allocations if applies_to_issue(a, number)]
             if not allocations:

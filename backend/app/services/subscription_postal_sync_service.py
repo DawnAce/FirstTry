@@ -14,14 +14,17 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 
-from sqlalchemy.orm import Session
+from fastapi import HTTPException
+from sqlalchemy.orm import Session, load_only
 
 from app.models import (
     Partner,
     PartnerType,
     PostalDelivery,
     PostalDeliverySourceType,
+    SubscriptionBatch,
     SubscriptionImportVersion,
+    SubscriptionRecord,
 )
 from app.services.postal_delivery_service import next_delivery_number
 from app.services.subscription_parser import province_to_region
@@ -66,6 +69,38 @@ def _record_key(name: Optional[str], phone: Optional[str]) -> tuple[str, str]:
     normalized_name = " ".join((name or "").strip().casefold().split())
     normalized_phone = "".join(ch for ch in (phone or "") if ch.isdigit())
     return normalized_name, normalized_phone
+
+
+def _protected(delivery: PostalDelivery, end: date, *, exporting: bool = False) -> bool:
+    # 确认原读者收完仅允许继续按原合同交付，同批重传仍不得改变已确认的处理结果。
+    allowed = ("normal", "gift_kept") if exporting else ("normal",)
+    return (delivery.is_archived or delivery.slot_status not in allowed
+            or (delivery.coverage_end_date is not None and delivery.coverage_end_date < end))
+
+
+def check_postal_export(
+    db: Session, batch: SubscriptionBatch, records: list[SubscriptionRecord], *, lock: bool = False,
+) -> None:
+    """模板固定投至年底，只检查同批次仍列在本版名单内的受保护投递。"""
+    keys = {_record_key(row.name, row.phone) for row in records if not row.excluded}
+    end = date(batch.year, 12, 31)
+    query = db.query(PostalDelivery).options(load_only(
+        PostalDelivery.year, PostalDelivery.delivery_no, PostalDelivery.recipient_name,
+        PostalDelivery.recipient_phone, PostalDelivery.slot_status, PostalDelivery.is_archived,
+        PostalDelivery.coverage_end_date,
+    )).filter(
+        PostalDelivery.subscription_batch_id == batch.id,
+    ).order_by(PostalDelivery.id)
+    if lock:
+        query = query.populate_existing().with_for_update()
+    conflicts = [
+        f"{row.year}-{row.delivery_no}" for row in query
+        if _protected(row, end, exporting=True) and _record_key(row.recipient_name, row.recipient_phone) in keys
+    ]
+    if conflicts:
+        examples = "、".join(conflicts[:5])
+        raise HTTPException(409, f"投至年底的订报名单含 {len(conflicts)} 条已转投、停投、顶替或归档的同批台账"
+                            f"（{examples}）。请核对邮局手续，修正名单后重新上传、设为有效并生成。")
 
 
 def _apply_record(
@@ -124,8 +159,7 @@ def sync_version_to_postal(db: Session, version: SubscriptionImportVersion, oper
         key = _record_key(delivery.recipient_name, delivery.recipient_phone)
         # 来源交易转投会归档未开始台账、截断已开始台账；人工停投也可能直接缩短。
         # 旧归档没有原因字段，不能安全推定可恢复；仅同一批次内应用这一保护。
-        if (delivery.is_archived or delivery.slot_status != "normal"
-                or (delivery.coverage_end_date is not None and delivery.coverage_end_date < coverage_end)):
+        if _protected(delivery, coverage_end):
             protected_keys.add(key)
         else:
             old_by_key[key].append(delivery)

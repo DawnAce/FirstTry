@@ -127,6 +127,7 @@ export interface OrderItemIn {
   coverage_start_date?: string | null;
   coverage_end_date?: string | null;
   issue_number?: number | null;
+  issue_label?: string | null;
   total_quantity: number;
   unit_price?: string | number;
   subtotal?: string | number;
@@ -284,6 +285,7 @@ export interface OrderItemOut {
   coverage_start_date: string | null;
   coverage_end_date: string | null;
   issue_number: number | null;
+  issue_label?: string | null;
   total_quantity: number;
   unit_price: string;
   subtotal: string;

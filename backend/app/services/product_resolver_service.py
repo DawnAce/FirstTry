@@ -9,7 +9,7 @@ call per line and easy to unit-test without a DB session.
 
 Scope boundary:
 * HERE: catalog match (code/alias/normalized), attribute copy, bundle fan-out
-  (中国经营报 fixed ¥240 + 商学院 remainder), price = ACTUAL paid (not list_price).
+  (中国经营报 fixed ¥240 per set + 商学院 remainder), price = ACTUAL paid (not list_price).
 * NOT here (the import service, Phase 3b): splitting the multi-line 产品名称,
   dropping X0/运费 lines, recipient/address parsing, dedup, status filter, and
   **coverage dates** — those depend on the operator's per-batch start settings,
@@ -137,22 +137,19 @@ def resolve_product(
 
     if product.is_bundle:
         comps = product.components or []
-        fixed_total = sum(
-            (
-                Decimal(str(c["fixed_price"]))
-                for c in comps
-                if c.get("fixed_price") is not None
-            ),
-            Decimal("0"),
-        )
+        fixed_shares = [
+            None if c.get("remainder") else Decimal(str(c["fixed_price"])) * qty
+            for c in comps
+        ]
+        fixed_total = sum((share for share in fixed_shares if share is not None), Decimal("0"))
         remainder_amount = paid - fixed_total
         if remainder_amount < 0:
             warnings.append(
                 f"套餐实付 ¥{paid} 少于固定项合计 ¥{fixed_total}，余额为负，请核对"
             )
         items: List[ResolvedItem] = []
-        for c in comps:
-            share = remainder_amount if c.get("remainder") else Decimal(str(c["fixed_price"]))
+        for c, fixed_share in zip(comps, fixed_shares, strict=True):
+            share = remainder_amount if fixed_share is None else fixed_share
             rule = (
                 CoverageRule(c["coverage_rule"])
                 if c.get("coverage_rule")

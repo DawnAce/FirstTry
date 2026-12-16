@@ -428,7 +428,6 @@ export default function LogisticsIssueDetail() {
 
   const refreshShippingDetails = () => {
     void invalidateLogisticsSyncDomain(queryClient, { issueId });
-    queryClient.invalidateQueries({ queryKey: ['operationLogs'] });
   };
 
   const handleOpenPackage = (record: ShippingDetail) => {

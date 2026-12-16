@@ -82,6 +82,11 @@ export interface ImportPreviewRow {
   delivery_overridden_to_zto: boolean;
   warnings: string[];
   items: ImportItemPreview[];
+  dual_subscription_splits?: {
+    cbj_index: number;
+    business_school_index: number;
+    quantity: number;
+  }[];
   unresolved_product: string | null;
   source_id?: number | null;
   source_snapshot?: Record<string, unknown>;

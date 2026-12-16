@@ -99,8 +99,8 @@ class Product(Base):
 
     # Bundle support without a child table: when set, the resolver fans this
     # product into N order items and splits the ACTUAL paid price by the rule
-    # "fixed components take their fixed_price, one 'remainder' component
-    # absorbs the rest" (e.g. CBJ fixed ¥240, 商学院 = paid - 240).
+    # "fixed components take fixed_price per set, one 'remainder' component
+    # absorbs the rest" (e.g. CBJ ¥240 per set, 商学院 = paid - 240 × quantity).
     # Shape: [{"publication": "cbj", "subscription_term": "one_year",
     #          "coverage_rule": "term_from_month", "delivery_method": "post_office",
     #          "fixed_price": 240},

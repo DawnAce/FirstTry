@@ -110,6 +110,12 @@ def save_import_source(db: Session, record: dict, order: Order | None, operator_
     source.recipient_address = normalize(snapshot["recipient_address"])
     source.paid_amount = Decimal(snapshot["paid_amount"])
     source.commercial_status = snapshot["commercial_status"]
+    event = {"revision": source.revision, "kind": source.kind}
+    if record.get("review_audit"):
+        reviewed = record["review_audit"][-1]["after"]
+        source.order_date = date.fromisoformat(reviewed["order_date"])
+        source.commercial_status = reviewed["commercial_status"]
+        event["review_audit"] = record["review_audit"]
     status_mapping = map_commercial_status(snapshot["status_raw"])
     if source.kind == "shipping_fee" and (status_mapping.unknown or source.commercial_status == "pending_payment"):
         source.finance_review_required = True
@@ -120,8 +126,7 @@ def save_import_source(db: Session, record: dict, order: Order | None, operator_
     if order is not None and source.revision == 1:
         db.add(OrderSourceLink(source_id=source.id, order_id=order.id, amount=source.paid_amount,
                                active=1, reason="原始订阅交易", created_by=operator_id))
-    source_event(db, source, "imported" if source.revision == 1 else "source_updated",
-                 {"revision": source.revision, "kind": source.kind}, operator_id)
+    source_event(db, source, "imported" if source.revision == 1 else "source_updated", event, operator_id)
     return source, True
 
 
@@ -175,6 +180,8 @@ def _sql_normalize(column):
 
 def candidates(db: Session, source_id: int, search: str | None = None) -> dict:
     source = get_source(db, source_id)
+    if source.kind == "digital":
+        return {"rows": [], "truncated": False}
     snapshot = db.query(OrderSourceVersion).filter_by(source_id=source.id, revision=source.revision).one().snapshot
     return candidates_for_source(db, source, snapshot, search)
 

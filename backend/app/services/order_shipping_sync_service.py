@@ -28,6 +28,7 @@ from app.models.order_item import (
     FulfillmentType,
     OrderItem,
     OrderItemStatus,
+    Publication,
     PublicationFormat,
 )
 from app.models.shipping_detail import (
@@ -41,7 +42,7 @@ from app.schemas.order import (
 )
 from app.services.address_service import normalize_address
 from app.cache import invalidate_overview_cache
-from app.services.shipping_plan import valid_shipping_plan_row
+from app.services.shipping_plan import shipping_item_id, valid_shipping_plan_row
 from app.services.order_event_logger import log_event
 from app.services.order_delivery_policy import (
     applies_to_issue,
@@ -137,21 +138,21 @@ def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = F
     writes: list[PlannedShippingWrite] = []
     summary = OrderShippingSyncSummary(skipped=len(items))
     # 历史换版可能只关闭了旧分配，已有计划仍绑定旧目标。整单一次核对。
-    old_targets = {
-        target.id for candidate in candidates
+    old_target_items = {
+        target.id: candidate.item.id for candidate in candidates
         for allocation in candidate.item.allocations if allocation.id != candidate.target.allocation_id
         for target in allocation.targets
     }
     prior_plans = {}
-    if old_targets:
+    if old_target_items:
         query = db.query(ShippingDetail).filter(
             ShippingDetail.issue_number == issue_number,
             ShippingDetail.order_id == order.id,
-            ShippingDetail.fulfillment_target_id.in_(old_targets),
+            ShippingDetail.fulfillment_target_id.in_(old_target_items),
             valid_shipping_plan_row(),
         ).order_by(ShippingDetail.id)
         for row in (query.populate_existing().with_for_update() if lock else query):
-            prior_plans.setdefault(row.order_item_id, row)
+            prior_plans.setdefault(old_target_items[row.fulfillment_target_id], row)
 
     for candidate in candidates:
         summary.candidates += 1
@@ -159,13 +160,18 @@ def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = F
             summary.conflicts += 1
             items.append(_preview_item("conflict", candidate, None, "销售来源缺少明确的发货业务分类，请先核对订单来源或履约类型"))
             continue
-        linked = _find_linked_detail(db, issue_number, candidate, lock=lock)
+        if candidate.item.id in prior_plans:
+            summary.conflicts += 1
+            items.append(_preview_item("conflict", candidate, prior_plans[candidate.item.id],
+                                       "本期已有旧履约版本的发货明细，请先核对"))
+            continue
+        matches = _find_linked_details(db, issue_number, candidate, lock=lock)
+        if len(matches) > 1:
+            summary.conflicts += 1
+            items.append(_preview_item("conflict", candidate, matches[0], "本期同一履约目标已有多条发货明细，请先核对"))
+            continue
+        linked = matches[0] if matches else None
         if linked is None:
-            if candidate.item.id in prior_plans:
-                summary.conflicts += 1
-                items.append(_preview_item("conflict", candidate, prior_plans[candidate.item.id],
-                                           "本期已有旧履约版本的发货明细，请先核对"))
-                continue
             possible_duplicate = _find_possible_manual_duplicate(db, issue_number, candidate, lock=lock)
             if possible_duplicate is not None:
                 summary.conflicts += 1
@@ -191,6 +197,11 @@ def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = F
         if linked.sync_status == ShippingDetailSyncStatus.orphaned:
             summary.skipped += 1
             items.append(_preview_item("skip", candidate, None, "原发货明细已停发（孤儿行），不会重新激活"))
+            continue
+
+        if linked.source_type != ShippingDetailSourceType.order_generated:
+            summary.conflicts += 1
+            items.append(_preview_item("conflict", candidate, linked, "本期履约目标已关联其他来源的发货明细，请先核对"))
             continue
 
         if linked.sync_status == ShippingDetailSyncStatus.manually_modified:
@@ -376,6 +387,9 @@ def _build_candidates(
         if item.publication_format != PublicationFormat.paper:
             skipped.append(_skip_item(order.id, item.id, None, "非纸刊明细不生成中通发货"))
             continue
+        if item.publication != Publication.cbj:
+            skipped.append(_skip_item(order.id, item.id, None, "本期仅同步《中国经营报》纸刊"))
+            continue
         if _is_coverage_based_item(item) and (
             item.coverage_start_date is None or item.coverage_end_date is None
         ):
@@ -514,13 +528,16 @@ def rebind_unshipped_plans(
 ) -> list[int]:
     """一对一换址保留原计划行 ID；实发、人工调整或份数拆合都不能被自动重写。"""
     plans = db.query(ShippingDetail).filter(
-        ShippingDetail.order_item_id == item.id, ShippingDetail.issue_number >= effective_from_issue,
+        ShippingDetail.order_id == item.order_id, shipping_item_id() == item.id,
+        ShippingDetail.issue_number >= effective_from_issue,
         ShippingDetail.complaint_makeup_item_id.is_(None),
         ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
         ShippingDetail.sync_status != ShippingDetailSyncStatus.orphaned,
     ).order_by(ShippingDetail.id).populate_existing().with_for_update().all()
     if plans and not can_manage_shipping:
         raise HTTPException(403, "换址范围内已有发货计划，请由管理员处理")
+    if len({(row.issue_number, row.fulfillment_target_id) for row in plans}) != len(plans):
+        raise HTTPException(409, "同一期同一履约目标已有多条发货明细，请先核对")
     for row in plans:
         if has_actual_shipment(row):
             raise HTTPException(409, f"第 {row.issue_number} 期已实寄，请选择尚未发货的后续生效期")
@@ -542,20 +559,21 @@ def rebind_unshipped_plans(
     return [row.id for row in plans]
 
 
-def _find_linked_detail(
+def _find_linked_details(
     db: Session,
     issue_number: int,
     candidate: SyncCandidate,
     *,
     lock: bool = False,
-) -> ShippingDetail | None:
+) -> list[ShippingDetail]:
+    # 旧行可能仅关联目标。可空明细键允许同一目标出现多行，不能直接取第一条覆盖。
     query = db.query(ShippingDetail).filter(
         ShippingDetail.issue_number == issue_number,
         ShippingDetail.order_id == candidate.order.id,
-        ShippingDetail.order_item_id == candidate.item.id,
+        shipping_item_id() == candidate.item.id,
         ShippingDetail.fulfillment_target_id == candidate.target.id,
-    )
-    return (query.populate_existing().with_for_update() if lock else query).first()
+    ).order_by(ShippingDetail.id).limit(2)
+    return (query.populate_existing().with_for_update() if lock else query).all()
 
 
 def _find_possible_manual_duplicate(

@@ -11,9 +11,9 @@ from typing import List, Optional, Tuple
 from app.services.order_source_identity import canonical_platform, platform_filter
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import ColumnElement, and_, case, func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session, aliased, load_only
 
 from app.models import (
     FulfillmentTarget,
@@ -35,6 +35,61 @@ from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES
 
 DELIVERY_STATUSES = {"pending", "active", "expiring", "completed"}
 EXPIRING_DAYS = 30
+
+
+def _changed_or_renewed(db: Session, applied: Query) -> ColumnElement[bool]:
+    """续投段可能承接上一个投递段的预约工单，包括转投链中更早的地址。"""
+    earlier = aliased(PostalDelivery)
+    changed_items = db.query(FulfillmentTarget.order_item_id).join(
+        earlier, earlier.fulfillment_target_id == FulfillmentTarget.id,
+    ).filter(earlier.id.in_(applied))
+    return or_(
+        PostalDelivery.id.in_(applied),
+        and_(PostalDelivery.source_type == PostalDeliverySourceType.order_generated,
+             PostalDelivery.order_item_id.is_not(None), PostalDelivery.order_item_id.in_(changed_items)),
+    )
+
+
+def _recipient_search(query: Query, search: str) -> ColumnElement[bool]:
+    """普通记录按列筛选，有换址工单的记录按列表同一有效版本筛选。"""
+    applied = query.session.query(PostalAddressChange.postal_delivery_id).filter(
+        PostalAddressChange.applied_to_order.is_(True),
+        PostalAddressChange.postal_delivery_id.is_not(None),
+    )
+    raw_match = or_(
+        PostalDelivery.recipient_name.contains(search, autoescape=True),
+        PostalDelivery.recipient_phone.contains(search, autoescape=True),
+        PostalDelivery.recipient_address.contains(search, autoescape=True),
+        PostalDelivery.recipient_postal_code.contains(search, autoescape=True),
+    )
+    # 先按数据库字段缩小范围，只有原值或工单曾出现过搜索词的变更记录需要取版。
+    ticket = PostalAddressChange
+    matched = applied.filter(or_(*(field.contains(search, autoescape=True) for field in (
+        ticket.snap_name, ticket.snap_phone, ticket.snap_address, ticket.snap_postal_code,
+        ticket.old_name, ticket.old_phone, ticket.old_address,
+        ticket.new_name, ticket.new_phone, ticket.new_address,
+    ))))
+    changed = _changed_or_renewed(query.session, applied)
+    affected = query.filter(or_(
+        and_(changed, raw_match), _changed_or_renewed(query.session, matched),
+    )).options(load_only(
+        PostalDelivery.source_type, PostalDelivery.order_item_id, PostalDelivery.fulfillment_target_id,
+        PostalDelivery.coverage_start_date, PostalDelivery.coverage_end_date, PostalDelivery.recipient_name,
+        PostalDelivery.recipient_phone, PostalDelivery.recipient_address, PostalDelivery.recipient_postal_code,
+    )).order_by(PostalDelivery.id)
+    matching_ids = []
+    last_id = 0
+    while True:
+        rows = affected.filter(PostalDelivery.id > last_id).limit(500).all()
+        if not rows:
+            break
+        for row_id, fields in delivery_recipients(query.session, rows).items():
+            if any(search.casefold() in (value or "").casefold() for value in fields):
+                matching_ids.append(row_id)
+        if len(rows) < 500:
+            break
+        last_id = rows[-1].id
+    return or_(and_(~changed, raw_match), PostalDelivery.id.in_(matching_ids))
 
 
 def _deliveries_query(
@@ -91,12 +146,9 @@ def _deliveries_query(
     if search and search.strip():
         s = search.strip()
         matches = [
-            PostalDelivery.recipient_name.contains(s),
-            PostalDelivery.delivery_no.contains(s),
-            PostalDelivery.recipient_phone.contains(s),
-            PostalDelivery.recipient_address.contains(s),
-            PostalDelivery.recipient_postal_code.contains(s),
-            PostalDelivery.external_order_no.contains(s),
+            _recipient_search(q, s),
+            PostalDelivery.delivery_no.contains(s, autoescape=True),
+            PostalDelivery.external_order_no.contains(s, autoescape=True),
         ]
         if s.isdigit():
             matches.append(PostalDelivery.delivery_no == pc.norm_no(s))

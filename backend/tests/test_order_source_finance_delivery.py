@@ -144,6 +144,82 @@ def test_transfer_must_be_within_active_allocation_period(db):
     apply_delivery(db, source, link, 9002)
 
 
+def test_delivery_correction_does_not_restore_post_after_refund_stop(db):
+    from app.services.order_service import refund_order
+
+    source, order, item, old, link, postal = prepared(db)
+    apply_delivery(db, source, link)
+    correction = request(source, link, 9002, "post_office")
+    correction.expected_state = delivery.preview(db, source.id, correction)["expected_state"]
+    refund_order(db, order.id, amount=Decimal("10"), stop_from_issue=9002)
+    assert not any(row["issue_number"] == 9002 for row in delivery.options(db, source.id, link.id)["issues"])
+    with pytest.raises(HTTPException, match="停发"):
+        delivery.preview(db, source.id, correction)
+    with pytest.raises(HTTPException, match="停发"):
+        delivery.apply(db, source.id, correction, None)
+    assert db.query(PostalDelivery).count() == 1
+    assert postal.coverage_end_date == date.today() + timedelta(days=6)
+
+
+def test_refund_after_transfer_prevents_undo_restoring_original_postal_end(db):
+    from app.services.order_service import refund_order
+
+    source, order, item, old, link, postal = prepared(db)
+    apply_delivery(db, source, link)
+    change = db.query(OrderSourceDeliveryChange).one()
+    undo = SourceDeliveryUndoIn(version=source.lock_version, change_id=change.id, reason="合成撤回测试")
+    undo.expected_state = delivery.undo(db, source.id, undo, None)["expected_state"]
+    refund_order(db, order.id, amount=Decimal("10"), stop_from_issue=9002)
+    with pytest.raises(HTTPException, match="停发"):
+        delivery.undo(db, source.id, undo, None, apply=True)
+    assert change.status == "applied" and link.target_id != old.id
+    assert postal.coverage_end_date == date.today() + timedelta(days=6)
+
+
+def test_restore_postal_before_refund_stops_at_first_excluded_issue(db):
+    from app.services.order_delivery_policy import item_segments, managed_target_ids
+    from app.services.order_service import refund_order
+
+    source, order, item, old, link, postal = prepared(db)
+    stop_day = date.today() + timedelta(days=21)
+    db.add(PublicationSchedule(year=stop_day.year, issue_number=9003, publish_date=stop_day, is_suspended=False))
+    db.commit()
+    apply_delivery(db, source, link)
+    original_end = item.coverage_end_date
+    correction = request(source, link, 9002, "post_office")
+    correction.expected_state = delivery.preview(db, source.id, correction)["expected_state"]
+    refund_order(db, order.id, amount=Decimal("10"), order_item_id=item.id, stop_from_issue=9003)
+    with pytest.raises(HTTPException, match="重新预览"):
+        delivery.apply(db, source.id, correction, None)
+    review = delivery.preview(db, source.id, correction)
+    cutoff = stop_day - timedelta(days=1)
+    assert any(cutoff.isoformat() in text for text in review["warnings"])
+    correction.expected_state = review["expected_state"]
+    delivery.apply(db, source.id, correction, None)
+    db.commit()
+
+    restored = db.query(PostalDelivery).filter(PostalDelivery.id != postal.id).one()
+    assert restored.coverage_end_date == cutoff
+    assert item.coverage_end_date == original_end
+    segments = item_segments(db, [item], managed_target_ids(db, [item.id]))[item.id]
+    assert max(row["until_issue"] for row in segments) == 9002
+
+
+def test_fee_options_respect_selected_item_stop_and_money_only_refund(db):
+    from app.services.order_delivery_policy import candidate_options
+    from app.services.order_service import refund_order
+
+    source, order, item, target, link, _ = prepared(db)
+    refund_order(db, order.id, amount=Decimal("10"))
+    assert len(delivery.options(db, source.id, link.id)["issues"]) == 2
+    refund_order(db, order.id, amount=Decimal("10"), order_item_id=item.id, stop_from_issue=9002)
+    for choices in (delivery.options(db, source.id, link.id),
+                    candidate_options(db, [(order, item, target)])[id(target)]):
+        assert [row["issue_number"] for row in choices["issues"]] == [9001]
+    with pytest.raises(HTTPException, match="停发"):
+        delivery.preview(db, source.id, request(source, link, 9002))
+
+
 def test_forward_correction_keeps_previous_zto_period(db):
     from app.services.order_shipping_sync_service import preview_order_shipping_sync
     source, order, item, old, link, postal = prepared(db)
@@ -244,7 +320,8 @@ def test_existing_shipping_blocks_conversion_and_undo(db):
     assert row.shipped_at is None  # 连未执行的计划也要求先显式处理。
 
 
-def test_mixed_progress_counts_postal_then_actual_zto_without_double_count(db):
+@pytest.mark.parametrize("target_only", [False, True])
+def test_mixed_progress_counts_postal_then_actual_zto_without_double_count(db, target_only):
     from app.services.order_delivery_progress import mixed_progresses
     from app.models.shipping_detail import ShippingDetail
     source, order, item, old, link, postal = prepared(db)
@@ -252,9 +329,10 @@ def test_mixed_progress_counts_postal_then_actual_zto_without_double_count(db):
     future = date.today() + timedelta(days=15)
     assert mixed_progresses(db, [item], future)[item.id][1] == 1
     db.add(ShippingDetail(issue_number=9001, sheet_name="合成", channel="合成", name="合成订户", quantity=1,
-        order_id=order.id, order_item_id=item.id, fulfillment_target_id=link.target_id, shipped_at=datetime.now()))
+        order_id=order.id, order_item_id=None if target_only else item.id,
+        fulfillment_target_id=link.target_id, shipped_at=datetime.now()))
     db.commit()
-    assert mixed_progresses(db, [item], future)[item.id][1] == 2
+    assert mixed_progresses(db, [item], future)[item.id] == (1, 2)
 
 
 def test_delivery_migration_round_trip(db):

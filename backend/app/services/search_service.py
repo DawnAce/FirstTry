@@ -65,8 +65,9 @@ def global_search(db: Session, q: str, per_type: int = 6) -> List[dict]:
     unlinked = db.query(OrderSource).filter(OrderSource.id.in_(source_search_ids(s)),
         ~OrderSource.id.in_(db.query(OrderSourceLink.source_id).filter(OrderSourceLink.active == 1)))
     for source in unlinked.order_by(OrderSource.id.desc()).limit(per_type).all():
+        subtitle = "电子刊 · 仅保存交易" if source.kind == "digital" else "原始交易 · 待关联"
         items.append({"type": "order_source", "id": source.id, "title": source.external_order_no,
-                      "subtitle": "原始交易 · 待关联", "ref": source.external_order_no, "source_id": source.id})
+                      "subtitle": subtitle, "ref": source.external_order_no, "source_id": source.id})
 
     # 收报人：姓名 / 电话。
     recipients = (

@@ -140,7 +140,7 @@ function CustomerOrderCard({ line, alternateAddress, onClose }: {
 export default function CustomerList() {
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
-  const [selected, setSelected] = useState<CustomerRow | null>(null);
+  const [selected, setSelected] = useState<Pick<CustomerRow, 'recipient_name' | 'recipient_phone'> | null>(null);
 
   const params = { search: search || undefined, page, page_size: PAGE_SIZE };
   const listQuery = useQuery({
@@ -162,10 +162,13 @@ export default function CustomerList() {
   });
 
   const detail = detailQuery.isSuccess ? detailQuery.data : undefined;
-  const listedAddress = selected?.primary_address;
+  const currentRow = selected && listQuery.isSuccess ? listQuery.data.rows.find((row) =>
+    row.recipient_name === selected.recipient_name && row.recipient_phone === selected.recipient_phone
+  ) : undefined;
+  const listedAddress = detail?.lines.length === 0 ? null : currentRow?.primary_address;
   const addresses = useMemo(() => summarizeAddresses(detail?.lines ?? [], listedAddress), [detail, listedAddress]);
   const hasMultipleAddresses = addresses.count > 1;
-  const publications = detail?.publications ?? selected?.publications ?? [];
+  const publications = detail?.publications ?? currentRow?.publications ?? [];
   const phone = selected?.recipient_phone?.trim();
   const closeDrawer = () => setSelected(null);
 
@@ -243,25 +246,35 @@ export default function CustomerList() {
         />
       </Card>
 
-      <Table<CustomerRow>
-        rowKey={(r) => `${r.recipient_name}|${r.recipient_phone ?? ''}`}
-        size="small"
-        loading={listQuery.isLoading}
-        columns={columns}
-        dataSource={listQuery.data?.rows ?? []}
-        onRow={(record) => ({
-          onClick: () => setSelected(record),
-          style: { cursor: 'pointer' },
-        })}
-        pagination={{
-          current: page,
-          pageSize: PAGE_SIZE,
-          total: listQuery.data?.total ?? 0,
-          onChange: setPage,
-          showTotal: (t) => `共 ${t} 位收报人`,
-        }}
-        locale={{ emptyText: '暂无收报人（生效订单录入履约目标后自动出现）' }}
-      />
+      {listQuery.isError ? (
+        <Alert
+          type="error"
+          showIcon
+          title="收报人列表加载失败"
+          description={getApiErrorMessage(listQuery.error, '未能取得收报人列表')}
+          action={<Button size="small" loading={listQuery.isFetching} onClick={() => void listQuery.refetch()}>重试</Button>}
+        />
+      ) : (
+        <Table<CustomerRow>
+          rowKey={(r) => `${r.recipient_name}|${r.recipient_phone ?? ''}`}
+          size="small"
+          loading={listQuery.isLoading}
+          columns={columns}
+          dataSource={listQuery.data?.rows ?? []}
+          onRow={({ recipient_name, recipient_phone }) => ({
+            onClick: () => setSelected({ recipient_name, recipient_phone }),
+            style: { cursor: 'pointer' },
+          })}
+          pagination={{
+            current: page,
+            pageSize: PAGE_SIZE,
+            total: listQuery.data?.total ?? 0,
+            onChange: setPage,
+            showTotal: (t) => `共 ${t} 位收报人`,
+          }}
+          locale={{ emptyText: '暂无收报人（生效订单录入履约目标后自动出现）' }}
+        />
+      )}
 
       <Drawer
         size={820}
@@ -273,7 +286,7 @@ export default function CustomerList() {
             icon={<UserOutlined />}
             title={selected?.recipient_name ?? '收报人详情'}
             description={phone ? <><span>{phone}</span><CopyButton value={phone} label="联系电话" /></> : '未记录联系电话'}
-            status={<StatusPill tone="success">在订收报人</StatusPill>}
+            status={detail?.lines.length ? <StatusPill tone="success">在订收报人</StatusPill> : null}
           />
         }
         footer={(
@@ -289,11 +302,11 @@ export default function CustomerList() {
               <dl className="app-drawer-summary-metrics">
                 <div>
                   <dt>在订份数</dt>
-                  <dd><strong>{detail?.total_quantity ?? selected.total_quantity}</strong> 份</dd>
+                  <dd><strong>{detail?.total_quantity ?? currentRow?.total_quantity ?? '—'}</strong> 份</dd>
                 </div>
                 <div>
                   <dt>关联订单</dt>
-                  <dd><strong>{detail?.order_count ?? selected.order_count}</strong> 笔</dd>
+                  <dd><strong>{detail?.order_count ?? currentRow?.order_count ?? '—'}</strong> 笔</dd>
                 </div>
                 <div>
                   <dt>涉及刊物</dt>

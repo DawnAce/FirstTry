@@ -14,6 +14,7 @@ from app.models import (
 from app.models.shipping_deferral import ShippingDeferral
 from app.models.user import User
 from app.services.operation_log_service import record_operation
+from app.services.shipping_plan import eligible_shipping_item, shipping_item_id
 from app.services.order_delivery_policy import (
     NON_SHIPPABLE_COMMERCIAL_STATUSES,
     refund_delivery_stops,
@@ -41,7 +42,8 @@ def dispatchable_detail_ids(
     if not ids:
         return set()
     details_query = db.query(
-        ShippingDetail.id, ShippingDetail.order_id, ShippingDetail.order_item_id,
+        ShippingDetail.id, ShippingDetail.order_id, shipping_item_id().label("order_item_id"),
+        eligible_shipping_item().label("eligible_item"),
         ShippingDetail.issue_number, ShippingDetail.sync_status, ShippingDetail.source_type, ShippingDetail.status,
     ).filter(ShippingDetail.id.in_(ids)).order_by(ShippingDetail.id)
     if lock:
@@ -68,7 +70,7 @@ def dispatchable_detail_ids(
         and (
             detail.source_type == ShippingDetailSourceType.complaint_makeup
             or detail.order_id is None
-            or (detail.order_id in eligible_orders and not refund_stops_issue(
+            or (detail.order_id in eligible_orders and detail.eligible_item and not refund_stops_issue(
                 refund_stops.get(detail.order_id, ()), detail.order_item_id, detail.issue_number,
             ))
         )

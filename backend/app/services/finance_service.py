@@ -1,7 +1,7 @@
-"""财务 · 订单发票工作台聚合（只读）。
+"""财务 · 订单发票额度校验与工作台聚合。
 
 展示「需开票 (invoice_required) 或已登记过发票」的订单：
-正票可分次登记，上限为应收扣退款（全额退款、取消、作废时归零）。
+正票可分次登记，净已开上限为应收扣退款（全额退款、取消、作废时归零）。
 只有已开正票且有退款，已开正票超出当前上限的金额尚未冲完时，才列为「需冲红」。
 作废单仅在「仍需冲红」时保留（``order_voided`` 标记）；其余只看 active。
 渠道结算的 CRUD 在 ``api/settlements`` 内联（与 contracts 同风格），不在此。
@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional
 
+from fastapi import HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -38,6 +39,72 @@ def invoiceable_amount(order: Order) -> Decimal:
     return max(_money(order.total_amount) - _money(order.refunded_amount), _ZERO)
 
 
+def _invoice_totals(invoices: list[Invoice]) -> tuple[Decimal | None, Decimal | None]:
+    """正票原额与冲红绝对额分开汇总。历史票缺金额时不推算可补开余额。"""
+    normal = [i.amount for i in invoices if i.invoice_type == InvoiceType.normal]
+    red = [i.amount for i in invoices if i.invoice_type == InvoiceType.red_reversal]
+    issued = None if None in normal else sum((_money(v) for v in normal), _ZERO)
+    reversed_total = None if None in red else sum((abs(_money(v)) for v in red), _ZERO)
+    return issued, reversed_total
+
+
+def validate_invoice_change(
+    db: Session,
+    order: Order,
+    invoice_type: InvoiceType | None,
+    amount: Decimal | None,
+    *,
+    previous: Invoice | None = None,
+) -> None:
+    """在订单锁内按变更后的净额校验。编辑时先移除旧票，删除时无新票。"""
+    query = db.query(Invoice).filter(Invoice.order_id == order.id)
+    if previous is not None:
+        query = query.filter(Invoice.id != previous.id)
+    # MySQL REPEATABLE READ 下需当前读，避免按旧快照重复补开。
+    existing = query.populate_existing().with_for_update().all()
+    issued, reversed_total = _invoice_totals(existing)
+    if invoice_type == InvoiceType.normal:
+        if not order.entity_code:
+            raise HTTPException(422, "开票前请管理员在订单详情确认我方主体")
+        if amount is None or amount <= 0:
+            raise HTTPException(400, "开票金额必须大于 0")
+        limit = invoiceable_amount(order)
+        if not limit:
+            raise HTTPException(400, "该订单的可开正票额度为零，不能登记正票")
+        if issued is None or reversed_total is None:
+            raise HTTPException(400, "已有发票未填写金额，请先核对并补全原记录")
+        # 编辑正票时，暂时移除该票可能令净额为负，必须在放回新金额后再校验。
+        net = issued - reversed_total
+        if net < 0 and (previous is None or previous.invoice_type != InvoiceType.normal):
+            raise HTTPException(400, "已有冲红超过正票金额，请先核对原记录")
+        remaining = limit - net
+        if remaining <= 0:
+            raise HTTPException(400, "该订单已足额开票，不能继续登记正票")
+        if amount > remaining:
+            raise HTTPException(400, f"开票金额超过待开金额 ¥{remaining:.2f}")
+        issued += amount
+    elif invoice_type == InvoiceType.red_reversal:
+        if amount is None:
+            if previous is not None:
+                raise HTTPException(400, "不能清空已登记的发票金额")
+            # 兼容早期仅登记红票票号的调用，不以缺失金额抵减正票。
+            return
+        if not amount:
+            raise HTTPException(400, "冲红金额不能为零")
+        if reversed_total is None:
+            raise HTTPException(400, "已有红票未填写金额，请先核对并补全原记录")
+        reversed_total += abs(amount)
+    if issued is None:
+        issued = _money(order.total_amount)
+    if reversed_total is not None and reversed_total > issued:
+        raise HTTPException(400, "累计冲红金额不能超过正票金额")
+    if (
+        previous is not None and previous.invoice_type == InvoiceType.red_reversal
+        and reversed_total is not None and issued - reversed_total > _money(order.total_amount)
+    ):
+        raise HTTPException(400, "该红票对应额度已用于补开，请先核对补开的正票")
+
+
 @dataclass(frozen=True)
 class OrderInvoiceSummary:
     """One shared invoice-state calculation for finance and order detail."""
@@ -59,38 +126,28 @@ def summarize_order_invoices(
     ``not_required`` means no positive invoice balance and no historical
     normal invoice. These orders do not need a finance-workbench row.
     """
-    normal_invs = [i for i in invoices if i.invoice_type == InvoiceType.normal]
-    normal_amount_unknown = any(i.amount is None for i in normal_invs)
-    if normal_amount_unknown:
-        normal_invoiced = _money(order.total_amount)  # 兼容未登记正票金额的历史记录
-    else:
-        normal_invoiced = sum((_money(i.amount) for i in normal_invs), _ZERO)
-
+    has_normal = any(i.invoice_type == InvoiceType.normal for i in invoices)
+    issued, reversed_total = _invoice_totals(invoices)
+    normal_invoiced = _money(order.total_amount) if issued is None else issued
     invoiceable = invoiceable_amount(order)
     relevant = bool(order.invoice_required or invoices)
-    remaining_invoice = (
-        max(invoiceable - normal_invoiced, _ZERO)
-        if relevant and not normal_amount_unknown
-        else _ZERO
-    )
+    remaining_invoice = _ZERO
+    if relevant and issued is not None and reversed_total is not None and issued >= reversed_total:
+        remaining_invoice = max(invoiceable - (issued - reversed_total), _ZERO)
 
     refunded = _money(order.refunded_amount)
-    needs_red = False
     remaining_red_reversal = _ZERO
-    if normal_invs and refunded > 0:
-        required_reversal = refunded if normal_amount_unknown else max(normal_invoiced - invoiceable, _ZERO)
-        red_invs = [i for i in invoices if i.invoice_type == InvoiceType.red_reversal]
-        # 兼容未登记金额的历史红票，沿用已覆盖处理。
-        if required_reversal > 0 and all(i.amount is not None for i in red_invs):
-            reversed_total = sum((abs(_money(i.amount)) for i in red_invs), _ZERO)
-            remaining_red_reversal = max(required_reversal - reversed_total, _ZERO)
-            needs_red = remaining_red_reversal > 0
+    # 历史红票金额未知时沿用已覆盖处理，历史正票缺金额按退款额核对。
+    if has_normal and refunded > 0 and reversed_total is not None:
+        required_reversal = refunded if issued is None else issued - invoiceable
+        remaining_red_reversal = max(required_reversal - reversed_total, _ZERO)
+    needs_red = remaining_red_reversal > 0
 
     if needs_red:
         state = "needs_red_reversal"
     elif remaining_invoice > 0:
         state = "pending"
-    elif normal_invs:
+    elif has_normal:
         state = "issued"
     else:
         state = "not_required"

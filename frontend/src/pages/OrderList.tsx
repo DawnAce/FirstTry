@@ -211,7 +211,6 @@ export default function OrderList() {
 
   const invalidateOrderChanges = (orderId?: number) => {
     void invalidateOrderDomain(queryClient, { orderId, includeFinance: true, includePostal: true, includeLogistics: true });
-    void queryClient.invalidateQueries({ queryKey: sourceQueryKeys.all });
   };
 
   // 选中项里真正可删的（草稿/作废且无发货明细）——批量删除只对这些生效。

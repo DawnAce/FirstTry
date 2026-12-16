@@ -1,4 +1,5 @@
 import type { AxiosResponse } from 'axios';
+import { isAxiosError } from 'axios';
 import api from './client';
 
 // 邮局订报数据生成模块 —— 上传驱动、版本流水、多文件生成。
@@ -213,8 +214,14 @@ export function listSubArtifacts(batchId: number): Promise<AxiosResponse<Artifac
 }
 
 export async function downloadSubArtifact(id: number, filename: string): Promise<void> {
-  const res = await api.get(`/subscription/artifacts/${id}/download`, { responseType: 'blob' });
-  const url = URL.createObjectURL(res.data as Blob);
+  const res = await api.get<Blob>(`/subscription/artifacts/${id}/download`, { responseType: 'blob' })
+    .catch(async (error: unknown) => {
+      if (isAxiosError(error) && error.response?.data instanceof Blob && error.response.data.type.includes('json')) {
+        error.response.data = await error.response.data.text().then(JSON.parse).catch(() => undefined);
+      }
+      throw error;
+    });
+  const url = URL.createObjectURL(res.data);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;

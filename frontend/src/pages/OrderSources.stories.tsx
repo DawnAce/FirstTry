@@ -29,6 +29,34 @@ const meta = {
 } satisfies Meta<typeof OrderSources>;
 export default meta;
 type Story = StoryObj<typeof meta>;
+
+const digitalSnapshot = {
+  ...snapshot,
+  product_lines: [{ raw: '合成全年电子刊 X1，单价150', name: '合成全年电子刊', quantity: 1, unit_price: '150', is_shipping: false }],
+};
+const digitalSource: OrderSource = {
+  ...row, kind: 'digital', snapshot: digitalSnapshot, refund_pending: true,
+  versions: [{ revision: 1, snapshot: digitalSnapshot, created_at: '2026-09-01' }],
+};
+export const DigitalRecord: Story = {
+  name: '电子刊仅留原件，退款状态可查',
+  parameters: { auth: { isAdmin: true }, msw: { handlers: [
+    http.get('/api/order-sources', () => HttpResponse.json({ rows: [digitalSource], total: 1 })),
+    http.get('/api/order-sources/1', () => HttpResponse.json(digitalSource)),
+  ] } },
+  play: async ({ canvasElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    await expect(await body.findByText('电子刊')).toBeVisible();
+    await expect(body.getByText('无需关联')).toBeVisible();
+    await expect(body.queryByText('待关联')).not.toBeInTheDocument();
+    await userEvent.click(body.getByRole('button', { name: 'SYNTHETIC-SOURCE-1' }));
+    await expect(await body.findByText(digitalSnapshot.product_lines[0].raw)).toBeVisible();
+    await expect(body.queryByText('关联订单')).not.toBeInTheDocument();
+    await expect(body.queryByText('运费与退款核对')).not.toBeInTheDocument();
+    await expect(body.queryByRole('button', { name: '查找或更正关联订阅' })).not.toBeInTheDocument();
+  },
+};
+
 export const RefundedRecord: Story = {
   name: '退款运费独立留存与原始详情',
   play: async ({ canvasElement }) => {

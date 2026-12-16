@@ -330,6 +330,124 @@ def test_applied_future_postal_changes_resolve_per_field_and_day(env):
         assert postal_recipient_on(target, today + timedelta(days=15), changes)[:3] == ("合成变更读者", "00000000000", "新址二")
 
 
+def test_postal_search_uses_effective_recipient_before_pagination(env, monkeypatch):
+    from app.services import postal_delivery_service
+
+    client, sessions, _ = env
+    with sessions.begin() as db:
+        _, _, target, delivery = _order(db, "search")
+        target_id = target.id
+        db.add(PostalAddressChange(
+            postal_delivery_id=delivery.id, year=2026, applied_to_order=True,
+            old_name=delivery.recipient_name, old_address=delivery.recipient_address,
+            new_name="预约收件人", new_phone="00000000005", new_address="预约新址",
+            effective_start_month="0201",
+        ))
+        db.add(PostalAddressChange(
+            postal_delivery_id=delivery.id, year=2027, applied_to_order=True,
+            old_address="预约新址", new_address="续投新址", effective_start_month="0201",
+        ))
+
+    class Clock(date):
+        day_to_test = date(2026, 1, 31)
+
+        @classmethod
+        def today(cls):
+            return cls.day_to_test
+
+    def search(value):
+        return client.get("/api/postal/deliveries", params={"search": value, "page_size": 1}).json()
+
+    monkeypatch.setattr(postal_delivery_service, "date", Clock)
+    assert search("预约新址")["total"] == 0
+    Clock.day_to_test = date(2026, 2, 1)
+    for value in ("预约收件人", "00000000005", "预约新址"):
+        result = search(value)
+        assert result["total"] == 1 and result["summary"]["total_copies"] == 2
+        assert result["rows"][0]["recipient_address"] == "预约新址"
+    assert search("合成地址")["total"] == 0
+    renewed = client.post("/api/postal/renewals/generate", json={
+        "target_month": "2027-01", "fulfillment_target_ids": [target_id], "confirm_period_mismatch": True,
+    }).json()["created"][0]
+    Clock.day_to_test = date(2027, 2, 1)
+    assert search("续投新址")["rows"][0]["id"] == renewed["id"]
+    assert search("预约新址")["total"] == 1  # 上期已截止，以截止当天为准。
+
+
+def _unlinked_reader(db):
+    order, item, target, delivery = _order(db, "review", end=date(2026, 12, 31))
+    order.source_platform = "微信小程序"
+    item.subscription_term = "half_year"
+    item.notes = "促销赠期6个月"
+    delivery.order_id = delivery.order_item_id = delivery.fulfillment_target_id = delivery.external_order_no = None
+    target.recipient_phone = "00000000001"
+    delivery.recipient_phone = "000-00000001"
+    delivery.copies = 1
+    delivery.source_channel = "CBJ+小程序"
+    return order, item, target, delivery
+
+
+def test_unlinked_postal_ledger_requires_review_before_renewal_and_gift_split(env):
+    from app.services.circulation_classification import postal_breakdown
+
+    client, sessions, _ = env
+    with sessions.begin() as db:
+        order, _, target, delivery = _unlinked_reader(db)
+        tid, did, source = target.id, delivery.id, order.external_order_no
+    route = "/api/postal/renewals"
+    params = {"target_month": "2026-01"}
+    report = client.get(route, params=params).json()
+    assert report["summary"] == client.get(route + "/summary", params=params).json()
+    assert report["summary"]["needs_link_count"] == 1 and report["summary"]["pending_copies"] == 0
+    row = report["rows"][0]
+    assert row["overlap_delivery_id"] == did and "来源单号" in row["review_reason"]
+    forced = client.post(route + "/generate", json={**params, "fulfillment_target_ids": [tid]}).json()
+    assert forced["created_count"] == 0 and "来源单号" in forced["skipped"][0]["reason"]
+    bonus = Issue(issue_number=2628, publish_date=date(2026, 7, 13))
+    with sessions() as db:
+        assert db.query(PostalDelivery).one().order_id is None
+        assert postal_breakdown(db, db.get(Issue, 1)).scenes == {"postal": 1}
+        assert postal_breakdown(db, bonus).scenes == {"pending": 1}
+    response = client.put(f"/api/postal/deliveries/{did}", json={"external_order_no": source})
+    assert response.status_code == 200
+    assert client.get(route, params=params).json()["summary"]["covered_count"] == 1
+    with sessions() as db:
+        assert postal_breakdown(db, bonus).scenes == {"promotion": 1}
+
+
+@pytest.mark.parametrize("difference", [
+    {"external_order_no": "ANOTHER"}, {"product": "商学院"}, {"source_channel": "淘宝"},
+    {"recipient_phone": "00000000002"}, {"coverage_end_date": date(2026, 2, 28)},
+    {"recipient_phone": None, "recipient_address": "另一合成地址"},
+    {"is_archived": True}, {"slot_status": "gift_kept"},
+])
+def test_independent_postal_ledger_is_not_used_for_another_order(env, difference):
+    client, sessions, _ = env
+    with sessions.begin() as db:
+        _, _, _, delivery = _unlinked_reader(db)
+        for field, value in difference.items():
+            setattr(delivery, field, value)
+    summary = client.get("/api/postal/renewals/summary", params={"target_month": "2026-03"}).json()
+    assert summary["pending_detail_count"] == 1 and summary["needs_link_count"] == 0
+
+
+def test_refund_stop_preview_warns_about_unlinked_slot_without_reassigning_it(env):
+    client, sessions, _ = env
+    with sessions.begin() as db:
+        order, _, _, delivery = _unlinked_reader(db)
+        route = f"/api/orders/{order.id}/refund"
+        no = f"{delivery.year}-{delivery.delivery_no}"
+    body = {"amount": 20, "stop_from_issue": 2613}
+    preview = client.post(route + "/preview", json=body).json()
+    assert preview["vacated_postal_delivery_ids"] == []
+    assert any(no in warning and "来源单号" in warning for warning in preview["warnings"])
+    assert client.post(route + "/preview", json={"amount": 20}).json()["warnings"] == []
+    assert client.post(route, json={**body, "preview_token": preview["preview_token"]}).status_code == 200
+    with sessions() as db:
+        slot = db.query(PostalDelivery).one()
+        assert slot.order_id is None and slot.slot_status == "normal"
+
+
 def test_subscription_reupload_never_revives_protected_slots(env):
     _, sessions, _ = env
     def activate(db, batch, rows):
@@ -360,6 +478,32 @@ def test_subscription_reupload_never_revives_protected_slots(env):
         newest = db.query(PostalDelivery).filter_by(subscription_batch_id=new_batch.id).all()
         assert all(row.slot_status == "normal" for row in newest)
         assert {row.id for row in old}.isdisjoint(row.id for row in newest)
+
+
+def test_current_subscription_download_checks_for_a_stop_after_generation(env):
+    client, sessions, _ = env
+    with sessions() as db:
+        batch = subscription_service.create_batch(db, {"year": 2026, "start_month": 8}, operator_id=1)
+        data = _source_a([("合成订户", "00000000001", "北京市合成路1号")])
+        version = subscription_import_service.create_version(db, batch, [("A", "synthetic.xlsx", data)], operator_id=1)
+        subscription_service.activate_version(db, version.id, operator_id=1)
+        batch_id = batch.id
+    route = f"/api/subscription/batches/{batch_id}/generate"
+    first = client.post(route).json()["artifacts"][0]
+    current = client.post(route).json()["artifacts"][0]
+    url = "/api/subscription/artifacts/{}/download"
+    download = url.format(current["id"])
+    assert client.get(download).status_code == 200
+    with sessions.begin() as db:
+        row = db.query(PostalDelivery).one()
+        row.slot_status = "gift_kept"
+    assert client.get(download).status_code == 200
+    with sessions.begin() as db:
+        row = db.query(PostalDelivery).one()
+        row.coverage_end_date = date(2026, 10, 31)
+    for response in (client.get(download), client.post(route)):
+        assert response.status_code == 409 and "投至年底" in response.json()["detail"]
+    assert client.get(url.format(first["id"])).status_code == 200
 
 
 def test_partial_refund_and_stock_resend_atomic_reconciliation_and_excel(env):

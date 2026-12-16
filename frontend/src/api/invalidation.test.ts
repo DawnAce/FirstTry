@@ -2,6 +2,7 @@ import { QueryClient } from '@tanstack/react-query';
 import type { QueryKey } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import { demandKeys } from './channelDemands';
+import { customerQueryKeys } from './customers';
 import { invoiceQueryKeys, settlementQueryKeys } from './finance';
 import {
   appQueryKeys, invalidateChannelDemandDomain, invalidateCirculationQueries, invalidateInvoiceDomain, invalidateLogisticsSyncDomain,
@@ -9,6 +10,7 @@ import {
   invalidateChannelReturns, invalidateZtoBillingDomain,
 } from './invalidation';
 import { orderQueryKeys } from './orders';
+import { sourceQueryKeys } from './orderSources';
 
 const orderId = 24;
 const issueId = 42;
@@ -78,6 +80,66 @@ describe('appQueryKeys', () => {
 });
 
 describe('cross-domain invalidation', () => {
+  it('refreshes combined receipts and candidate delivery targets on cash corrections and address changes', async () => {
+    const sources = [
+      sourceQueryKeys.list({ pending: true }),
+      sourceQueryKeys.detail(7),
+      ['order-sources', 'financial-summary', orderId],
+      ['order-sources', 7, 'candidates', '合成订户'],
+      ['order-sources', 7, 'delivery-options', 12],
+    ];
+    for (const refresh of [invalidateOrderDomain, invalidatePostalChangeDomain]) {
+      const { qc, spy } = seedCache(...sources);
+      await refresh(qc, { orderId });
+      expectInvalidated(qc, sources);
+      expect(spy.mock.calls.filter(([filters]) => filters?.queryKey?.[0] === 'order-sources')).toHaveLength(1);
+    }
+  });
+
+  it('updates the portal, filtered sales statistics and order search after order writes', async () => {
+    const views = [
+      ['analytics', 'campaigns', {}],
+      ['analytics', 'campaigns', { date_from: '2026-01-01' }],
+      ['analytics', 'issues', { date_to: '2026-05-31' }],
+      ['analytics', 'bs-circulation', 2026],
+      ['analytics', 'outstanding'],
+      ['globalSearch', '合成订户'],
+    ];
+    const { qc } = seedCache(...views);
+    await invalidateOrderDomain(qc, { orderId, includeFinance: true, includePostal: true });
+    expectInvalidated(qc, views);
+  });
+
+  it('refreshes the audit timeline after cash, invoice, stop and waybill actions', async () => {
+    const recent = ['operationLogs', 'recent-workbench'];
+    for (const refresh of [invalidateOrderDomain, invalidateInvoiceDomain]) {
+      const { qc } = seedCache(recent);
+      await refresh(qc, { orderId });
+      expectInvalidated(qc, [recent]);
+    }
+    const logViews = [recent, ['operationLogs', 'issue', issueNumber], ['operationLogs', 42]];
+    const stop = seedCache(...logViews);
+    await invalidateOrderDomain(stop.qc, { orderId, includeLogistics: true });
+    expectInvalidated(stop.qc, logViews);
+    const waybill = seedCache(...logViews);
+    await invalidateLogisticsSyncDomain(waybill.qc, { issueId });
+    expectInvalidated(waybill.qc, logViews);
+  });
+
+  it('refreshes the customer total, filtered lists and old and new recipient details after address changes', async () => {
+    const customers = [
+      customerQueryKeys.list({ page: 1, page_size: 1 }),
+      customerQueryKeys.list({ search: '合成旧址', page: 2, page_size: 20 }),
+      customerQueryKeys.detail('合成读者', '00000000001'),
+      customerQueryKeys.detail('合成读者', null),
+    ];
+    for (const refresh of [invalidateOrderDomain, invalidatePostalChangeDomain]) {
+      const { qc } = seedCache(...customers);
+      await refresh(qc, { orderId });
+      expectInvalidated(qc, customers);
+    }
+  });
+
   it('refreshes balances, linked documents and batch snapshots without treating return receipts as invoices', async () => {
     const finance = [...appQueryKeys.financeOverview, { entity_code: 'pending' }];
     const batch = [...appQueryKeys.channelBilling, 8];

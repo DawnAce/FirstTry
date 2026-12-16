@@ -56,7 +56,7 @@ def serialize_sources(db: Session, sources: list[OrderSource], history: bool = F
 def list_sources(search: str | None = None, pending: bool = False, order_id: int | None = None, kind: str | None = None,
                  skip: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100),
                  db: Session = Depends(get_db), _user: User = Depends(get_current_user)):
-    """在数据库侧筛选来源及历史文本，分页前去重。"""
+    """在数据库侧筛选来源及历史文本，分页前去重。独立电子刊无需关联，排除在待关联之外。"""
     query = db.query(OrderSource)
     if kind:
         query = query.filter(OrderSource.kind == kind)
@@ -64,7 +64,7 @@ def list_sources(search: str | None = None, pending: bool = False, order_id: int
         query = query.filter(OrderSource.id.in_(source_search_ids(search)))
     linked = select(OrderSourceLink.source_id).where(OrderSourceLink.active == 1)
     if pending:
-        query = query.filter(~OrderSource.id.in_(linked))
+        query = query.filter(OrderSource.kind != "digital", ~OrderSource.id.in_(linked))
     if order_id is not None:
         query = query.filter(OrderSource.id.in_(linked.where(OrderSourceLink.order_id == order_id)))
     total = query.count()

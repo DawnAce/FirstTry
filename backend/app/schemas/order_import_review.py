@@ -91,6 +91,12 @@ class ImportItemOut(BaseModel):
     coverage_end_date: str | None
 
 
+class DualSubscriptionSplit(BaseModel):
+    cbj_index: int = Field(ge=0)
+    business_school_index: int = Field(ge=0)
+    quantity: int = Field(gt=0)
+
+
 class ImportRowOut(BaseModel):
     external_order_no: str
     recipient_name: str
@@ -104,6 +110,7 @@ class ImportRowOut(BaseModel):
     delivery_overridden_to_zto: bool
     warnings: list[str]
     items: list[ImportItemOut]
+    dual_subscription_splits: list[DualSubscriptionSplit] = Field(default_factory=list)
     unresolved_product: str | None
     source_id: int | None
     source_snapshot: dict[str, Any]

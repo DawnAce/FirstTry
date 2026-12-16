@@ -73,15 +73,21 @@ def _orders(q: str) -> Select:
     closed = or_(voided, cancelled_or_refunded)
     limit = case((closed, ZERO), else_=_positive(Order.total_amount - Order.refunded_amount))
     issued = func.coalesce(inv.issued, ZERO)
+    # SQLite 的分次冲红汇总可能产生浮点尾差，先按分取整再判断正负。
+    net_invoiced = func.round(issued - func.coalesce(inv.reversed, ZERO), 2, type_=MONEY)
+    balance = func.round(limit - net_invoiced, 2, type_=MONEY)
     invoice_balance = case(
-        (inv.unknown_normal == 1, ZERO),
-        (or_(Order.invoice_required, inv.order_id.is_not(None)), _positive(limit - issued)),
+        (or_(inv.unknown_normal == 1, inv.unknown_red == 1, net_invoiced < 0), ZERO),
+        (or_(Order.invoice_required, inv.order_id.is_not(None)), _positive(balance)),
         else_=ZERO,
     )
-    excess = case((inv.unknown_normal == 1, Order.refunded_amount), else_=issued - limit)
+    excess = case(
+        (inv.unknown_normal == 1, func.round(Order.refunded_amount - inv.reversed, 2, type_=MONEY)),
+        else_=-balance,
+    )
     reversal_balance = case(
         (and_(inv.normal_count > 0, Order.refunded_amount > 0, inv.unknown_red == 0),
-         _positive(excess - inv.reversed)),
+         _positive(excess)),
         else_=ZERO,
     )
     net = Order.paid_amount - Order.refunded_amount

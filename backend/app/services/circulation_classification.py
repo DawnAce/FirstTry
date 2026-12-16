@@ -14,8 +14,10 @@ from app.models import (
     OrderStatus, PostalDelivery, Publication, PublicationFormat, ShippingDetail,
     ShippingDetailSourceType, SubscriptionTerm,
 )
+from app.models.order_item import DeliveryMethod
 from app.services.financial_entity_service import is_corporate
-from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES
+from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES, targets_by_date
+from app.services.postal_overlap_service import possible_overlaps, unlinked_deliveries
 
 
 @dataclass(frozen=True)
@@ -242,11 +244,43 @@ def postal_breakdown(db: Session, issue: Issue) -> PostalBreakdown:
     return postal_breakdowns(db, [issue])[issue.issue_number]
 
 
+def _unlinked_extension_days(db: Session, days: set[date]) -> set[tuple[int, date]]:
+    """可疑赠期进入待核对。仅正式关联后才能依订单中的赠期依据归入免费发行。"""
+    terms = db.query(OrderItem, Order.source_platform).join(OrderItem.order).options(load_only(
+        OrderItem.subscription_term, OrderItem.coverage_start_date, OrderItem.coverage_end_date, OrderItem.notes,
+    )).filter(
+        Order.status == OrderStatus.active,
+        OrderItem.status == OrderItemStatus.active, OrderItem.delivery_method == DeliveryMethod.post_office,
+        OrderItem.publication == Publication.cbj, OrderItem.publication_format == PublicationFormat.paper,
+        OrderItem.subscription_term.in_([SubscriptionTerm.half_year, SubscriptionTerm.one_year]),
+        OrderItem.coverage_start_date <= max(days), OrderItem.coverage_end_date >= min(days),
+    )
+    extended = {
+        (item.id, day): platform for item, platform in terms for day in days if _extension(item, day)
+    }
+    if not extended:
+        return set()
+    targets = targets_by_date(db, extended)
+    names = {target.recipient_name for group in targets.values() for target in group}
+    rows = unlinked_deliveries(db, names, min(days), max(days))
+    review = set()
+    for (item_id, day), group in targets.items():
+        for target in group:
+            for row in possible_overlaps(
+                rows, publication=Publication.cbj, platform=extended[item_id, day],
+                name=target.recipient_name, phone=target.recipient_phone, address=target.recipient_address,
+                start=day, end=day,
+            ):
+                review.add((row.id, day))
+    return review
+
+
 def postal_breakdowns(db: Session, issues: list[Issue]) -> dict[int, PostalBreakdown]:
     """同一投递段只读取一次，按各出版日拆分邮发凭证，不能额外累计。"""
     if not issues:
         return {}
     days = [issue.publish_date for issue in issues]
+    review = _unlinked_extension_days(db, set(days))
     # 起投当日即换人时，旧段保留了一条起止同日的历史记录。当日只计交接后的新段。
     successor = aliased(PostalDelivery)
     handover = db.query(func.min(successor.coverage_start_date)).filter(
@@ -286,7 +320,10 @@ def postal_breakdowns(db: Session, issues: list[Issue]) -> dict[int, PostalBreak
             if item and item.status == OrderItemStatus.cancelled:
                 excluded[issue.issue_number] += row.copies
             else:
-                scenes[issue.issue_number][_postal_scene(row, item, issue)] += row.copies
+                scene = _postal_scene(row, item, issue)
+                if scene == "postal" and (row.id, day) in review:
+                    scene = "pending"
+                scenes[issue.issue_number][scene] += row.copies
     return {
         number: PostalBreakdown(expected=sum(counts.values()) + excluded[number], scenes=dict(counts),
                                 excluded=excluded[number])

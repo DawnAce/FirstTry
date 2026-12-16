@@ -1,11 +1,15 @@
 """中通计划的唯一筛选口径。实际寄出记录和库存补发各自保留。"""
 
 from fastapi import HTTPException
-from sqlalchemy import and_, exists, func, or_
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session, raiseload
 from sqlalchemy.sql import ColumnElement
 
-from app.models import Order, OrderStatus, ShippingDetail, ShippingDetailSourceType, ShippingDetailSyncStatus, ShippingPackage
+from app.models import (
+    FulfillmentAllocation, FulfillmentTarget, Order, OrderItem, OrderItemStatus, OrderStatus,
+    ShippingDetail, ShippingDetailSourceType, ShippingDetailSyncStatus, ShippingPackage,
+)
+from app.models.order_item import Publication, PublicationFormat
 from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES
 from app.models.channel_delivery import ChannelDeliveryEvent
 
@@ -35,15 +39,46 @@ def shipped_detail_row() -> ColumnElement[bool]:
     )
 
 
+def shipping_item_id() -> ColumnElement[int]:
+    """兼容只保留履约目标引用的早期发货计划。"""
+    target_item = select(FulfillmentTarget.order_item_id).where(
+        FulfillmentTarget.id == ShippingDetail.fulfillment_target_id,
+    ).correlate(ShippingDetail).scalar_subquery()
+    return func.coalesce(ShippingDetail.order_item_id, target_item)
+
+
+def eligible_shipping_item() -> ColumnElement[bool]:
+    """已移除明细只保留原履约方案截止期以前的计划，独立手工行按原口径。"""
+    before_removal = exists().where(
+        FulfillmentAllocation.order_item_id == OrderItem.id,
+        FulfillmentAllocation.effective_until_issue >= ShippingDetail.issue_number,
+        or_(FulfillmentAllocation.effective_from_issue.is_(None),
+            FulfillmentAllocation.effective_from_issue <= ShippingDetail.issue_number),
+    ).correlate(ShippingDetail, OrderItem)
+    return or_(
+        and_(ShippingDetail.order_item_id.is_(None), ShippingDetail.fulfillment_target_id.is_(None)),
+        exists().where(
+            OrderItem.id == shipping_item_id(),
+            OrderItem.order_id == ShippingDetail.order_id,
+            OrderItem.publication == Publication.cbj,
+            OrderItem.publication_format == PublicationFormat.paper,
+            or_(OrderItem.status == OrderItemStatus.active, before_removal),
+        ).correlate(ShippingDetail),
+    )
+
+
 def valid_shipping_plan_row() -> ColumnElement[bool]:
     """含本期库房留存。取消、全退只停未寄，已寄历史可继续对账。"""
     effective_order = exists().where(
         Order.id == ShippingDetail.order_id,
         Order.status != OrderStatus.void,
         or_(
-            Order.commercial_status.is_(None),
-            Order.commercial_status.notin_(NON_SHIPPABLE_COMMERCIAL_STATUSES),
             shipped_detail_row(),
+            and_(
+                or_(Order.commercial_status.is_(None),
+                    Order.commercial_status.notin_(NON_SHIPPABLE_COMMERCIAL_STATUSES)),
+                eligible_shipping_item(),
+            ),
         ),
     ).correlate(ShippingDetail)
     return and_(

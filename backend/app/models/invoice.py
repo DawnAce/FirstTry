@@ -25,10 +25,9 @@ class InvoiceType(str, enum.Enum):
 class Invoice(Base):
     """订单发票登记（开票 + 退款冲红追踪）。
 
-    只做登记 / 追踪，不生成发票文件。一张订单可分次登记多条 ``normal``，但正票累计金额不得超过
-    订单应开金额；发生退款且已开票时再登记 ``red_reversal`` 表示冲红。某订单「是否需要冲红」由 ``finance_service`` 推导
-    （已有 normal + ``order.refunded_amount`` > 0 + 尚无 red_reversal），不存字段。每条登记可选归档
-    一份电子发票附件，文件通过鉴权接口读取，不做静态暴露。
+    只做登记 / 追踪，不生成发票文件。正票可分次登记，累计正票扣除已冲红后的净额受
+    有效可开上限约束。待开票及需冲红差额由 ``finance_service`` 根据订单与票据实时推导。
+    每条登记可选归档一份电子发票附件，文件通过鉴权接口读取，不做静态暴露。
     """
 
     __tablename__ = "invoices"
