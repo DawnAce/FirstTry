@@ -24,10 +24,11 @@ from app.models import (
 from app.models.fulfillment_target import TargetStatus
 from app.models.order import OrderStatus
 from app.services.order_delivery_policy import (
-    NON_SHIPPABLE_COMMERCIAL_STATUSES, postal_target_clause, refund_delivery_stops,
+    NON_SHIPPABLE_COMMERCIAL_STATUSES, item_cutoff, postal_target_clause, refund_cutoffs,
     targets_by_date, targets_on_date,
 )
 from app.services.postal_delivery_service import next_delivery_number, period_mismatch_detail, postal_recipient_on
+from app.services.postal_overlap_service import possible_overlaps, unlinked_deliveries
 from app.models.order_item import (
     DeliveryMethod,
     FulfillmentType,
@@ -313,27 +314,6 @@ def link_deliveries_for_order(db: Session, order: Order) -> dict:
     )
 
 
-def _refund_cutoffs(
-    db: Session, order_ids: set[int], *, lock: bool,
-) -> dict[tuple[int, int | None], date]:
-    """原坑位允许赠阅收完。新投递段只能覆盖停发前的权益。"""
-    stops = refund_delivery_stops(db, order_ids, lock=lock)
-    issues = {number for entries in stops.values() for _, number in entries if number is not None}
-    dates = {}
-    if issues:
-        query = db.query(PublicationSchedule.issue_number, PublicationSchedule.publish_date).filter(
-            PublicationSchedule.issue_number.in_(issues), PublicationSchedule.is_suspended.is_(False),
-        )
-        dates = dict((query.with_for_update() if lock else query).all())
-    cutoffs = {}
-    for order_id, entries in stops.items():
-        for item_id, number in entries:
-            scope = (order_id, item_id)
-            # 无期号的整条明细停发，或旧记录无法对应正式期号，都不得自动续投。
-            cutoffs[scope] = min(cutoffs.get(scope, date.max), dates.get(number, date.min))
-    return cutoffs
-
-
 def _renewal_candidates(
     db: Session,
     month_start: date,
@@ -467,7 +447,7 @@ def _renewal_rows(
         )
         relevant = (query.populate_existing().with_for_update() if lock else query).all()
 
-    cutoffs = _refund_cutoffs(db, order_ids, lock=lock)
+    cutoffs = refund_cutoffs(db, order_ids, lock=lock)
     bounds = {
         number for _, _, target in candidates
         for version in (target.allocation, target)
@@ -482,7 +462,7 @@ def _renewal_rows(
     split_months: dict[int, set[date]] = defaultdict(set)
     for order, item, target in candidates:
         start, end = _proposed_segment(item, month_start)
-        cutoff = min(cutoffs.get((order.id, None), date.max), cutoffs.get((order.id, item.id), date.max))
+        cutoff = item_cutoff(cutoffs, order.id, item.id)
         if cutoff <= max(start, item.coverage_start_date):
             continue
         end = min(end, cutoff - timedelta(days=1))
@@ -508,12 +488,15 @@ def _renewal_rows(
             windows[target.id] = (start, end)
     candidates = [row for row in candidates if row[2].id in windows]
     changes_by_delivery: dict[int, list[PostalAddressChange]] = defaultdict(list)
-    if relevant and not summary_only:
+    names = {target.recipient_name for _, _, target in candidates}
+    if relevant:
         for change in db.query(PostalAddressChange).filter(
             PostalAddressChange.postal_delivery_id.in_([row.id for row in relevant]),
             PostalAddressChange.applied_to_order.is_(True),
         ):
             changes_by_delivery[change.postal_delivery_id].append(change)
+            names.update([change.old_name, change.snap_name, change.new_name])
+    unlinked = unlinked_deliveries(db, names, month_start, date(month_start.year, 12, 31), lock=lock)
     linked_ids = {row.fulfillment_target_id for row in relevant if row.fulfillment_target_id}
     allocations = {}
     if linked_ids:
@@ -576,6 +559,17 @@ def _renewal_rows(
                 and (overlap.copies or 0) >= (target.quantity or 1)):
             covered += 1
             continue
+        # 中间缺月只补到下一条已有投递段之前。无来源号的旧段不得隐式抵扣或扩写。
+        for delivery in matches:
+            if delivery.coverage_start_date and month_end < delivery.coverage_start_date <= segment_end:
+                segment_end = delivery.coverage_start_date - timedelta(days=1)
+        name, phone, address, postal_code = postal_recipient_on(
+            target, segment_start, [change for rec in matches for change in changes_by_delivery[rec.id]],
+        )
+        possible = possible_overlaps(
+            unlinked, platform=order.source_platform, publication=item.publication,
+            name=name, phone=phone, address=address, start=segment_start, end=segment_end,
+        )
         previous_version = next((
             row for row in related
             if row.order_item_id == item.id and row.fulfillment_target_id
@@ -589,6 +583,10 @@ def _renewal_rows(
             reason = "同一订阅的其他履约版本已登记投递，请核对原段截止日期"
         elif overlap:
             reason = "同源投递记录需核对关联、日期或份数"
+        elif possible:
+            overlap = possible[0]
+            reason = (f"发现 {len(possible)} 条可能重叠的无来源号台账，请在投递明细核对"
+                      f" {overlap.year}-{overlap.delivery_no} 的来源单号和订期")
         elif month_start in split_months[item.id]:
             reason = "月中换版涉及两段投递，请核对当月份数及分段金额"
         status = "needs_link" if reason else "pending"
@@ -603,13 +601,6 @@ def _renewal_rows(
         previous = max(
             (delivery for delivery in matches if delivery.coverage_end_date and delivery.coverage_end_date < month_start),
             key=lambda rec: rec.coverage_end_date, default=None,
-        )
-        # 中间缺月只补到下一条已有投递段之前，避免重叠。
-        for delivery in matches:
-            if delivery.coverage_start_date and month_end < delivery.coverage_start_date <= segment_end:
-                segment_end = delivery.coverage_start_date - timedelta(days=1)
-        name, phone, address, postal_code = postal_recipient_on(
-            target, segment_start, [change for rec in matches for change in changes_by_delivery[rec.id]],
         )
         rows.append({
             "status": status,

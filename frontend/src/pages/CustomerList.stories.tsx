@@ -104,6 +104,30 @@ export const Loaded: Story = {
   },
 }
 
+let listFails = true
+export const ListRetry: Story = {
+  name: '客户列表 · 加载失败后重试',
+  beforeEach: () => { listFails = true },
+  parameters: {
+    msw: {
+      handlers: [
+        http.get('/api/customers', () => listFails
+          ? HttpResponse.json({ detail: '合成收报人查询暂不可用' }, { status: 500 }) : HttpResponse.json(list)),
+      ],
+    },
+  },
+  play: async ({ canvas, userEvent }) => {
+    await expect(await canvas.findByText('合成收报人查询暂不可用')).toBeVisible()
+    await expect(canvas.queryByText(/暂无收报人/)).not.toBeInTheDocument()
+    listFails = false
+    const retry = canvas.getByRole('button', { name: /重\s*试/ })
+    retry.focus()
+    await userEvent.keyboard('{Enter}')
+    await expect(await canvas.findByText('测试收报人甲')).toBeVisible()
+    await expect(canvas.queryByText('合成收报人查询暂不可用')).not.toBeInTheDocument()
+  },
+}
+
 export const DetailDrawer: Story = {
   name: '客户详情抽屉 · 多地址',
   parameters: { msw: { handlers: [listHandler, detailHandler] } },
@@ -250,6 +274,9 @@ export const DetailDrawerEmpty: Story = {
     const drawer = within(await within(document.body).findByRole('dialog'))
     await expect(await drawer.findByText('暂无在订履约明细')).toBeVisible()
     await expect(drawer.getByText('0 条')).toBeVisible()
+    await expect(drawer.queryByText(alternateAddress)).not.toBeInTheDocument()
+    await expect(drawer.queryByRole('button', { name: '复制常用收件地址' })).not.toBeInTheDocument()
+    await expect(drawer.queryByText('在订收报人')).not.toBeInTheDocument()
   },
 }
 

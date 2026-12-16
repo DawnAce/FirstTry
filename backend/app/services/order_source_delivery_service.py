@@ -20,7 +20,9 @@ from app.schemas.order_source import SourceDeliveryIn, SourceDeliveryUndoIn
 from app.services.order_source_service import get_source, bump_version, source_event, target_version, _sql_normalize, normalize
 from app.services.order_source_finance_service import finance_state
 from app.services.order_event_logger import log_event
-from app.services.order_delivery_policy import applies_to_issue, managed_target_ids, target_channel
+from app.services.order_delivery_policy import (
+    applies_to_issue, item_cutoff, managed_target_ids, refund_cutoffs, target_channel,
+)
 from app.services.postal_delivery_service import address_histories, postal_recipient_on
 
 
@@ -77,11 +79,19 @@ def first_issue(db: Session, item: OrderItem) -> PublicationSchedule:
     return first
 
 
+def _cutoff(db: Session, order: Order, item: OrderItem, *, lock: bool = False) -> date:
+    if order.id is None:  # 同批导入的订阅草稿尚无退款流水。
+        return date.max
+    return item_cutoff(refund_cutoffs(db, {order.id}, lock=lock), order.id, item.id)
+
+
 def options(db: Session, source_id: int, link_id: int) -> dict:
     source, link, order, item, target, allocation = _load(db, source_id, link_id)
+    cutoff = _cutoff(db, order, item)
     rows = db.query(PublicationSchedule).filter(
         PublicationSchedule.issue_number.isnot(None), PublicationSchedule.is_suspended.is_(False),
         PublicationSchedule.publish_date > date.today(),
+        PublicationSchedule.publish_date < cutoff,
         PublicationSchedule.publish_date >= item.coverage_start_date,
         PublicationSchedule.publish_date <= item.coverage_end_date).order_by(PublicationSchedule.publish_date).all()
     rows = [row for row in rows if applies_to_issue(allocation, row.issue_number)
@@ -183,6 +193,10 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
     if _channel(db, item, target) == data.shipping_channel:
         raise HTTPException(409, "当前目标已使用该投递方式，无需重复转换")
     schedule = _schedule(db, item, data.effective_from_issue, lock)
+    cutoff = _cutoff(db, order, item, lock=lock)
+    if schedule.publish_date >= cutoff:
+        raise HTTPException(409, "所选刊期已在退款停发范围内，请核对订阅明细与停发期号")
+    delivery_end = min(item.coverage_end_date, cutoff - timedelta(days=1))
     if not applies_to_issue(allocation, data.effective_from_issue):
         raise HTTPException(409, "生效刊期超出当前履约版本，请重新选择")
     if data.scope == "full_period" and schedule.issue_number != first_issue(db, item).issue_number:
@@ -217,9 +231,12 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
                 "allocation": [allocation.id, allocation.version_no, allocation.effective_from_issue, allocation.effective_until_issue],
                 "link": [link.id, link.target_id, link.delivery_from_issue, link.amount, link.refund_amount],
                 "allocations": [(row.target_id, row.amount, row.refund_amount) for row in links],
-                "issue": [schedule.id, schedule.issue_number, schedule.publish_date],
+                "issue": [schedule.id, schedule.issue_number, schedule.publish_date], "delivery_end": delivery_end,
                 "postal": [_postal_state(row) for row in postal], "selected": sorted(selected), "channel": data.shipping_channel, "scope": data.scope}
-    return {"expected_state": _digest(evidence), "effective_date": schedule.publish_date,
+    duration = "补拍数量不代表剩余刊期；新安排沿用原订阅份数与截止日。"
+    if delivery_end < item.coverage_end_date:
+        duration = f"按退款停发记录，新安排只投递至 {delivery_end.isoformat()}，份数沿用原订阅。"
+    return {"expected_state": _digest(evidence), "effective_date": schedule.publish_date, "delivery_end": delivery_end,
             "postal_until_date": schedule.publish_date - timedelta(days=1), "order_id": order.id,
             "target_id": target.id, "recipient_name": recipient[0],
             "recipient_phone": recipient[1], "recipient_address": recipient[2], "recipient_postal_code": recipient[3],
@@ -229,7 +246,7 @@ def preview(db: Session, source_id: int, data: SourceDeliveryIn, lock: bool = Fa
                 "recipient_address": row.recipient_address, "start": row.coverage_start_date,
                 "end": row.coverage_end_date, "required": row.id in required, "selected": row.id in selected} for row in postal],
             "warnings": ["请核对邮局实际停投/起投手续。此操作不向邮局发送指令，也不自动生成中通发货行。",
-                         "补拍数量不代表剩余刊期；新安排沿用原订阅份数与截止日。"]}
+                         duration]}
 
 
 def apply(db: Session, source_id: int, data: SourceDeliveryIn, operator_id: int | None) -> OrderSource:
@@ -279,7 +296,7 @@ def apply(db: Session, source_id: int, data: SourceDeliveryIn, operator_id: int 
             external_order_no=order.external_order_no, source_type=PostalDeliverySourceType.order_generated,
             recipient_name=new.recipient_name, recipient_phone=new.recipient_phone,
             recipient_address=new.recipient_address, recipient_postal_code=new.recipient_postal_code,
-            copies=new.quantity, coverage_start_date=result["effective_date"], coverage_end_date=item.coverage_end_date,
+            copies=new.quantity, coverage_start_date=result["effective_date"], coverage_end_date=result["delivery_end"],
             product="中国经营报", source_channel=canonical_platform(order.source_platform), created_by=operator_id,
             notes=f"来源交易 {source.external_order_no} 转投更正；请确认邮局实际起投")
         db.add(record)
@@ -315,7 +332,16 @@ def undo(db: Session, source_id: int, data: SourceDeliveryUndoIn, operator_id: i
     item = current(db.query(OrderItem).filter_by(id=link.order_item_id)).one()
     new = current(db.query(FulfillmentTarget).filter_by(id=change.to_target_id)).one()
     old = current(db.query(FulfillmentTarget).filter_by(id=change.from_target_id)).one()
-    _schedule(db, item, change.effective_from_issue, apply)
+    schedule = _schedule(db, item, change.effective_from_issue, apply)
+    cutoff = _cutoff(db, order, item, lock=apply)
+    if (order.status != OrderStatus.active or item.status != OrderItemStatus.active
+            or order.commercial_status in {OrderCommercialStatus.refunded, OrderCommercialStatus.cancelled}
+            or schedule.publish_date >= cutoff):
+        raise HTTPException(409, "订阅已停发或失效，不能恢复旧投递范围")
+    if cutoff != date.max and any(
+        not row["end"] or date.fromisoformat(row["end"]) >= cutoff for row in change.previous_state["postal"]
+    ):
+        raise HTTPException(409, "撤回会恢复停发范围内的邮局投递，请先核对原邮局台账")
     _guard_shipping(db, item, new, change.effective_from_issue, apply)
     if not data.reason.strip():
         raise HTTPException(422, "请填写撤回原因")
@@ -329,7 +355,7 @@ def undo(db: Session, source_id: int, data: SourceDeliveryUndoIn, operator_id: i
     current = json.loads(json.dumps([_postal_state(row) for row in postal], default=str))
     if current != change.previous_state["after_postal"]:
         raise HTTPException(409, "邮局记录已更新，请核对后从后续刊期更正")
-    digest = _digest([source.lock_version, change.id, target_version(order, item, new), current])
+    digest = _digest([source.lock_version, change.id, target_version(order, item, new), current, cutoff])
     if apply:
         if data.expected_state != digest:
             raise HTTPException(409, "撤回预览已变化，请重新核对")

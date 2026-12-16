@@ -1,7 +1,9 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import { demandKeys } from './channelDemands';
+import { customerQueryKeys } from './customers';
 import { channelReturnQueryKeys, invoiceQueryKeys, settlementQueryKeys } from './finance';
 import { orderQueryKeys } from './orders';
+import { sourceQueryKeys } from './orderSources';
 
 const reportPrefix = ['report'] as const;
 const reportSourcesPrefix = ['reportSources'] as const;
@@ -14,6 +16,8 @@ const shippingFulfillmentPrefix = ['shippingFulfillment'] as const;
 const waybillImportPrefix = ['waybillImportDraft'] as const;
 const logisticsOverview = ['logistics-overview'] as const;
 const circulationPrefix = ['circulation'] as const;
+const operationLogs = ['operationLogs'] as const;
+const recentOperations = [...operationLogs, 'recent-workbench'] as const;
 
 export const appQueryKeys = {
   orders: orderQueryKeys,
@@ -72,7 +76,7 @@ export function invalidateSettlementDomain(qc: QueryClient): Promise<void> {
 
 export function invalidateZtoBillingDomain(qc: QueryClient): Promise<void> {
   return invalidate(qc, [
-    appQueryKeys.ztoBilling, settlementQueryKeys.all, appQueryKeys.financeOverview, appQueryKeys.operations, ['operationLogs'],
+    appQueryKeys.ztoBilling, settlementQueryKeys.all, appQueryKeys.financeOverview, appQueryKeys.operations, operationLogs,
   ]);
 }
 
@@ -90,10 +94,10 @@ function issueKeys(issueId: number | undefined, ...prefixes: readonly QueryKey[]
   return prefixes.flatMap(prefix => issueId == null ? [prefix] : [[...prefix, issueId], [...prefix, String(issueId)]]);
 }
 
-function orders(orderId?: number): QueryKey[] {
+function orders(orderId?: number, analyticsKey: QueryKey = ['analytics', 'outstanding']): QueryKey[] {
   return [
     ...(orderId == null ? [orderQueryKeys.all] : [orderQueryKeys.lists(), orderQueryKeys.detail(orderId), appQueryKeys.orderPortal, appQueryKeys.subscriptionReminders]),
-    appQueryKeys.orderCoverage, ...circulationKeys, appQueryKeys.financeOverview, ['analytics', 'outstanding'],
+    appQueryKeys.orderCoverage, ...circulationKeys, appQueryKeys.financeOverview, analyticsKey,
   ];
 }
 
@@ -106,7 +110,7 @@ const postalKeys: readonly QueryKey[] = [
 
 function logistics(issueId?: number): QueryKey[] {
   return [
-    appQueryKeys.logisticsOverview,
+    appQueryKeys.logisticsOverview, operationLogs,
     ...issueKeys(issueId, shippingPrefix, shippingDetailsPrefix, shippingFulfillmentPrefix, waybillImportPrefix),
     // These are keyed by issueNumber, which cannot be derived from an issueId.
     shippingDetailsAllPrefix, ['issueGap'], ['issueRecon'], ['shippingDeferrals'], ['shippingCompanies'],
@@ -127,23 +131,23 @@ export function invalidateOrderDomain(qc: QueryClient, opts: OrderScope & {
   includeLogistics?: boolean;
 } = {}): Promise<void> {
   return invalidate(qc, [
-    ...orders(opts.orderId),
+    ...orders(opts.orderId, ['analytics']), customerQueryKeys.all, sourceQueryKeys.all, ['globalSearch'],
     ...(opts.includeFinance ? [invoiceQueryKeys.all] : []),
     ...(opts.includePostal ? postalKeys : []),
-    ...(opts.includeLogistics ? [...logistics(), reportPrefix] : []),
+    ...(opts.includeLogistics ? [...logistics(), reportPrefix] : [recentOperations]),
   ]);
 }
 
 // The orders prefix covers the specified order as well; do not refetch the same active detail twice.
 export const invalidateInvoiceDomain: (qc: QueryClient, opts?: OrderScope) => Promise<void> = qc =>
-  invalidate(qc, [invoiceQueryKeys.all, ...orders()]);
+  invalidate(qc, [invoiceQueryKeys.all, ...orders(), recentOperations]);
 
 export function invalidateLogisticsSyncDomain(qc: QueryClient, { orderId, issueId }: OrderScope & IssueScope = {}): Promise<void> {
   return invalidate(qc, [...orders(orderId), ...logistics(issueId), ...issueKeys(issueId, reportPrefix)]);
 }
 
 export function invalidatePostalChangeDomain(qc: QueryClient, { orderId }: OrderScope = {}): Promise<void> {
-  return invalidate(qc, [...postalKeys, ...orders(orderId)]);
+  return invalidate(qc, [...postalKeys, ...orders(orderId), customerQueryKeys.all, sourceQueryKeys.all]);
 }
 
 export function invalidateReportDomain(qc: QueryClient, { issueId }: IssueScope = {}): Promise<void> {

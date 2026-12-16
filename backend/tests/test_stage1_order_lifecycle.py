@@ -22,10 +22,11 @@ from app.models import (
     User,
     UserRole,
 )
-from app.schemas.order import OrderUpdate
+from app.schemas.order import OrderItemsUpdate, OrderItemUpdate, OrderUpdate
 from app.schemas.shipping_waybill import ConsolidatedPackageIn
 from app.services.order_service import cancel_order, record_payment, refund_order, update_order
-from app.services.order_shipping_batch_service import reconcile_issue
+from app.services.order_shipping_batch_service import apply_all_for_issue, reconcile_issue, ship_all_for_issue
+from app.services.shipping_plan import shipping_plan_total
 from app.services.order_shipping_sync_service import apply_order_shipping_sync, preview_order_shipping_sync
 from app.services.postal_renewal_service import generate_renewals, list_renewals
 from app.services.shipping_waybill_service import (
@@ -60,6 +61,51 @@ def _defer(db, issue, detail, target_issue, *, status="pending"):
     )
     db.add(deferral)
     return deferral
+
+
+def test_replace_item_stops_scheduled_rows_and_preserves_previous_issues(db):
+    past = seed_issue(db, 2653, date(2026, 5, 25))
+    earlier = seed_issue(db, 2654, date(2026, 6, 1))
+    effective = seed_issue(db, 2655, date(2026, 6, 8))
+    order, old, _, _ = seed_active_subscription_order(db)
+    sent = _detail(db, order, past)
+    before = _detail(db, order, earlier)
+    obsolete = _detail(db, order, effective)
+    obsolete.order_item_id = None  # 早期数据有的只保留履约目标 ID。
+    sent.shipped_quantity = 1
+    deferred = _defer(db, effective, obsolete, effective)
+    db.commit()
+    change = OrderUpdate(items_update=OrderItemsUpdate(
+        effective_from_issue=2655, change_reason="替换合成订单明细",
+        items=[OrderItemUpdate(
+            fulfillment_type="subscription", delivery_method="zto_mf",
+            coverage_start_date=old.coverage_start_date, coverage_end_date=old.coverage_end_date,
+            unit_price=195, subtotal=195, targets=[dict(
+                recipient_name="合成新目标", recipient_address="合成新地址", quantity=1,
+            )],
+        )],
+    ))
+    with pytest.raises(HTTPException) as exc:
+        update_order(db, order.id, change, can_manage_postal=False)
+    assert exc.value.status_code == 403
+    db.rollback()
+    obsolete.shipped_quantity = 1
+    db.flush()
+    with pytest.raises(HTTPException, match="实寄"):
+        update_order(db, order.id, change)
+    db.rollback()
+    update_order(db, order.id, change)
+    assert sent.shipped_quantity == 1 and shipping_plan_total(db, 2653) == 1
+    assert before.sync_status == ShippingDetailSyncStatus.synced
+    assert shipping_plan_total(db, 2654) == 1
+    assert obsolete.sync_status == ShippingDetailSyncStatus.orphaned
+    assert deferred.status == "cancelled"
+    assert apply_all_for_issue(db, 2655, operator_id=None).rows_created == 1
+    assert shipping_plan_total(db, 2655) == 1
+    assert ship_all_for_issue(db, 2655, date(2026, 6, 8), None).shipped_rows == 1
+    assert obsolete.shipped_at is None
+    event = db.query(OrderEvent).filter_by(event_type=OrderEventType.item_removed).one()
+    assert event.payload_json["orphaned_shipping_ids"] == [obsolete.id]
 
 
 def test_scoped_partial_refund_blocks_unplanned_issues_and_clears_only_affected_deferrals(db):

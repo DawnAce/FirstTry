@@ -50,7 +50,9 @@ from app.services.order_shipping_batch_service import (
     reconcile_issue,
     ship_all_for_issue,
 )
-from app.services.order_shipping_sync_service import apply_order_shipping_sync
+from app.services.order_shipping_sync_service import apply_order_shipping_sync, preview_order_shipping_sync
+from app.services.shipping_plan import shipping_plan_total
+from app.services.shipping_suspension_service import dispatchable_detail_ids
 
 
 @pytest.fixture
@@ -178,6 +180,43 @@ def test_apply_all_excludes_historical_archive(db):
     summary = apply_all_for_issue(db, 2655, operator_id=1)
     assert summary.orders_total == 1  # 历史归档单不纳入
     assert db.query(ShippingDetail).count() == 1
+
+
+def test_monthly_subscription_never_creates_weekly_newspaper_shipments(db):
+    _seed_issue(db, 2655, date(2026, 6, 1))
+    _seed_issue(db, 2656, date(2026, 6, 8))
+    order, item, _ = _mk_order(db, "ORD-BS")
+    item.publication = Publication.business_school
+    db.commit()
+
+    assert gap_report(db, 2655).total_orders == 0
+    assert apply_all_for_issue(db, 2655, operator_id=None).rows_created == 0
+    assert preview_order_shipping_sync(db, order.id, 2655).summary.candidates == 0
+    order.is_historical_archive = True
+    db.commit()
+    assert apply_all_issues_for_order(db, order.id, operator_id=None).issues_total == 0
+    assert db.query(ShippingDetail).count() == 0
+
+
+def test_legacy_weekly_plans_preserve_actuals_and_block_obsolete_unshipped_rows(db):
+    _seed_issue(db, 2655, date(2026, 6, 1))
+    _seed_issue(db, 2656, date(2026, 6, 8))
+    _, monthly, _ = _mk_order(db, "ORD-BS")
+    _, removed, _ = _mk_order(db, "ORD-REMOVED")
+    for issue_number in (2655, 2656):
+        apply_all_for_issue(db, issue_number, operator_id=None)
+    assert ship_all_for_issue(db, 2655, date(2026, 6, 1), None).shipped_rows == 2
+    monthly.publication = Publication.business_school
+    removed.status = "cancelled"
+    removed.allocations[0].effective_until_issue = 2655
+    db.commit()
+
+    assert shipping_plan_total(db, 2655) == 2
+    assert reconcile_issue(db, 2655).shipped_quantity == 2
+    assert shipping_plan_total(db, 2656) == 0
+    ids = [r.id for r in db.query(ShippingDetail).filter_by(issue_number=2656)]
+    assert dispatchable_detail_ids(db, ids, lock=True) == set()
+    assert ship_all_for_issue(db, 2656, date(2026, 6, 8), None).shipped_rows == 0
 
 
 def test_apply_all_conflict_order_reported_not_aborting_batch(db):

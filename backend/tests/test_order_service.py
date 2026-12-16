@@ -593,7 +593,11 @@ class _FakeCountMaxDb:
 
         def filter(self, *clauses, **kwargs):
             for clause in clauses:
-                key = getattr(getattr(clause, "left", None), "key", None)
+                left = getattr(clause, "left", None)
+                # 这组桩数据都有明细键，缺键时按目标回查的分支由 SQLite 集成用例覆盖。
+                if getattr(left, "name", None) == "coalesce":
+                    left = next(iter(left.clauses))
+                key = getattr(left, "key", None)
                 value = getattr(getattr(clause, "right", None), "value", None)
                 if key is not None:
                     self._filters.append((key, value))

@@ -83,7 +83,6 @@ import type {
 import { getApiErrorMessage } from '../api/errorMessage';
 import { appQueryKeys, invalidateLogisticsSyncDomain, invalidateOrderDomain, invalidatePostalChangeDomain } from '../api/invalidation';
 import { getIssues } from '../api/issues';
-import { sourceQueryKeys } from '../api/orderSources';
 import {
   applyAddressChange,
   createAddressChange,
@@ -213,7 +212,6 @@ function OrderDetailPage({ orderId }: { orderId: number }) {
 
   const invalidateOrderChanges = () => {
     void invalidateOrderDomain(queryClient, { orderId, includeFinance: true, includePostal: true, includeLogistics: true });
-    void queryClient.invalidateQueries({ queryKey: sourceQueryKeys.all });
   };
 
   const paymentMutation = useMutation({

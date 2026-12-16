@@ -109,10 +109,13 @@ describe('computeInvoiceReversalMetrics', () => {
     }
   });
 
-  it('uses the backend remaining amount when provided and calculates it from gross normal invoices otherwise', () => {
+  it('uses the backend remaining amount when provided and calculates it from net invoices otherwise', () => {
     const row = { ...sampleInvoiceOrder, normal_invoiced_amount: 30, invoices: [{ invoice_type: 'red_reversal', amount: '-10' }] } satisfies InvoiceReversalInput;
-    expect(computeInvoiceReversalMetrics(row)).toMatchObject({ remainingNormal: 20, netInvoiced: 20 });
+    expect(computeInvoiceReversalMetrics(row)).toMatchObject({ remainingNormal: 30, netInvoiced: 20 });
     expect(computeInvoiceReversalMetrics({ ...row, remaining_invoice_amount: '0.00' }).remainingNormal).toBe(0);
+    expect(computeInvoiceReversalMetrics({
+      ...row, invoices: [{ invoice_type: 'red_reversal', amount: null }],
+    }).remainingNormal).toBe(0);
   });
 
   it('uses authoritative reversal metrics when supplied by the caller', () => {
@@ -127,12 +130,18 @@ describe('computeInvoiceReversalMetrics', () => {
     expect(computeInvoiceReversalMetrics({ ...row, needs_red_reversal: true }).requiredRedReversal).toBe(50);
     expect(computeInvoiceReversalMetrics({ ...row, needs_red_reversal: false }).requiredRedReversal).toBe(0);
     expect(computeInvoiceReversalMetrics({ ...row, needs_red_reversal: true, invoices: [] }).requiredRedReversal).toBe(0);
+    expect(computeInvoiceReversalMetrics({
+      ...sampleInvoiceOrder, invoices: [...sampleInvoiceOrder.invoices, { invoice_type: 'red_reversal', amount: null }],
+    })).toMatchObject({ remainingNormal: 0, requiredRedReversal: 0 });
+    expect(computeInvoiceReversalMetrics({
+      ...sampleInvoiceOrder, commercial_status: 'cancelled', refunded_amount: 0,
+    })).toMatchObject({ remainingNormal: 0, requiredRedReversal: 0 });
   });
 
   it('rounds to cents and never reports a negative net balance or a second reversal after over-reversing', () => {
     expect(computeInvoiceReversalMetrics({ ...sampleInvoiceOrder, normal_invoiced_amount: '50.005' }).requiredRedReversal).toBe(0.01);
     const result = computeInvoiceReversalMetrics({ ...sampleInvoiceOrder, invoices: [{ invoice_type: 'red_reversal', amount: -71 }] });
-    expect(result).toMatchObject({ netInvoiced: 0, requiredRedReversal: 0 });
+    expect(result).toMatchObject({ netInvoiced: 0, requiredRedReversal: 0, remainingNormal: 0 });
   });
 });
 

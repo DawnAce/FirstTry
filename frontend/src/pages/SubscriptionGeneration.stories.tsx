@@ -17,7 +17,12 @@ const meta = {
     msw: { handlers: [
       http.get('/api/subscription/batches', () => HttpResponse.json([batch()])),
       http.get('/api/subscription/batches/9901', () => HttpResponse.json({ ...batch(), versions: [version()] })),
-      http.get('/api/subscription/batches/9901/artifacts', () => HttpResponse.json([])),
+      http.get('/api/subscription/batches/9901/artifacts', () => HttpResponse.json(activated ? [
+        { id: 301, version_id: 91, artifact_type: 'zip', filename: '合成测试.zip', is_historical: false },
+      ] : [])),
+      http.get('/api/subscription/artifacts/301/download', () => HttpResponse.json({
+        detail: '已生成的订报名单中有已转投的同批台账，请修正后重新生成。',
+      }, { status: 409 })),
       http.post('/api/subscription/imports/91/activate', () => {
         activated = true;
         return HttpResponse.json({ version: version(), postal_sync: { created: 0, updated: 0, archived: 0, replaced: 0, skipped_sent: 0 } });
@@ -29,6 +34,17 @@ const meta = {
 } satisfies Meta<typeof SubscriptionGeneration>;
 export default meta;
 type Story = StoryObj<typeof meta>;
+
+export const CheckBeforeDownload: Story = {
+  name: '下载遇到停投时显示台账核对提示',
+  globals: { theme: 'dark', density: 'compact' },
+  beforeEach: () => { activated = true; },
+  play: async () => {
+    const body = within(document.body);
+    await userEvent.click(await body.findByRole('button', { name: /下\s*载/ }));
+    await waitFor(() => expect(body.getByText('已生成的订报名单中有已转投的同批台账，请修正后重新生成。')).toBeVisible());
+  },
+};
 
 export const ActivateThenReview: Story = {
   name: '设为有效后自动核对并保留入口',

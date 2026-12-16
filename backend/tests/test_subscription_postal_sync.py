@@ -4,6 +4,7 @@ import io
 from datetime import date
 
 import pytest
+from fastapi import HTTPException
 from openpyxl import Workbook
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -20,6 +21,7 @@ from app.models import (
 )
 from app.services import attachment_service as att
 from app.services import postal_delivery_service as delivery_svc
+from app.services import subscription_generation_service as gen
 from app.services import subscription_import_service as imp
 from app.services import subscription_postal_sync_service as sync_svc
 from app.services import subscription_service as bs
@@ -226,12 +228,43 @@ def test_activated_list_does_not_restore_stopped_ledger_and_new_batch_is_indepen
     assert (protected.id, protected.is_archived, protected.coverage_end_date, protected.recipient_address, protected.order_id) == protected_state
     normal = db.query(PostalDelivery).filter_by(subscription_batch_id=batch.id, recipient_name="合成正常订户").one()
     assert normal.recipient_address == "北京市朝阳区合成路22号"
+    with pytest.raises(HTTPException) as conflict:
+        gen.generate(db, batch)
+    assert conflict.value.status_code == 409 and f"{year}-{protected.delivery_no}" in conflict.value.detail
+    corrected = imp.create_version(db, batch, [("A", "corrected.xlsx", _source_a(records[1:]))], operator_id=None)
+    bs.activate_version(db, corrected.id, operator_id=1)
+    assert gen.generate(db, batch).version_id == corrected.id
 
     new_batch, _ = _activate_batch(db, [(name, phone, "北京市朝阳区复购合成地址3号")], year=year, month=2)
     independent = db.query(PostalDelivery).filter_by(subscription_batch_id=new_batch.id, recipient_name=name).one()
     assert independent.id != protected.id and independent.order_id is None and not independent.is_archived
     assert independent.coverage_end_date == date(year, 12, 31)
+    assert gen.generate(db, new_batch).artifacts
     assert (protected.id, protected.is_archived, protected.coverage_end_date, protected.recipient_address, protected.order_id) == protected_state
+
+
+def test_postal_stop_while_rendering_does_not_publish_partial_files(db, monkeypatch):
+    from app.models import SubscriptionGenerationRun
+
+    batch, _ = _activate_batch(db, [("合成订户", "00000000003", "北京市合成街3号")])
+    original_store = att.store_file
+    paths = []
+
+    def stop_during_write(category, filename, content):
+        path = original_store(category, filename, content)
+        paths.append(att.resolve_path(path))
+        if len(paths) == 1:
+            db.query(PostalDelivery).update({PostalDelivery.slot_status: "pending_replacement"},
+                                           synchronize_session=False)
+        return path
+
+    monkeypatch.setattr(att, "store_file", stop_during_write)
+    with pytest.raises(HTTPException) as conflict:
+        gen.generate(db, batch)
+    assert conflict.value.status_code == 409
+    assert paths and not any(path.exists() for path in paths)
+    failed = db.query(SubscriptionGenerationRun).one()
+    assert failed.status.value == "failed" and not failed.artifacts
 
 
 # --- 历史导入「新值优先」 ---------------------------------------------------

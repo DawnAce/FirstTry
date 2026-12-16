@@ -12,6 +12,7 @@ import type { TableColumnsType, UploadFile } from 'antd';
 import type { Dayjs } from 'dayjs';
 import { useAuth } from '../contexts/AuthContext';
 import { invalidatePostalChangeDomain } from '../api/invalidation';
+import { getApiErrorMessage } from '../api/errorMessage';
 import {
   activateSubImport, createSubBatch, createSubImport, downloadSubArtifact, generateSubBatch,
   getSubBatch, getSubImportIssues, getSubImportRecords, listSubArtifacts, listSubBatches,
@@ -55,7 +56,7 @@ const ARTIFACT_LABEL: Record<string, string> = {
 };
 
 function errText(err: unknown): string {
-  return (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? '操作失败';
+  return getApiErrorMessage(err, '操作失败');
 }
 
 /** 新建批次弹窗 */
@@ -317,7 +318,8 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const artifactRow = (a: Artifact) => (
     <List.Item className="subscription-list-item" actions={canExportSensitive ? [
       <Button key="d" type="link" size="small" icon={<DownloadOutlined />}
-        onClick={() => downloadSubArtifact(a.id, a.filename).catch(() => message.error('下载失败'))}>下载</Button>,
+        onClick={() => downloadSubArtifact(a.id, a.filename).catch((e) =>
+          message.error(getApiErrorMessage(e, '下载失败')))}>下载</Button>,
     ] : undefined}>
       <List.Item.Meta
         title={<Space>{ARTIFACT_LABEL[a.artifact_type] ?? a.artifact_type}{a.region_name && <Tag>{a.region_name}</Tag>}</Space>}

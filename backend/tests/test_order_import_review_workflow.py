@@ -1,5 +1,6 @@
 """导入核对与运费归属：合成 Excel / SQLite，禁止连接业务库。"""
 import io
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -12,17 +13,21 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.order_import import router
 from app.api.order_coverage import router as coverage_router
+from app.api.order_sources import router as source_router
 from app.auth import get_current_user
 from app.database import Base, get_db
-from app.models import Order, OrderEvent, User
-from app.models.order_source import OrderSource, OrderSourceLink, OrderSourceVersion
+from app.models import Order, OrderEntryMethod, OrderEvent, OrderStatus, Product, User
+from app.models.order_item import BillingType, FulfillmentType, Publication
+from app.models.order_source import OrderSource, OrderSourceEvent, OrderSourceLink, OrderSourceVersion
 from app.models.user import UserRole
 from app.seeds.products import seed_products
+from app.services.search_service import global_search
 
 NATIVE = '《中国经营报》半年订阅（中通 周送）X1,单价:195'
 POSTAL = '《中国经营报》半年订阅（邮局周投）X1,单价:120'
 FEE = '《中国经营报》运费补拍（邮局转中通）X1,单价:30'
 BUNDLE = '《中国经营报》和《商学院》全年订阅（8折优惠）X1,单价:200'
+DIGITAL = '《商学院》合成电子刊X1,单价:36'
 
 
 @pytest.fixture
@@ -37,6 +42,7 @@ def env():
         app = FastAPI()
         app.include_router(router)
         app.include_router(coverage_router)
+        app.include_router(source_router)
         app.dependency_overrides[get_db] = lambda: db
         app.dependency_overrides[get_current_user] = lambda: user
         yield TestClient(app, raise_server_exceptions=False), db, user
@@ -178,6 +184,85 @@ def test_negative_split_cannot_be_acknowledged_and_actual_paid_is_preserved(env)
     order = db.query(Order).one()
     assert order.paid_amount == Decimal('200')
     assert sorted(item.subtotal for item in order.items) == [Decimal('80'), Decimal('120')]
+
+
+def test_multi_set_bundle_with_other_items_and_manual_invoice_split(env):
+    client, db, _ = env
+    product = '\n'.join([
+        '2026年1月刊《合成月刊》X1,单价:40',
+        '《中国经营报》和《商学院》全年订阅（8折优惠）X2,单价:576',
+        '利润薄如刀片X1,单价:218',
+    ])
+    rows = [('MULTI', product, 1410, '卖家已发货')]
+    data = preview(client, rows, settings={'mode': 'historical', 'gift_publication': 'cbj'})
+    row = data['rows'][0]
+    assert [Decimal(item['subtotal']) for item in row['items']] == [40, 480, 672, 0]
+    assert row['dual_subscription_splits'] == [{'cbj_index': 1, 'business_school_index': 2, 'quantity': 2}]
+    assert Decimal(row['money']['excluded']) == 218
+    assert review(client, data, 'MULTI', 'amount', amounts=['40', '384', '768'], reason=' ').status_code == 422
+    assert review(client, data, 'MULTI', 'amount', amounts=['40', '384', '700']).status_code == 422
+    response = review(client, data, 'MULTI', 'amount', amounts=['40', '384', '768'])
+    assert response.status_code == 200, response.text
+    updated = response.json()
+    assert updated['rows'][0]['dual_subscription_splits'] == row['dual_subscription_splits']
+    assert updated['rows'][0]['source_snapshot'] == row['source_snapshot']
+    assert commit(client, updated).status_code == 200
+    order = db.query(Order).one()
+    assert order.total_amount == order.paid_amount == 1410
+    assert sorted((item.unit_price, item.subtotal) for item in order.items) == [
+        (0, 0), (40, 40), (192, 384), (384, 768),
+    ]
+    assert preview(client, rows)['rows'][0]['decision'] == 'duplicate'
+
+
+def test_split_choices_only_for_matching_source_bundle_and_price(env):
+    client, _, _ = env
+    pair = '《中国经营报》和《商学院》全年订阅（8折优惠）X1,单价:576'
+    separate = '《中国经营报》全年订阅（邮局周投）X1,单价:240\n《商学院》全年订阅X1,单价:336'
+    data = preview(client, [
+        ('TWO-LINES', pair + '\n' + pair, 1152, '卖家已发货'),
+        ('SEPARATE', separate, 576, '卖家已发货'),
+        ('OTHER-PRICE', pair, 612, '卖家已发货'),
+        ('FULL', pair, 720, '卖家已发货'),
+        ('LOW', pair.replace('X1', 'X2'), 400, '卖家已发货'),
+        ('DISCOUNT', pair + '\n' + pair, 1100, '卖家已发货'),
+    ])
+    both, independent, other, full, low, discount = data['rows']
+    assert both['dual_subscription_splits'] == [
+        {'cbj_index': 0, 'business_school_index': 1, 'quantity': 1},
+        {'cbj_index': 2, 'business_school_index': 3, 'quantity': 1},
+    ]
+    assert all(not row['dual_subscription_splits'] for row in (independent, other, full, low, discount))
+    assert [Decimal(item['subtotal']) for item in other['items']] == [240, 372]
+    assert [Decimal(item['subtotal']) for item in full['items']] == [240, 480]
+    assert [Decimal(item['subtotal']) for item in low['items']] == [480, -80]
+    assert data['pending_review_count'] == 2
+    assert commit(client, data).status_code == 409
+
+
+@pytest.mark.parametrize(('list_price', 'amounts'), [(40, ['192', '384']), (0, ['0', '192', '384'])])
+def test_split_with_catalog_gift_accepts_paid_fields_and_legacy_full_list(env, list_price, amounts):
+    client, db, _ = env
+    db.add(Product(
+        code='SYNTHETIC-GIFT', display_name='合成赠品', publication=Publication.cbj,
+        fulfillment_type=FulfillmentType.gift, billing_type=BillingType.free_gift,
+    ))
+    db.commit()
+    product = f'合成赠品X1,单价:{list_price}\n《中国经营报》和《商学院》全年订阅（8折优惠）X1,单价:576'
+    data = preview(client, [('WITH-GIFT', product, 576, '卖家已发货')])
+    assert Decimal(data['rows'][0]['items'][0]['subtotal']) == 0
+    assert data['rows'][0]['dual_subscription_splits'] == [
+        {'cbj_index': 1, 'business_school_index': 2, 'quantity': 1},
+    ]
+    assert review(client, data, 'WITH-GIFT', 'amount', amounts=['576']).status_code == 409
+    with_price = review(client, data, 'WITH-GIFT', 'amount', amounts=['1', '191', '384'])
+    assert with_price.status_code == 422
+    assert '赠品' in with_price.json()['detail']
+    result = review(client, data, 'WITH-GIFT', 'amount', amounts=amounts)
+    assert result.status_code == 200, result.text
+    assert [Decimal(item['subtotal']) for item in result.json()['rows'][0]['items']] == [0, 192, 384]
+    assert commit(client, result.json()).status_code == 200
+    assert sorted(item.subtotal for item in db.query(Order).one().items) == [0, 192, 384]
 
 
 def test_stale_review_and_missing_review_version_rejected(env):
@@ -331,6 +416,158 @@ def test_review_permissions_owner_and_expired_session(env, monkeypatch):
     client.app.dependency_overrides[get_current_user] = lambda: user
     monkeypatch.setattr(order_import_cache, '_TTL_SECONDS', 0)
     assert review(client, data, 'SUB', 'status', value='paid').status_code == 400
+
+
+def test_cbj_digital_source_only_preserves_status_and_stays_out_of_fees(env):
+    client, db, user = env
+    user.role = UserRole.operator
+    db.commit()
+    rows = [('APP-DIGITAL', DIGITAL, 36, '已支付，卖家待发货')]
+    data = preview(client, rows, settings={'gift_publication': 'cbj'})
+    row = data['rows'][0]
+    assert row['decision'] == 'retain' and '电子刊' in row['reason']
+    assert not row['items'] and not row['is_shipping_fee']
+    assert data['counts']['retain'] == 1 and data['counts']['import'] == 0 and data['can_commit']
+    assert db.query(OrderSource).count() == 0
+    result = commit(client, data).json()
+    assert result['created'] == 0 and result['retained_sources'] == 1 and not result['fee_sources']
+    source = db.query(OrderSource).one()
+    assert source.kind == 'digital' and source.paid_amount == 36 and source.commercial_status == 'paid'
+    assert db.query(OrderSourceVersion).one().snapshot == row['source_snapshot']
+    assert db.query(OrderSourceLink).count() == db.query(Order).count() == 0
+    assert client.get('/api/order-sources?pending=true').json()['total'] == 0
+    assert client.get('/api/order-sources', params={'search': '电子刊'}).json()['total'] == 1
+    assert client.get('/api/order-sources/financial-summary').json()['fee_count'] == 0
+    assert '电子刊' in global_search(db, 'APP-DIGITAL')[0]['subtitle']
+    repeated = preview(client, rows)
+    assert repeated['counts']['duplicate'] == 1
+    assert commit(client, repeated).json()['retained_sources'] == 0
+    changed = preview(client, [('APP-DIGITAL', DIGITAL, 36, '部分退款')])
+    assert changed['counts']['source_update'] == 1
+    assert commit(client, changed, confirmed_source_updates=['APP-DIGITAL']).status_code == 403
+    user.role = UserRole.admin
+    db.commit()
+    assert commit(client, changed).status_code == 409
+    assert commit(client, changed, confirmed_source_updates=['APP-DIGITAL']).status_code == 200
+    db.refresh(source)
+    assert source.revision == 2 and source.commercial_status == 'partial_refund'
+    assert source.verified_refund_amount is None and db.query(Order).count() == 0
+
+
+def test_cbj_digital_guard_source_type_and_concurrent_new_business_order(env):
+    client, db, _ = env
+    data = preview(client, [('RETRY', DIGITAL, 36, '已完成')])
+    other = preview(client, [('RETRY', DIGITAL, 36, '已完成')])
+    assert commit(client, other).json()['retained_sources'] == 1
+    assert commit(client, data).json()['retained_sources'] == 0
+    assert db.query(OrderSourceVersion).count() == 1
+    for product in (FEE, POSTAL):
+        collision = preview(client, [('RETRY', product, 36, '已完成')])
+        assert not collision['can_commit']
+        assert collision['rows'][0]['decision'] == 'unresolved'
+        assert not collision['rows'][0]['is_shipping_fee']
+    assert db.query(OrderSourceLink).count() == 0
+    assert commit(client, preview(client, [('POST', FEE, 30, '已完成')])).status_code == 200
+    collision = preview(client, [('POST', DIGITAL, 36, '已完成')])
+    assert not collision['can_commit'] and collision['rows'][0]['decision'] == 'unresolved'
+
+    digital = preview(client, [('RACE', DIGITAL, 36, '已完成')])
+    db.add(Order(
+        external_order_no='RACE', order_date=date(2026, 1, 1), payer_name='合成测试',
+        entry_method=OrderEntryMethod.manual, status=OrderStatus.active,
+        source_platform='微信小程序', source_store='CBJ+',
+    ))
+    db.commit()
+    assert commit(client, digital).status_code == 409
+    assert db.query(OrderSource).filter_by(external_order_no='RACE').count() == 0
+
+
+@pytest.mark.parametrize('freight', [None, 0, 5])
+def test_cbj_ticket_does_not_hide_a_paid_digital_issue_or_turn_a_gift_into_a_purchase(env, freight):
+    client, db, _ = env
+    ticket = '合成论坛门票X1,单价:88'
+    shipping_line = '' if freight is None else f'\n运费X1,单价:{freight}'
+    rows = [
+        ('WITH-DIGITAL', ticket + '\n' + DIGITAL + shipping_line, 124 + (freight or 0), '已完成'),
+        ('WITH-GIFT', ticket + '\n赠送' + DIGITAL + shipping_line, 88 + (freight or 0), '已完成'),
+    ]
+    data = preview(client, rows)
+    assert [row['decision'] for row in data['rows']] == ['retain', 'skip_status']
+    assert not data['rows'][0]['is_shipping_fee']
+    assert commit(client, data).json()['retained_sources'] == 1
+    source = db.query(OrderSource).one()
+    assert source.kind == 'digital' and source.external_order_no == 'WITH-DIGITAL'
+    assert source.paid_amount == 124 + (freight or 0)
+    assert db.query(OrderSourceVersion).one().snapshot == data['rows'][0]['source_snapshot']
+    assert db.query(Order).count() == 0
+    assert preview(client, rows)['counts']['duplicate'] == 1
+
+
+def test_cbj_digital_skip_gifts_and_keep_mixed_order_in_balance(env):
+    client, db, _ = env
+    gift = '《商学院》电子刊X1,单价:0'
+    rows = [
+        ('ZERO', gift, 0, '已完成'),
+        ('GIFT', '赠送' + DIGITAL, 0, '已完成'),
+        ('TICKET', '合成论坛门票X1,单价:88', 88, '已完成'),
+        ('UNPAID', DIGITAL, 36, '待付款'),
+        ('CANCEL', DIGITAL, 36, '已取消'),
+        ('REFUND', DIGITAL, 36, '已退款'),
+        ('MIX', POSTAL + '\n' + DIGITAL + '\n' + gift, 156, '已完成'),
+        ('BONUS', POSTAL + '\n赠送' + DIGITAL, 120, '已完成'),
+        ('UNKNOWN', '合成未识别纸刊X1,单价:10\n' + DIGITAL, 46, '已完成'),
+    ]
+    data = preview(client, rows)
+    assert [row['decision'] for row in data['rows']] == ['skip_status'] * 5 + [
+        'retain', 'import', 'import', 'unresolved',
+    ]
+    assert Decimal(data['rows'][6]['money']['excluded']) == 36
+    assert Decimal(data['rows'][7]['money']['excluded']) == 0
+    assert any('电子刊' in note for note in data['rows'][6]['warnings'])
+    result = commit(client, data).json()
+    assert result['created'] == 2 and result['retained_sources'] == 1 and not result['fee_sources']
+    assert db.query(OrderSource).filter_by(kind='digital').one().commercial_status == 'refunded'
+    orders = {o.external_order_no: o for o in db.query(Order)}
+    for order in orders.values():
+        assert len(order.items) == 1 and order.items[0].subtotal == 120
+        assert '赠送' in order.notes and '电子刊' in order.notes
+    assert '购买' in orders['MIX'].notes and orders['MIX'].paid_amount == 156
+    assert '购买' not in orders['BONUS'].notes and orders['BONUS'].paid_amount == 120
+    assert all(not v.snapshot['notes'] for v in db.query(OrderSourceVersion))
+
+
+def test_cbj_digital_titles_distinguish_a_paid_paper_subscription_with_included_gift(env):
+    client, db, _ = env
+    rows = [
+        ('DIG-ONE', '《商学院》合成全年电子刊X1,单价:120.0', 120, '已完成'),
+        ('DIG-BOTH', '《商学院》+《中国经营报》全年电子刊X1,单价:288.0', 288, '已完成'),
+        ('PAPER-GIFT', '《商学院》全年订阅（赠合成电子刊）X1,单价:480.0', 480, '已完成'),
+        ('CHECK', '合成未知全年订阅（赠电子刊）X1,单价:480.0', 480, '已完成'),
+    ]
+    data = preview(client, rows)
+    assert [row['decision'] for row in data['rows']] == ['retain', 'retain', 'import', 'unresolved']
+    assert commit(client, data).json()['retained_sources'] == 2
+    paper = db.query(Order).one()
+    assert paper.external_order_no == 'PAPER-GIFT' and '赠送电子刊' in paper.notes
+    assert len(paper.items) == 1 and paper.items[0].subtotal == 480
+    assert paper.items[0].publication == Publication.business_school
+
+
+def test_cbj_digital_manual_status_and_date_are_audited_without_overwriting_raw_source(env):
+    client, db, _ = env
+    data = preview(client, [('MANUAL', DIGITAL, 36, '合成未知')], when=None)
+    assert not data['can_commit'] and data['rows'][0]['decision'] == 'unresolved'
+    dated = review(client, data, 'MANUAL', 'date', value='2026-01-15').json()
+    assert not dated['can_commit'] and dated['rows'][0]['decision'] == 'unresolved'
+    reviewed = review(client, dated, 'MANUAL', 'status', value='paid').json()
+    assert reviewed['can_commit'] and reviewed['rows'][0]['decision'] == 'retain'
+    assert commit(client, dated).status_code == 409
+    assert commit(client, reviewed).json()['retained_sources'] == 1
+    source = db.query(OrderSource).one()
+    assert source.kind == 'digital' and source.commercial_status == 'paid'
+    assert source.order_date.isoformat() == '2026-01-15'
+    assert db.query(OrderSourceVersion).one().snapshot == data['rows'][0]['source_snapshot']
+    assert [entry['kind'] for entry in db.query(OrderSourceEvent).one().payload['review_audit']] == ['date', 'status']
 
 
 def test_operator_import_can_review_new_orders_but_not_replace_source_history(env):

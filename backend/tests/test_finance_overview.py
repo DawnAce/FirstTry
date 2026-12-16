@@ -122,6 +122,9 @@ def test_sums_before_paging_independent_cash_and_invoice_and_returns(env):
     ("partial_refund", 20, [None], [5]),
     ("partial_refund", 20, [None], [20]),
     ("partial_refund", 20, [], []),
+    ("partial_refund", 5, [100], [-10]),
+    (None, 0, [100, 10], [-10]),
+    (None, 0, [Decimal("0.30")], [Decimal("0.10"), Decimal("-0.20")]),
 ])
 def test_invoice_consistent_with_existing_workbench(env, commercial, refund, normal, red):
     client, db = env

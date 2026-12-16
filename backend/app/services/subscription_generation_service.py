@@ -19,6 +19,7 @@ from decimal import Decimal
 from typing import List, Optional
 
 import openpyxl
+from fastapi import HTTPException
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, Side
 from openpyxl.worksheet.properties import PageSetupProperties
@@ -37,6 +38,7 @@ from app.models import (
 from app.services import attachment_service
 from app.services import subscription_calc_service as calc
 from app.services import subscription_import_service as import_svc
+from app.services.subscription_postal_sync_service import check_postal_export
 
 BASE_FONT = "宋体"
 FN = Font(name=BASE_FONT, size=11)
@@ -336,14 +338,10 @@ def _delete_stored_files(stored_paths: List[str]) -> None:
 
 
 def _generation_error(exc: Exception):
-    from fastapi import HTTPException
-
     return HTTPException(status_code=500, detail=f"生成失败：{exc}")
 
 
 def generate(db: Session, batch: SubscriptionBatch, *, operator_id: Optional[int] = None) -> SubscriptionGenerationRun:
-    from fastapi import HTTPException
-
     if batch.active_version_id is None:
         raise HTTPException(status_code=409, detail="批次尚无当前有效版本，请先上传并设为有效")
     version = next((v for v in batch.versions if v.id == batch.active_version_id), None)
@@ -353,6 +351,7 @@ def generate(db: Session, batch: SubscriptionBatch, *, operator_id: Optional[int
     records = [r for r in version.records if not r.excluded]
     if not records:
         raise HTTPException(status_code=409, detail="当前有效版本无有效明细，无法生成")
+    check_postal_export(db, batch, records)
 
     make_date = batch.make_date or date.today()
     N = import_svc.months_for(batch.start_month)
@@ -431,11 +430,13 @@ def generate(db: Session, batch: SubscriptionBatch, *, operator_id: Optional[int
         locked_batch = (
             db.query(SubscriptionBatch)
             .filter(SubscriptionBatch.id == batch_id)
+            .populate_existing()
             .with_for_update()
             .one()
         )
         if locked_batch.active_version_id != version_id:
-            raise RuntimeError("生成期间当前有效版本已变化，请基于新版本重新生成")
+            raise HTTPException(409, "生成期间当前有效版本已变化，请基于新版本重新生成")
+        check_postal_export(db, locked_batch, records, lock=True)
         run = SubscriptionGenerationRun(
             batch_id=batch_id,
             version_id=version_id,
@@ -476,6 +477,8 @@ def generate(db: Session, batch: SubscriptionBatch, *, operator_id: Optional[int
             started_at=started_at,
             error=exc,
         )
+        if isinstance(exc, HTTPException):
+            raise
         raise _generation_error(exc) from exc
 
     db.refresh(run)

@@ -145,6 +145,12 @@ def review(db: Session, session_id: str, request: ImportReviewIn, owner_id: int)
     payload["sources"] = [r for r in payload["sources"] if r["snapshot"]["external_order_no"] != number]
     if row.decision == "import":
         payload["sources"].append({"snapshot": display["source_snapshot"], "kind": "subscription", "expected_revision": None, "decision": "import"})
+    elif row.decision == "retain":
+        # 手工补齐的电子刊只保存来源，日期和状态的更正不覆盖上传原件。
+        payload["sources"].append({
+            "snapshot": display["source_snapshot"], "kind": "digital",
+            "expected_revision": None, "decision": "retain", "review_audit": deepcopy(audit),
+        })
     if rebuilt.issue_review_options:
         options = {r["issue_number"]: r for r in payload.get("issue_review_options", [])}
         if any(option["issue_number"] in options and options[option["issue_number"]] != option for option in rebuilt.issue_review_options):

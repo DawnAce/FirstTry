@@ -39,13 +39,13 @@ class InvoiceBase(BaseModel):
 
 
 class InvoiceCreate(InvoiceBase):
-    pass
+    amount: Optional[Decimal] = Field(default=None, max_digits=10, decimal_places=2)
 
 
 class InvoiceUpdate(BaseModel):
     invoice_type: Optional[InvoiceType] = None
     invoice_no: Optional[str] = Field(default=None, max_length=64)
-    amount: Optional[Decimal] = None
+    amount: Optional[Decimal] = Field(default=None, max_digits=10, decimal_places=2)
     issued_date: Optional[date] = None
     buyer_title: Optional[str] = None
     tax_no: Optional[str] = Field(default=None, max_length=64)

@@ -166,7 +166,7 @@ def test_preview_creates_candidate_for_active_subscription_order(db):
     assert row.quantity == 1
 
 
-def _move_reader(db, order, item, number, address, *, can_manage_shipping=True):
+def _move_reader(db, order, item, number, address, *, can_manage_shipping=True, coverage_end=None):
     from app.schemas.order import OrderItemsUpdate, OrderItemUpdate
     from app.services.order_service import update_order_items
 
@@ -174,11 +174,102 @@ def _move_reader(db, order, item, number, address, *, can_manage_shipping=True):
         effective_from_issue=number, change_reason="合成换址",
         items=[OrderItemUpdate(
             id=item.id, fulfillment_type=item.fulfillment_type, delivery_method=item.delivery_method,
-            coverage_start_date=item.coverage_start_date, coverage_end_date=item.coverage_end_date,
+            coverage_start_date=item.coverage_start_date, coverage_end_date=coverage_end or item.coverage_end_date,
             total_quantity=1, unit_price=item.unit_price, subtotal=item.subtotal,
             targets=[dict(recipient_name="合成收件人", recipient_address=address, quantity=1)],
         )],
     ), can_manage_shipping=can_manage_shipping)
+
+
+def test_target_only_plan_survives_repeat_sync_and_address_change(db):
+    from app.services.order_shipping_batch_service import apply_all_for_issue
+
+    seed_issue(db)
+    order, item, _, target = seed_active_subscription_order(db)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    plan = db.query(ShippingDetail).one()
+    plan.order_item_id = None
+    db.commit()
+
+    assert preview_order_shipping_sync(db, order.id, 2655).summary.to_create == 0
+    assert apply_all_for_issue(db, 2655, operator_id=None).rows_created == 0
+    _move_reader(db, order, item, 2655, "合成新地址")
+    assert plan.fulfillment_target_id == target.replaced_by_target_id
+    assert plan.address == "合成新地址"
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    assert db.query(ShippingDetail).one().id == plan.id
+
+
+def test_target_only_plan_prevents_excluding_its_issue(db):
+    seed_issue(db)
+    order, item, _, target = seed_active_subscription_order(db)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    plan = db.query(ShippingDetail).one()
+    plan.order_item_id = None
+    db.commit()
+
+    with pytest.raises(HTTPException, match="覆盖日期"):
+        _move_reader(db, order, item, 2655, "合成新地址", coverage_end=date(2026, 5, 31))
+    db.rollback()
+    assert plan.fulfillment_target_id == target.id
+
+
+def test_target_only_progress_is_consistent_and_scoped_to_the_order(db):
+    from app.services.order_service import compute_fulfillment_progress, compute_fulfillment_progresses
+
+    seed_issue(db)
+    order, item, _, target = seed_active_subscription_order(db)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    plan = db.query(ShippingDetail).one()
+    plan.order_item_id = None
+    plan.shipped_quantity = 1
+    db.add(ShippingDetail(
+        issue_number=2655, sheet_name="合成", channel="合成", name="合成手工记录",
+        quantity=1, shipped_quantity=1, fulfillment_target_id=target.id,
+    ))
+    db.commit()
+
+    single = compute_fulfillment_progress(db, item)
+    bulk = compute_fulfillment_progresses(db, order)[item.id]
+    assert (single.synced_count, single.shipped_count) == (1, 1)
+    assert (bulk.synced_count, bulk.shipped_count) == (1, 1)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    assert db.query(ShippingDetail).count() == 2
+
+
+def test_existing_duplicate_target_plans_block_resync_and_move(db):
+    seed_issue(db)
+    order, item, _, target = seed_active_subscription_order(db)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    db.add(ShippingDetail(
+        issue_number=2655, sheet_name="合成", channel="合成", name="合成旧计划", quantity=1,
+        order_id=order.id, fulfillment_target_id=target.id, source_type=ShippingDetailSourceType.order_generated,
+    ))
+    db.commit()
+
+    assert preview_order_shipping_sync(db, order.id, 2655).summary.conflicts == 1
+    with pytest.raises(HTTPException, match="多条发货明细"):
+        _move_reader(db, order, item, 2655, "合成新地址")
+    db.rollback()
+    assert db.query(ShippingDetail).filter_by(fulfillment_target_id=target.id).count() == 2
+
+
+def test_target_only_plan_never_rewrites_manual_input(db):
+    seed_issue(db)
+    order, _, _, _ = seed_active_subscription_order(db)
+    apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    plan = db.query(ShippingDetail).one()
+    plan.order_item_id = None
+    plan.source_type = ShippingDetailSourceType.manual
+    plan.address = "合成手工地址"
+    db.commit()
+
+    preview = preview_order_shipping_sync(db, order.id, 2655)
+    assert preview.summary.conflicts == 1 and preview.summary.to_create == 0
+    with pytest.raises(HTTPException) as rejected:
+        apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    assert rejected.value.status_code == 409
+    assert db.query(ShippingDetail).one().address == "合成手工地址"
 
 
 def test_address_version_preserves_sent_rows_and_never_duplicates_open_plans(db):
@@ -204,10 +295,14 @@ def test_address_version_preserves_sent_rows_and_never_duplicates_open_plans(db)
         _move_reader(db, order, item, 2655, "错误覆盖")
 
 
-def test_existing_plan_requires_shipping_permission_and_blocks_legacy_duplicate(db):
+@pytest.mark.parametrize("target_only", [False, True])
+def test_existing_plan_requires_shipping_permission_and_blocks_legacy_duplicate(db, target_only):
     seed_issue(db)
     order, item, allocation, first = seed_active_subscription_order(db)
     apply_order_shipping_sync(db, order.id, 2655, operator_id=None)
+    if target_only:
+        db.query(ShippingDetail).one().order_item_id = None
+        db.commit()
     with pytest.raises(HTTPException) as denied:
         _move_reader(db, order, item, 2655, "合成新地址", can_manage_shipping=False)
     assert denied.value.status_code == 403
@@ -217,6 +312,8 @@ def test_existing_plan_requires_shipping_permission_and_blocks_legacy_duplicate(
     # 模拟旧数据里，同期计划仍挂在上一版本。
     row = db.query(ShippingDetail).one()
     row.fulfillment_target_id = first.id
+    if target_only:
+        row.order_item_id = None
     row.address = first.recipient_address
     db.commit()
     preview = preview_order_shipping_sync(db, order.id, 2655)

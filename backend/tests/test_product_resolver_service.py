@@ -116,6 +116,18 @@ def test_bundle_fan_out_612():
     assert by_pub[Publication.business_school].subtotal == Decimal("372.00")
 
 
+def test_bundle_uses_fixed_price_per_set_and_preserves_the_actual_remainder():
+    product = _bundle_per_delivery()
+    product.components[0]["fixed_price"] = "238.50"
+    result = resolve_product([product], product.display_name, 2, Decimal("1152.01"))
+    paper, magazine = (leg.item for leg in result.items)
+    assert paper.total_quantity == magazine.total_quantity == 2
+    assert paper.unit_price == Decimal("238.50")
+    assert paper.subtotal == Decimal("477.00")
+    assert magazine.subtotal == Decimal("675.01")
+    assert not result.warnings
+
+
 def test_unmatched_routes_to_queue():
     res = resolve_product(_catalog(), "《中国经营报》季度尝鲜装", 1, Decimal("168"))
     assert res.matched is False

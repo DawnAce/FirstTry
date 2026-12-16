@@ -38,13 +38,14 @@ const meta = {
           rejectReview = false; data = { ...data, version: (data.version ?? 1) + 1 };
           return HttpResponse.json({ detail: '导入草稿已变化，请刷新核对内容后重试' }, { status: 409 });
         }
+        const amounts = [...(body.amounts ?? [])];
         data = { ...data, version: (data.version ?? 1) + 1, can_commit: true, pending_review_count: 0, rows: data.rows.map((row, rowIndex) => rowIndex > 0 ? row : { ...row, delivery_overridden_to_zto: false,
           ...(body.kind === 'status' ? { commercial_status: body.value } : {}),
           ...(body.kind === 'date' ? { order_date: body.value } : {}),
           reviews: row.reviews?.map(review => ({ ...review, value: body.value, status: 'confirmed' })),
-          items: row.items.map((item, index) => ({ ...item,
+          items: row.items.map(item => ({ ...item,
             ...(body.kind === 'delivery' ? { delivery_method: body.value, coverage_start_date: '2026-03-01' } : {}),
-            ...(body.kind === 'amount' ? { subtotal: body.amounts![index] } : {}),
+            ...(body.kind === 'amount' && item.billing_type !== 'free_gift' ? { subtotal: amounts.shift()! } : {}),
           })) }) };
         return HttpResponse.json(data);
       }),
@@ -270,6 +271,7 @@ export const AmountCorrection: Story = {
     await userEvent.click(canvas.getByRole('button', { name: '处理下一条' }));
     await userEvent.click(await body.findByRole('button', { name: '核对并处理' }));
     const first = body.getByLabelText(/明细 1 ·/); const second = body.getByLabelText(/明细 2 ·/);
+    await expect(body.queryByRole('button', { name: /报纸 192 元/ })).not.toBeInTheDocument();
     await userEvent.clear(first); await userEvent.type(first, '120.00');
     await userEvent.clear(second); await userEvent.type(second, '80.00');
     await userEvent.type(body.getByLabelText('核对依据'), '合成套餐优惠分摊');
@@ -279,6 +281,81 @@ export const AmountCorrection: Story = {
     await expect(reviewed.mock.lastCall![0].amounts.map(Number)).toEqual([120, 80]);
     await userEvent.click(body.getByRole('dialog').querySelector('.ant-modal-close') as HTMLElement);
     await expect(canvas.getByRole('button', { name: /确认导入/ })).toBeEnabled();
+  },
+};
+
+export const DigitalOnly: Story = {
+  name: '仅电子刊归入可导入，保留交易',
+  beforeEach: () => {
+    data = { ...data, can_commit: true, pending_review_count: 0, counts: { import: 0, retain: 1 }, rows: [{
+      ...normal, decision: 'retain', reason: '购买电子刊，仅保存交易原件', items: [], is_shipping_fee: false,
+    }] };
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await upload(canvasElement);
+    await userEvent.click(canvas.getByRole('button', { name: '可导入 1' }));
+    await expect(canvas.getByText(/新建 0 单 · 仅保存交易 1 笔/)).toBeVisible();
+    await expect(canvas.getByText(/购买电子刊/)).toBeVisible();
+    await expect(canvas.queryByText(/查看或关联订阅/)).not.toBeInTheDocument();
+    await expect(canvas.queryByRole('button', { name: /运费关联|查找关联订阅/ })).not.toBeInTheDocument();
+    await expect(canvas.getByRole('button', { name: '确认导入 1 笔' })).toBeEnabled();
+  },
+};
+
+export const DualSubscriptionSplit: Story = {
+  name: '混购双刊按套分摊，仅改对应明细并保留手工核对',
+  beforeEach: () => {
+    const annual = { ...normal.items[0], subscription_term: 'one_year', total_quantity: 2 };
+    const single = { ...normal.items[0], fulfillment_type: 'single_issue', publication: 'business_school', subtotal: '40.00', unit_price: '40.00' };
+    data.can_commit = true;
+    data.pending_review_count = 0;
+    data.rows = [{
+      ...normal,
+      paid_amount: '1450.00',
+      money: { paid: '1450.00', shipping: '0', excluded: '218.00', items: '1232.00' },
+      dual_subscription_splits: [{ cbj_index: 3, business_school_index: 2, quantity: 2 }],
+      items: [
+        { ...single, issue_label: '2026-01' },
+        { ...single, fulfillment_type: 'gift', billing_type: 'free_gift', subtotal: '0.00', unit_price: '0.00' },
+        { ...annual, publication: 'business_school', subtotal: '672.00', unit_price: '336.00', delivery_method: 'zto_mf' },
+        { ...annual, subtotal: '480.00', unit_price: '240.00' },
+        { ...single, issue_label: '2026-04' },
+      ],
+    }];
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await upload(canvasElement);
+    await userEvent.click(canvas.getByRole('button', { name: '核对／修改识别' }));
+    await userEvent.click(await body.findByRole('button', { name: '核对金额分摊' }));
+    const submit = body.getByRole('button', { name: '应用并确认核对' });
+    const options = within(body.getByRole('group', { name: /报纸明细 4、商学院明细 3/ }));
+    const alternative = options.getByRole('button', { name: /报纸 192 元/ });
+    const magazine = body.getByLabelText(/明细 3 ·/);
+    const paper = body.getByLabelText(/明细 4 ·/);
+    const first = body.getByLabelText(/明细 1 ·/);
+    const last = body.getByLabelText(/明细 5 ·/);
+    await userEvent.clear(first);
+    await userEvent.type(first, '35.00');
+    await userEvent.clear(last);
+    await userEvent.type(last, '45.00');
+    await userEvent.click(alternative);
+    await expect(paper).toHaveDisplayValue('384.00');
+    await expect(magazine).toHaveDisplayValue('768.00');
+    await userEvent.click(submit);
+    await body.findByText('请填写核对依据');
+    await expect(reviewed).not.toHaveBeenCalled();
+    options.getByRole('button', { name: /报纸 240 元/ }).focus();
+    await userEvent.keyboard('{Enter}');
+    await expect(paper).toHaveDisplayValue('480.00');
+    await expect(magazine).toHaveDisplayValue('672.00');
+    await userEvent.click(alternative);
+    await userEvent.type(body.getByLabelText('核对依据'), '核对合成开票明细');
+    await userEvent.click(submit);
+    await waitFor(() => expect(reviewed).toHaveBeenCalledTimes(1));
+    await expect(reviewed.mock.lastCall![0].amounts.map(Number)).toEqual([35, 768, 384, 45]);
   },
 };
 

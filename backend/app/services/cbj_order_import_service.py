@@ -7,13 +7,14 @@ OrderCreate to ``order_service.create_imported_order``.
 
 ``build_import_preview`` first checks eligibility to create a business order:
 * ``import``      — eligible to create; uncertain latest issues require review.
+* ``retain``      — paid CBJ digital issue, source only.
 * ``skip_status`` — excluded status (待付款 / 已取消), or only ignored products.
 * ``duplicate``   — an existing business order in the same platform/store scope.
 * ``unresolved``  — missing order/payment date, no product lines, or no match.
 
 ``preview_import`` then determines the final, mutually exclusive UI decision:
 existing source → ``source_update`` / ``duplicate``; otherwise pure shipping fees,
-legacy business-order duplicates → ``retain``. Unresolved refunds remain unresolved. Remaining
+paid digital issues and legacy business-order duplicates → ``retain``. Unresolved refunds remain unresolved. Remaining
 rows keep their initial decision. Only ``import`` creates business orders;
 ``retain`` saves sources and ``source_update`` requires explicit source review.
 Commercial status is separate. See docs/order-import-decision-rules.md.
@@ -32,7 +33,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import List, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 
 from fastapi import HTTPException
 from sqlalchemy import or_, func
@@ -59,6 +60,7 @@ from app.order_import_cache import get_order_import_session, pop_order_import_se
 from app.schemas.order import FulfillmentTargetIn, OrderCreate, OrderItemIn
 from app.services.cbj_order_import_parser import (
     ParsedOrder,
+    ProductLine,
     is_cbj_export,
     parse_cbj_orders,
 )
@@ -138,6 +140,7 @@ class PreviewRow:
     issue_publish_dates: dict[str, str] = field(default_factory=dict)
     reviews: list[dict] = field(default_factory=list)
     money: dict = field(default_factory=dict)
+    dual_subscription_splits: list[dict[str, int]] = field(default_factory=list)
     product_signatures: dict[int, str] = field(default_factory=dict)
     order_create: Optional[OrderCreate] = None
     # The raw product-line name that failed to resolve (for the 待确认 queue /
@@ -233,6 +236,34 @@ def _gift_item(settings: BatchSettings, po) -> OrderItemIn:
     )
 
 
+def _dual_subscription_split(
+    product: Product, items: list[ResolvedItem], line_paid: Decimal, offset: int,
+) -> dict[str, int] | None:
+    """只为同一商品行拆出的全年纸质双刊提供分摊选项，索引指向整单明细。"""
+    if (
+        not product.is_bundle
+        or len(items) != 2
+        or product.publication_format != PublicationFormat.paper
+        or product.fulfillment_type != FulfillmentType.subscription
+        or product.billing_type != BillingType.paid
+        or any(ri.item.subscription_term != SubscriptionTerm.one_year for ri in items)
+    ):
+        return None
+    indices = {ri.item.publication: i for i, ri in enumerate(items)}
+    if set(indices) != {Publication.cbj, Publication.business_school}:
+        return None
+    cbj = indices[Publication.cbj]
+    school = indices[Publication.business_school]
+    quantity = items[cbj].item.total_quantity
+    if (
+        line_paid != Decimal("576") * quantity
+        or items[cbj].item.unit_price != Decimal("240")
+        or not product.components[school].get("remainder")
+    ):
+        return None
+    return {"cbj_index": offset + cbj, "business_school_index": offset + school, "quantity": quantity}
+
+
 def _row(po, status_map, decision, **kw) -> PreviewRow:
     return PreviewRow(
         external_order_no=po.external_order_no,
@@ -246,13 +277,60 @@ def _row(po, status_map, decision, **kw) -> PreviewRow:
     )
 
 
-# 忽略名单：长尾特殊品（第三方刊物如家族企业/深潜、商学院售罄案例辑、电子刊、对公大单、
-# 一次性怪单）—— 不进商品库、不导入、不进待确认，导入时直接跳过。以后在此增删关键词。
-_IGNORED_PRODUCT_KEYWORDS = ("家族企业", "深潜", "深度系列", "电子刊", "对公专用", "利润薄如刀片")
+# 特殊品优先按忽略规则处理。CBJ 电子刊单独识别，避免与纸质商品别名误匹配。
+_IGNORED_PRODUCT_KEYWORDS = ("家族企业", "深潜", "深度系列", "对公专用", "利润薄如刀片", "论坛门票")
 
 
 def _is_ignored_product(name: str) -> bool:
-    return any(k in (name or "") for k in _IGNORED_PRODUCT_KEYWORDS)
+    return any(key in name for key in _IGNORED_PRODUCT_KEYWORDS)
+
+
+def _digital_role(line: ProductLine) -> Literal["paid", "gift", "paper_with_gift"] | None:
+    """电子刊是否单购，或作为另一商品的赠品。收费的纸刊标题仍须匹配商品库。"""
+    if line.is_shipping or "电子刊" not in line.name or _is_ignored_product(line.name):
+        return None
+    if line.unit_price == 0:
+        return "gift"
+    prefix = line.name.partition("电子刊")[0]
+    if re.search(r"(订阅|纸刊|纸质|全年|半年).*(赠|附送|免费|送$)", prefix):
+        return "paper_with_gift"
+    if "赠" in line.name or "免费" in line.name or "送电子刊" in line.name:
+        return "gift"
+    return "paid"
+
+
+def _digital_only(po: ParsedOrder, platform: str) -> bool:
+    if platform != CBJ_PLATFORM:
+        return False
+    # 忽略的门票等不妨碍保留电子刊，但门票金额也不能把赠刊变成付费交易。
+    roles = {
+        _digital_role(line) for line in po.product_lines
+        if not line.is_shipping and not _is_ignored_product(line.name)
+    }
+    return "paid" in roles and roles <= {"paid", "gift"}
+
+
+def _split_products(
+    lines: list[ProductLine], platform: str,
+) -> tuple[list[tuple[int, ProductLine]], list[str], Decimal]:
+    """按原始行号保留纸刊映射；独立购买的电子刊金额仅从纸刊分摊中扣除一次。"""
+    regular = []
+    digital_notes = []
+    excluded = Decimal("0")
+    for index, line in enumerate(lines):
+        if line.is_shipping:
+            continue
+        role = _digital_role(line) if platform == CBJ_PLATFORM else None
+        if role:
+            action = "购买" if role == "paid" else "赠送"
+            digital_notes.append(f"{action}电子刊：{line.name} × {line.quantity}")
+        if role == "gift":
+            continue
+        if _is_ignored_product(line.name) or ("电子刊" in line.name and role != "paper_with_gift"):
+            excluded += line.unit_price * line.quantity
+        else:
+            regular.append((index, line))
+    return regular, digital_notes, excluded
 
 
 def build_import_preview(
@@ -303,27 +381,30 @@ def build_import_preview(
             rows.append(_row(po, sm, "unresolved", reason="缺少下单/支付时间"))
             continue
 
-        real_lines = [(idx, pl) for idx, pl in enumerate(po.product_lines) if not pl.is_shipping]
+        real_lines, digital_notes, ignored_total = _split_products(po.product_lines, source_platform)
         shipping_total = sum(
             (pl.unit_price * pl.quantity for pl in po.product_lines if pl.is_shipping),
             Decimal("0"),
         )
-        # 忽略名单：整单只有忽略品 → 跳过（不导入、不进待确认）；多商品单里的忽略行被丢弃、
-        # 其余照常导入。
-        ignored_lines = [pl for _, pl in real_lines if _is_ignored_product(pl.name)]
-        ignored_total = sum((pl.unit_price * pl.quantity for pl in ignored_lines), Decimal("0"))
-        real_lines = [(idx, pl) for idx, pl in real_lines if not _is_ignored_product(pl.name)]
         fee_zto = any(pl.mentions_zto for pl in po.product_lines if pl.is_shipping)
         if not real_lines:
-            if ignored_lines:
-                rows.append(_row(po, sm, "skip_status",
-                                 reason="已忽略（特殊品/对公/电子刊等，不导入）"))
+            if ignored_total > 0 and _digital_only(po, source_platform):
+                if sm.unknown:
+                    rows.append(_row(po, sm, "unresolved", status_unknown=True,
+                                     reason="电子刊交易状态未知，请核对实际交易状态"))
+                elif po.paid_amount > 0 or sm.status in {OrderCommercialStatus.refunded, OrderCommercialStatus.partial_refund}:
+                    rows.append(_row(po, sm, "retain", reason="购买电子刊，仅保存交易原件"))
+                else:
+                    rows.append(_row(po, sm, "skip_status", reason="电子刊无实付金额，按赠品跳过"))
+            elif any(not line.is_shipping for line in po.product_lines):
+                rows.append(_row(po, sm, "skip_status", reason="已忽略（特殊品或赠送电子刊等）"))
             else:
                 rows.append(_row(po, sm, "unresolved", reason="无可识别的商品行"))
             continue
 
-        warnings: List[str] = []
+        warnings: List[str] = digital_notes.copy()
         resolved = []
+        dual_subscription_splits = []
         product_signatures = {}
         origins: list[str] = []
         miss_reason = None
@@ -399,6 +480,9 @@ def build_import_preview(
             from app.services.order_import_review_service import product_signature
             matched_product = next(p for p in matching_products if p.code == res.product_code)
             product_signatures[matched_product.id] = product_signature(matched_product)
+            split = _dual_subscription_split(matched_product, res.items, line_paid, len(resolved))
+            if split:
+                dual_subscription_splits.append(split)
             resolved.extend(res.items)
             origins.extend([line.name] * len(res.items))
         if miss_reason:
@@ -418,6 +502,9 @@ def build_import_preview(
                             "status": "confirmed" if correction.get("status") else "pending"})
         for index, ri in enumerate(resolved):
             item = ri.item
+            if item.billing_type == BillingType.free_gift:
+                # 原件保留赠品标价，分摊只计付费明细，差额仍须按整单核对。
+                item.unit_price = item.subtotal = Decimal("0.00")
             original_delivery = item.delivery_method
             explicit_zto = "中通" in origins[index]
             explicit_post = "邮局" in origins[index] and "转中通" not in origins[index]
@@ -483,14 +570,23 @@ def build_import_preview(
             ]
             items.append(item)
 
+        expected_items = po.paid_amount - shipping_total - ignored_total
+        # 混购折扣归属不清时，商品行的标价不能作为双刊实付依据。
+        if dual_subscription_splits and sum(it.subtotal for it in items) != expected_items:
+            dual_subscription_splits.clear()
         amounts = correction.get("amounts")
         if amounts is not None:
+            # 页面只提交非赠品金额。兼容含商品库赠品占位的旧草稿和全量提交。
+            amount_items = items
             if len(amounts) != len(items):
+                amount_items = [it for it in items if it.billing_type != BillingType.free_gift]
+            if len(amounts) != len(amount_items):
                 raise HTTPException(409, "商品明细已变化，请重新核对金额分摊")
-            for item, amount in zip(items, amounts):
+            for item, amount in zip(amount_items, amounts, strict=True):
+                if item.billing_type == BillingType.free_gift and Decimal(amount) != 0:
+                    raise HTTPException(422, "免费赠品的分摊金额必须为零，请核对付费明细")
                 item.subtotal = Decimal(amount)
                 item.unit_price = (item.subtotal / item.total_quantity).quantize(Decimal("0.01"))
-        expected_items = po.paid_amount - shipping_total - ignored_total
         invalid_money = (expected_items < 0 or any(it.subtotal < 0 for it in items)
                          or sum((it.subtotal for it in items), Decimal("0")) != expected_items)
         if invalid_money or amounts is not None:
@@ -520,7 +616,7 @@ def build_import_preview(
             paid_amount=po.paid_amount,
             original_amount=po.original_amount,
             invoice_required=bool(po.invoice_raw and po.invoice_raw.strip() not in ("", "\\n")),
-            notes=po.notes or None,
+            notes="\n".join(filter(None, [po.notes, *digital_notes])) or None,
             items=items,
         )
         rows.append(
@@ -534,6 +630,7 @@ def build_import_preview(
                 issue_reviews=issue_reviews,
                 issue_publish_dates=issue_publish_dates,
                 reviews=reviews,
+                dual_subscription_splits=dual_subscription_splits,
                 money={"paid": str(po.paid_amount), "shipping": str(shipping_total), "excluded": str(ignored_total), "items": str(expected_items)},
                 product_signatures=product_signatures,
                 order_create=oc,
@@ -583,6 +680,7 @@ def _serialize_row(r: PreviewRow) -> dict:
         "delivery_overridden_to_zto": r.delivery_overridden_to_zto,
         "warnings": r.warnings,
         "reviews": r.reviews,
+        "dual_subscription_splits": r.dual_subscription_splits if r.order_create else [],
         "money": r.money,
         "items": items,
         "unresolved_product": r.unresolved_product,
@@ -615,7 +713,7 @@ def preview_import(db: Session, file_bytes: bytes, settings: BatchSettings, owne
 
     The platform is auto-detected from the file header so a single upload box serves
     both CBJ 小程序 and 淘宝 exports, and each order gets the right source_platform.
-    ``retain`` only saves a fee/legacy source; the UI groups it with importable
+    ``retain`` only saves a digital/fee/legacy source; the UI groups it with importable
     orders. Unresolved refunds keep their validation reason until corrected.
     """
     parsed, source_platform, source_store = _detect_and_parse(file_bytes)
@@ -645,10 +743,22 @@ def preview_import(db: Session, file_bytes: bytes, settings: BatchSettings, owne
         snapshot = source_snapshot(po, source_platform, source_store, filename)
         old = sources.get(po.external_order_no)
         pure_fee = bool(po.product_lines) and all(p.is_shipping for p in po.product_lines)
-        kind = "shipping_fee" if pure_fee else "subscription" if row.order_create else "record"
+        digital_only = _digital_only(po, source_platform)
+        kind = "subscription" if row.order_create else "record"
+        if pure_fee:
+            kind = "shipping_fee"
+        elif digital_only:
+            kind = "digital"
         if po.external_order_no in source_conflicts or (row.reason or "").startswith("来源身份冲突"):
             row.decision, row.order_create = "unresolved", None
             row.reason = "来源身份冲突：同一交易存在多个订单或来源原件，请先核对重复记录"
+        elif (
+            (digital_only and row.decision == "duplicate")
+            or (old and old.kind == "digital" and not digital_only)
+            or (old and old.kind in {"subscription", "shipping_fee"} and digital_only)
+        ):
+            row.decision, row.order_create = "unresolved", None
+            row.reason = "电子刊与已有交易类型冲突，请核对来源单号和商品原文"
         elif old:
             changed = fingerprint(versions[old.id].snapshot) != fingerprint(snapshot)
             row.decision = "source_update" if changed else "duplicate"
@@ -669,7 +779,7 @@ def preview_import(db: Session, file_bytes: bytes, settings: BatchSettings, owne
                                    "expected_revision": old.lock_version if old else None, "decision": row.decision})
         source_details[row.external_order_no] = {"source_snapshot": snapshot,
             "source_id": old.id if old else None,
-            "is_shipping_fee": pure_fee,
+            "is_shipping_fee": pure_fee and row.decision != "unresolved",
             "fee_link_count": 0,
             "previous_snapshot": versions[old.id].snapshot if old and row.decision == "source_update" else None}
 
@@ -811,7 +921,9 @@ def _commit_import(
     for record in payload.get("sources", []):
         snapshot = record["snapshot"]
         if record["kind"] != "shipping_fee":
-            existing_order(snapshot["external_order_no"], snapshot["platform"], snapshot["store"])
+            existing = existing_order(snapshot["external_order_no"], snapshot["platform"], snapshot["store"])
+            if record["kind"] == "digital" and existing:
+                raise HTTPException(409, "电子刊来源单号已被业务订单使用，请重新预览并核对")
     skipped = len(rows) - len(to_create)
 
     # Block-allocate order codes per order year (historical batches span years).
@@ -857,7 +969,7 @@ def _commit_import(
     for record in payload.get("sources", []):
         snapshot = record["snapshot"]
         linked_order = created_by_external.get(snapshot["external_order_no"])
-        if linked_order is None and record["kind"] != "shipping_fee":
+        if linked_order is None and record["kind"] not in {"shipping_fee", "digital"}:
             linked_order = existing_order(snapshot["external_order_no"], snapshot["platform"], snapshot["store"])
         source, changed = save_import_source(db, record, linked_order, operator_id)
         if record["kind"] == "shipping_fee":

@@ -14,6 +14,11 @@ const STATUS_OPTIONS = [
   { value: 'refunded', label: '已退款' }, { value: 'partial_refund', label: '部分退款' },
 ];
 
+const DUAL_SUBSCRIPTION_PRICES = [
+  { cbj: 240, businessSchool: 336 },
+  { cbj: 192, businessSchool: 384 },
+];
+
 export default function OrderImportReviewEditor({ row, sessionId, version, disabled, onApplied, onClose }: {
   row: ImportPreviewRow; sessionId: string; version: number; disabled: boolean;
   onApplied: (data: ImportPreviewOut, number: string) => void; onClose: () => void;
@@ -30,6 +35,8 @@ export default function OrderImportReviewEditor({ row, sessionId, version, disab
   const busy = disabled || save.isPending || refresh.isPending;
   const names = Array.isArray(row.source_snapshot?.product_lines) ? row.source_snapshot.product_lines as { name: string; is_shipping: boolean }[] : [];
   const pending = row.reviews?.filter(review => review.status === 'pending').length ?? 0;
+  const amountItemIndices = row.items.flatMap((item, index) => item.billing_type === 'free_gift' ? [] : [index]);
+  const amounts = amountItemIndices.map(index => row.items[index].subtotal);
   return <Modal open title={`核对本单识别 · ${row.external_order_no}`} width={760} onCancel={busy ? undefined : onClose} footer={null}>
     <Space orientation="vertical" className="order-import-workflow">
       <Alert showIcon type={pending ? 'warning' : 'info'} title={pending ? `还有 ${pending} 项需要核对` : '识别结果可查看或更正'}
@@ -42,7 +49,7 @@ export default function OrderImportReviewEditor({ row, sessionId, version, disab
         {review.kind === 'coverage' && <div>保留的人工订期：{review.value}</div>}
         <Button disabled={busy} size="small" onClick={() => start({ kind: review.kind, item_index: review.item_index,
           value: review.kind === 'delivery' && review.status === 'pending' ? review.suggested : review.value,
-          amounts: row.items.filter(item => item.billing_type !== 'free_gift').map(item => item.subtotal), reason: '' })}>
+          amounts, reason: '' })}>
           {review.status === 'confirmed' ? '修改核对结果' : '核对并处理'}
         </Button>
       </div>)}
@@ -50,7 +57,7 @@ export default function OrderImportReviewEditor({ row, sessionId, version, disab
         <Button disabled={busy} onClick={() => start({ kind: 'status', value: row.commercial_status, reason: '' })}>更正交易状态</Button>
         <Button disabled={busy} onClick={() => start({ kind: 'date', value: String(row.order_date ?? row.source_snapshot?.order_date ?? ''), reason: '' })}>补充或更正下单日期</Button>
         <Button disabled={busy || !names.some(line => !line.is_shipping)} onClick={() => start({ kind: 'product', reason: '' })}>更正本单商品</Button>
-        {row.items.length > 0 && <Button disabled={busy} onClick={() => start({ kind: 'amount', amounts: row.items.filter(item => item.billing_type !== 'free_gift').map(item => item.subtotal), reason: '' })}>核对金额分摊</Button>}
+        {amounts.length > 0 && <Button disabled={busy} onClick={() => start({ kind: 'amount', amounts, reason: '' })}>核对金额分摊</Button>}
         {row.items.map((item, index) => item.delivery_method && <Button key={index} disabled={busy} onClick={() => start({ kind: 'delivery', item_index: index, value: item.delivery_method, reason: '' })}>修改明细 {index + 1} 投递</Button>)}
       </Space>}
       {editing && <Form form={form} layout="vertical" disabled={busy} onFinish={value => save.mutate(value)}>
@@ -67,9 +74,29 @@ export default function OrderImportReviewEditor({ row, sessionId, version, disab
         {editing.kind === 'amount' && <>
           <p>原实付 ¥{row.money?.paid ?? row.paid_amount} · 运费 ¥{row.money?.shipping ?? '0'} · 已排除商品 ¥{row.money?.excluded ?? '0'} · 明细应合计 ¥{row.money?.items ?? row.paid_amount}</p>
           {Number(row.money?.items) < 0 && <Alert type="error" showIcon title="原表中的运费和已排除商品金额超过实付，请核对原表金额后重新上传。" />}
-          {row.items.filter(item => item.billing_type !== 'free_gift').map((item, index) => <Form.Item key={index} name={['amounts', index]} label={`明细 ${index + 1} · ${publicationLabel(item.publication as never)}（${item.total_quantity} 份）`} rules={[{ required: true }]}>
-            <InputNumber stringMode min="0" precision={2} style={{ width: '100%' }} />
-          </Form.Item>)}
+          {row.dual_subscription_splits?.map(split => {
+            const cbj = amountItemIndices.indexOf(split.cbj_index);
+            const school = amountItemIndices.indexOf(split.business_school_index);
+            if (cbj < 0 || school < 0) return null;
+            const label = `双刊 ${split.quantity} 套（报纸明细 ${split.cbj_index + 1}、商学院明细 ${split.business_school_index + 1}），每套分摊`;
+            return <Form.Item key={cbj} label={label}>
+              <Space wrap role="group" aria-label={label}>
+                {DUAL_SUBSCRIPTION_PRICES.map(price => <Button key={price.cbj} onClick={() => {
+                  form.setFieldValue(['amounts', cbj], (price.cbj * split.quantity).toFixed(2));
+                  form.setFieldValue(['amounts', school], (price.businessSchool * split.quantity).toFixed(2));
+                }}>
+                  报纸 {price.cbj} 元＋商学院 {price.businessSchool} 元
+                </Button>)}
+              </Space>
+            </Form.Item>;
+          })}
+          {amountItemIndices.map((itemIndex, index) => {
+            const item = row.items[itemIndex];
+            const label = `明细 ${itemIndex + 1} · ${publicationLabel(item.publication as never)}（${item.total_quantity} 份）`;
+            return <Form.Item key={itemIndex} name={['amounts', index]} label={label} rules={[{ required: true }]}>
+              <InputNumber stringMode min="0" precision={2} style={{ width: '100%' }} />
+            </Form.Item>;
+          })}
           <Typography.Text type="secondary">调整本单分摊，原始实付金额保留；不合法的分摊无法保存。</Typography.Text>
         </>}
         <Form.Item name="reason" label="核对依据" rules={[{ required: true, whitespace: true, message: '请填写核对依据' }]}><Input.TextArea maxLength={1000} rows={2} /></Form.Item>

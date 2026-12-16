@@ -6,7 +6,7 @@ from app.models.fulfillment_target import TargetStatus, ShippingChannel
 from app.models.order_source import OrderSourceDeliveryChange
 from app.models.shipping_detail import ShippingDetail, ShippingDetailSourceType
 from app.services.order_delivery_policy import postal_target_clause, target_channel
-from app.services.shipping_plan import shipped_detail_row, valid_shipping_plan_row
+from app.services.shipping_plan import shipped_detail_row, shipping_item_id, valid_shipping_plan_row
 
 
 def mixed_progresses(db: Session, items: list[OrderItem], as_of: date) -> dict[int, tuple[int, int]]:
@@ -24,10 +24,11 @@ def mixed_progresses(db: Session, items: list[OrderItem], as_of: date) -> dict[i
     for allocation in allocations:
         by_item[allocation.order_item_id].append(allocation)
     rows = db.query(
-        ShippingDetail.order_item_id, ShippingDetail.fulfillment_target_id, ShippingDetail.issue_number,
+        OrderItem.id.label("order_item_id"), ShippingDetail.fulfillment_target_id, ShippingDetail.issue_number,
         valid_shipping_plan_row().label("in_plan"), shipped_detail_row().label("shipped"),
-    ).filter(
-        ShippingDetail.order_item_id.in_(ids),
+    ).select_from(ShippingDetail).join(OrderItem, OrderItem.id == shipping_item_id()).filter(
+        OrderItem.id.in_(ids),
+        ShippingDetail.order_id == OrderItem.order_id,
         ShippingDetail.complaint_makeup_item_id.is_(None),
         ShippingDetail.source_type.is_distinct_from(ShippingDetailSourceType.complaint_makeup),
     ).all()

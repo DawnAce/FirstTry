@@ -6,13 +6,14 @@ import { getOrderSource, listOrderSources, sourceQueryKeys } from '../api/orderS
 import type { OrderSource, SourceSnapshot } from '../api/orderSources';
 import { PageHeader } from '../components/UiPrimitives';
 import { useAuth } from '../contexts/AuthContext';
+import { formatMoney } from '../utils/displayDictionary';
 import OrderSourceLinkEditor from './OrderSourceLinkEditor';
 import OrderSourceRefundEditor from './OrderSourceRefundEditor';
 import OrderSourceDeliveryEditor from './OrderSourceDeliveryEditor';
 import SourceFinancialSummary from './SourceFinancialSummary';
 
 const normalizeSearch = (value: string) => value.replace(/[\s，,。；;：:（）()-]+/g, '').toLocaleLowerCase();
-const kindLabel = (kind: string) => ({ shipping_fee: '运费交易', subscription: '订阅来源', record: '留存记录' }[kind] ?? kind);
+const kindLabel = (kind: string) => ({ shipping_fee: '运费交易', subscription: '订阅来源', record: '留存记录', digital: '电子刊' }[kind] ?? kind);
 
 function Snapshot({ value }: { value: SourceSnapshot }) {
   return <Space orientation="vertical" style={{ width: '100%' }}>
@@ -63,9 +64,18 @@ export default function OrderSources({ orderId, financeView }: { orderId?: numbe
           { title: '类型', dataIndex: 'kind', render: kindLabel },
           { title: '收件人', render: (_, row) => row.snapshot.recipient_name || '未填写' },
           { title: '原付款', dataIndex: 'paid_amount', render: amount => `¥${amount}` },
-          { title: '费用核对', render: (_, row) => row.kind !== 'shipping_fee' ? '订阅原件' : row.refund_pending || row.allocation_valid === false ? <Tag color="orange">待核对</Tag> : `净额 ¥${row.net_amount ?? row.paid_amount}` },
+          { title: '费用核对', render: (_, row) => {
+            if (row.kind === 'digital') return '仅保存交易';
+            if (row.kind !== 'shipping_fee') return '订阅原件';
+            return row.refund_pending || row.allocation_valid === false
+              ? <Tag color="orange">待核对</Tag>
+              : `净额 ${formatMoney(row.net_amount ?? row.paid_amount)}`;
+          } },
           { title: '原始状态', render: (_, row) => row.snapshot.status_raw },
-          { title: '关联', render: (_, row) => row.links.some(link => link.active) ? <Tag color="green">已关联</Tag> : <Tag color="orange">待关联</Tag> },
+          { title: '关联', render: (_, row) => {
+            if (row.kind === 'digital') return '无需关联';
+            return row.links.some(link => link.active) ? <Tag color="green">已关联</Tag> : <Tag color="orange">待关联</Tag>;
+          } },
         ]} />}
     <Drawer title="来源交易详情" open={selectedId !== null} onClose={() => { setSelectedId(null); setLinking(false); setRefundOpen(false); setDelivery(null); }} size={720}>
       {detail.isLoading ? <Spin /> : detail.isError ? <Alert type="error" title="详情加载失败" action={<Button onClick={() => detail.refetch()}>重试</Button>} /> : source &&
@@ -78,15 +88,16 @@ export default function OrderSources({ orderId, financeView }: { orderId?: numbe
             {Number(source.verified_refund_amount) > 0 && source.links.some(link => link.active && link.delivery_from_issue) && <Alert type="warning" title="运费已退但仍有中通安排，请另行核对后续投递。" />}
             {isAdmin && <Button onClick={() => setRefundOpen(true)}>核对或更正运费退款</Button>}
           </Card>}
-          <Card size="small" title="关联订单">
+          {source.kind !== 'digital' && <Card size="small" title="关联订单">
             {source.links.filter(link => link.active).map(link => <div key={link.id}>
-              <Link to={`/orders/${link.order_id}?source=${source.id}`}>查看关联订单 #{link.order_id}</Link> · 运费 ¥{link.amount} · 退款 ¥{source.refund_pending ? '待核' : source.verified_refund_amount && Number(source.verified_refund_amount) > 0 ? link.refund_amount ?? '待分配' : '0.00'}
+              <Link to={`/orders/${link.order_id}?source=${source.id}`}>查看关联订单 #{link.order_id}</Link>
+              {source.kind === 'shipping_fee' && <> · 运费 {formatMoney(link.amount)} · 退款 {source.refund_pending ? '待核' : source.verified_refund_amount && Number(source.verified_refund_amount) > 0 ? formatMoney(link.refund_amount, '待分配') : formatMoney(0)}</>}
               {isAdmin && source.kind === 'shipping_fee' && link.target_id && <Button type="link" onClick={() => setDelivery({ linkId: link.id })}>确认或更正投递</Button>}
             </div>)}
             {!source.links.some(link => link.active) && <Typography.Text type="secondary">尚未关联订阅，原始记录已保存。</Typography.Text>}
             {isAdmin && source.kind === 'shipping_fee' && <div style={{ marginTop: 12 }}><Button onClick={() => setLinking(true)}>查找或更正关联订阅</Button></div>}
             {source.links.some(link => !link.active) && <Collapse items={[{ key: 'old-links', label: '查看历史关联', children: source.links.filter(link => !link.active).map(link => <p key={link.id}>原订单 #{link.order_id} · ¥{link.amount} · {link.reason}</p>) }]} />}
-          </Card>
+          </Card>}
           <Collapse key={`${source.id}-${search}`} defaultActiveKey={search ? source.versions.filter(version => normalizeSearch(JSON.stringify(version.snapshot)).includes(normalizeSearch(search))).map(version => version.revision) : []}
             items={source.versions.map(version => ({ key: version.revision, label: `原始版本 ${version.revision}`, children: <Snapshot value={version.snapshot} /> }))} />
           {!!source.delivery_changes?.length && <Card size="small" title="转投历史">

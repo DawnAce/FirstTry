@@ -57,6 +57,7 @@ import type {
   FulfillmentTargetOut,
   OrderCreatePayload,
   OrderItemIn,
+  OrderItemOut,
   OrderItemUpdate,
   OrderOut,
   OrderPaymentMethod,
@@ -72,6 +73,7 @@ import { extractFormValidation } from './OrderEditor.validation';
 import './OrderManagement.css';
 import OrderCoverageFields from './OrderCoverageFields';
 import { existingCoverage } from './orderCoverage';
+import { formatImportIssueLabel, isValidImportIssueLabel } from './orderImportDisplay';
 
 const { TextArea } = Input;
 
@@ -172,8 +174,10 @@ export interface ItemFormValues {
   // 预设期限（半年/一年）的起始月份；自定义期限时从 coverage_start 派生。
   start_month?: Dayjs | null;
   issue_number?: number | null;
+  issue_label?: string | null;
   total_quantity: number;
   unit_price: number;
+  price_snapshot?: Pick<OrderItemOut, 'id' | 'total_quantity' | 'unit_price' | 'subtotal'>;
   notes?: string | null;
   targets: TargetFormValues[];
 }
@@ -244,6 +248,13 @@ function buildInitialValues(): Partial<OrderFormValues> {
   };
 }
 
+function existingMonthlyLabel(
+  item?: Pick<ItemFormValues, 'id' | 'publication' | 'fulfillment_type' | 'issue_label'>,
+): string | undefined {
+  if (item?.id == null || item.publication !== 'business_school' || item.fulfillment_type !== 'single_issue') return;
+  if (item.issue_label && isValidImportIssueLabel(item.issue_label)) return item.issue_label;
+}
+
 function detailToFormValues(detail: OrderOut): Partial<OrderFormValues> {
   return {
     order_date: dayjs(detail.order_date),
@@ -287,8 +298,10 @@ function detailToFormValues(detail: OrderOut): Partial<OrderFormValues> {
         delivery_method: it.delivery_method,
         start_month: coverage.start?.startOf('month') ?? null,
         issue_number: it.issue_number,
+        issue_label: it.issue_number == null ? existingMonthlyLabel(it) : undefined,
         total_quantity: it.total_quantity,
         unit_price: Number(it.unit_price),
+        price_snapshot: { id: it.id, total_quantity: it.total_quantity, unit_price: it.unit_price, subtotal: it.subtotal },
         notes: it.notes,
         targets:
           activeAllocation?.targets.filter(t => t.status === 'active' && !t.replaced_by_target_id).map((t) => ({
@@ -316,6 +329,16 @@ function isFieldDisabled(field: keyof OrderFormValues, status: OrderStatus | nul
 // Form values → payload converters
 // =============================================================================
 
+function itemSubtotal(item?: ItemFormValues): number {
+  // 多份分摊的原小计可能无法整除到分。只改地址或订期时保留该明细的成交金额。
+  const saved = item?.price_snapshot;
+  if (saved && item.id === saved.id && item.total_quantity === saved.total_quantity
+    && item.unit_price === Number(saved.unit_price)) {
+    return Number(saved.subtotal);
+  }
+  return Math.round((item?.unit_price ?? 0) * 100) * (item?.total_quantity ?? 0) / 100;
+}
+
 function itemToCreatePayload(item: ItemFormValues): OrderItemIn {
   const totalQty = Number(item.total_quantity) || 0;
   const unitPrice = Number(item.unit_price) || 0;
@@ -337,7 +360,7 @@ function itemToCreatePayload(item: ItemFormValues): OrderItemIn {
     issue_number: item.issue_number ?? null,
     total_quantity: totalQty,
     unit_price: unitPrice,
-    subtotal: Math.round(totalQty * unitPrice * 100) / 100,
+    subtotal: itemSubtotal(item),
     notes: item.notes ?? null,
     targets: item.targets.map((t) => ({
       ...t.delivery_snapshot,
@@ -352,9 +375,11 @@ function itemToCreatePayload(item: ItemFormValues): OrderItemIn {
 }
 
 function itemToUpdatePayload(item: ItemFormValues): OrderItemUpdate {
+  const issueLabel = existingMonthlyLabel(item);
   return {
     id: item.id ?? undefined,
     ...itemToCreatePayload(item),
+    ...(issueLabel && { issue_label: issueLabel }),
   };
 }
 
@@ -442,7 +467,7 @@ function validateBusinessRules(values: OrderFormValues): string[] {
     ) {
       errors.push(`${label}：订阅 / 续订履约类型必须填写覆盖期。`);
     }
-    if (item.fulfillment_type === 'single_issue' && !item.issue_number) {
+    if (item.fulfillment_type === 'single_issue' && !item.issue_number && !existingMonthlyLabel(item)) {
       errors.push(`${label}：单期履约类型必须填写期号。`);
     }
   });
@@ -509,8 +534,8 @@ export default function OrderEditor() {
     (Number(original.paid_amount) > 0 || Number(original.normal_invoiced_amount) > 0);
   const watchedPayer = Form.useWatch<string | undefined>('payer_name', form);
   const watchedPaidAmount = Form.useWatch<number | null | undefined>('paid_amount', form);
-  const watchedTotalAmount = Form.useWatch<number | null | undefined>('total_amount', form);
-  const watchedItems = Form.useWatch<ItemFormValues[] | undefined>('items', form);
+  const watchedTotalAmount = Form.useWatch<number | null | undefined>('total_amount', { form, preserve: true });
+  const watchedItems = Form.useWatch<ItemFormValues[] | undefined>('items', { form, preserve: true });
   const watchedInvoiceRequired = Form.useWatch<boolean | undefined>('invoice_required', form);
   const storeOptions = useMemo(
     () =>
@@ -528,12 +553,7 @@ export default function OrderEditor() {
   };
 
   const computedTotalAmount = useMemo(
-    () =>
-      (watchedItems ?? []).reduce(
-        (sum, item) =>
-          sum + (Number(item?.total_quantity) || 0) * (Number(item?.unit_price) || 0),
-        0,
-      ),
+    () => (watchedItems ?? []).reduce((cents, item) => cents + Math.round(itemSubtotal(item) * 100), 0) / 100,
     [watchedItems],
   );
   const summaryItem = watchedItems?.[0];
@@ -727,7 +747,7 @@ export default function OrderEditor() {
     );
   }
 
-  const summaryTotal = Number(watchedTotalAmount) || computedTotalAmount;
+  const summaryTotal = watchedTotalAmount ?? computedTotalAmount;
   const summaryCoverage = summaryItem?.coverage_start && summaryItem.coverage_end
     ? formatCoverage(summaryItem.coverage_start.format('YYYY-MM-DD'), summaryItem.coverage_end.format('YYYY-MM-DD'))
     : '待选择';
@@ -1045,9 +1065,9 @@ function ItemBlock({ field, index, onRemove, disabled, preservePrice = false }: 
     ['items', field.name, 'total_quantity'],
     form,
   );
-  const unitPrice = Form.useWatch<number | undefined>(
-    ['items', field.name, 'unit_price'],
-    form,
+  const subtotal = Form.useWatch(
+    (values: OrderFormValues) => itemSubtotal(values.items?.[field.name]),
+    { form, preserve: true },
   );
   const targets = Form.useWatch<TargetFormValues[] | undefined>(
     ['items', field.name, 'targets'],
@@ -1057,8 +1077,6 @@ function ItemBlock({ field, index, onRemove, disabled, preservePrice = false }: 
     ['items', field.name, 'subscription_term'],
     form,
   );
-  // Derived (displayed read-only): 应收小计 = 单价 × 每期总份数; 目标合计 = 各履约目标份数之和.
-  const subtotal = (Number(unitPrice) || 0) * (Number(totalQuantity) || 0);
   const targetSum = (targets ?? []).reduce(
     (sum, t) => sum + (Number(t?.quantity) || 0),
     0,
@@ -1067,13 +1085,19 @@ function ItemBlock({ field, index, onRemove, disabled, preservePrice = false }: 
   const requireCoverage = fulfillmentType
     ? COVERAGE_REQUIRED_TYPES.has(fulfillmentType)
     : false;
-  const requireIssueNumber = fulfillmentType === 'single_issue';
+  const monthlyLabel = Form.useWatch(
+    (values: OrderFormValues) => existingMonthlyLabel(values.items?.[field.name]),
+    { form, preserve: true },
+  );
+  const requireIssueNumber = fulfillmentType === 'single_issue' && !monthlyLabel;
 
   useEffect(() => {
+    // 新挂载的明细要等履约类型就绪，避免误清已保存的期限。
+    if (!fulfillmentType) return;
     const current = form.getFieldValue(['items', field.name, 'subscription_term']);
     if (requireCoverage && !current) form.setFieldValue(['items', field.name, 'subscription_term'], 'custom');
     if (!requireCoverage && current) form.setFieldValue(['items', field.name, 'subscription_term'], null);
-  }, [requireCoverage, form, field.name]);
+  }, [fulfillmentType, requireCoverage, form, field.name]);
   // 单价标签与占位符随期限切换
   const unitPriceMeta = useMemo(() => {
     if (!requireCoverage) {
@@ -1136,6 +1160,13 @@ function ItemBlock({ field, index, onRemove, disabled, preservePrice = false }: 
       </Row>
       {requireCoverage && <OrderCoverageFields index={field.name} disabled={disabled} preservePrice={preservePrice} />}
       <Row gutter={[12, 0]}>
+        {monthlyLabel && (
+          <Col xs={24} md={6}>
+            <Form.Item label="月刊期次">
+              <Input aria-label="月刊期次" value={formatImportIssueLabel(monthlyLabel)} readOnly />
+            </Form.Item>
+          </Col>
+        )}
         {requireIssueNumber && (
           <Col xs={24} md={6}>
             <Form.Item name={[field.name, 'issue_number']} label="单期期号" rules={[{ required: true, message: '单期履约需填写期号' }]}>
@@ -1190,7 +1221,7 @@ function ItemBlock({ field, index, onRemove, disabled, preservePrice = false }: 
                       <div>· 订阅：每订户在<strong>整个覆盖期</strong>的订阅费（如半年 120 元、全年 240 元）</div>
                       <div>· 单期/零售：每份的零售价（如 5 元/份）</div>
                       <div style={{ marginTop: 4 }}>当前：{unitPriceMeta.hint}</div>
-                      <div style={{ marginTop: 4 }}>应收小计 = 每期总份数 × 单份套餐价（公式与期数无关）。</div>
+                      <div style={{ marginTop: 4 }}>调整单价或份数后，按每期总份数 × 单价重算小计。</div>
                     </div>
                   }
                 >
@@ -1216,7 +1247,7 @@ function ItemBlock({ field, index, onRemove, disabled, preservePrice = false }: 
             label={
               <Space size={4}>
                 <span>应收小计</span>
-                <Tooltip title="应收小计 = 每期总份数 × 单份套餐价，由系统自动计算">
+                <Tooltip title="已有明细保留原小计。调整单价或份数后，按每期总份数 × 单价重算。">
                   <QuestionCircleOutlined style={{ color: 'var(--color-text-tertiary)', cursor: 'help' }} />
                 </Tooltip>
               </Space>

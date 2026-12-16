@@ -31,7 +31,7 @@ from app.services.cbj_order_import_service import (
 
 KNOWN = "合成测试全年纸刊"
 UNKNOWN = "待确认合成商品"
-IGNORED = "合成电子刊"
+IGNORED = "合成深潜"
 SETTINGS = BatchSettings(mode="historical")
 DECISIONS = ("import", "retain", "source_update", "duplicate", "unresolved", "skip_status")
 

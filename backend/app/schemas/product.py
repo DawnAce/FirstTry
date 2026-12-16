@@ -25,8 +25,8 @@ from app.models.product import CoverageRule
 class ProductComponent(BaseModel):
     """One leg of a bundle product (e.g. 中国经营报 / 商学院).
 
-    Price split rule: ``fixed_price`` legs take their fixed amount; exactly one
-    ``remainder`` leg absorbs ``paid - sum(fixed_price)``.
+    Price split rule: ``fixed_price`` is per set; exactly one
+    ``remainder`` leg absorbs ``paid - quantity * sum(fixed_price)``.
     """
 
     publication: Publication

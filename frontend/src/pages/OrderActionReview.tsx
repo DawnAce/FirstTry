@@ -4,7 +4,6 @@ import { Alert, Button, Descriptions, Flex, Modal, Spin, Table, Typography, mess
 import { bulkVoidOrders, cancelOrder, previewOrderAction, refundOrder, voidOrder } from '../api/orders';
 import type { BulkOpResult, OrderAction, OrderActionPreview } from '../api/orders';
 import { invalidateOrderDomain } from '../api/invalidation';
-import { sourceQueryKeys } from '../api/orderSources';
 import { getApiErrorMessage } from '../api/errorMessage';
 import { formatMoney, invoiceStatusMeta } from '../utils/displayDictionary';
 
@@ -98,7 +97,6 @@ export default function OrderActionReview({ request, onBack, onDone }: {
     void invalidateOrderDomain(qc, {
       orderId: request.orderId, includeFinance: true, includePostal: true, includeLogistics: true,
     });
-    void qc.invalidateQueries({ queryKey: sourceQueryKeys.all });
   };
   const save = useMutation({
     mutationFn: (rows: OrderActionPreview[]) => submit(request, rows),

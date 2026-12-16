@@ -667,7 +667,7 @@ export default function OrderImport() {
             />
             <div className="order-import-preview-footer">
               <span>确认导入处理整批，筛选仅影响显示。</span>
-              {!!counts.retain && <span>仅保存交易不新增订阅或发货，可到“来源交易”查看或关联订阅。</span>}
+              {!!counts.retain && <span>仅保存交易的记录可在“来源交易”查看。</span>}
               {!!counts.source_update && <span>来源更新须点开逐笔核对后确认。</span>}
             </div>
           </Card>

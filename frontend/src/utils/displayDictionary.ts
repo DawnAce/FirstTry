@@ -158,18 +158,26 @@ export function computeInvoiceReversalMetrics(row: InvoiceReversalInput) {
   const effectiveInvoicable = Math.max(readCents(row.effective_invoicable_amount) ?? (closed ? 0 : total - refunded), 0);
   let redReversed = 0;
   let hasUnpricedNormal = false;
+  let hasUnpricedRed = false;
   for (const invoice of row.invoices) {
-    if (invoice.invoice_type === 'red_reversal') redReversed += Math.abs(readCents(invoice.amount) ?? 0);
-    if (invoice.invoice_type === 'normal' && readCents(invoice.amount) === undefined) hasUnpricedNormal = true;
+    const amount = readCents(invoice.amount);
+    if (invoice.invoice_type === 'red_reversal') {
+      if (amount === undefined) hasUnpricedRed = true;
+      else redReversed += Math.abs(amount);
+    } else if (amount === undefined) hasUnpricedNormal = true;
   }
   const netInvoiced = Math.max(normalInvoiced - redReversed, 0);
-  // Historical records can lack a normal-invoice amount; use the refund as the gross reversal requirement.
-  const inferredReversal = row.needs_red_reversal && normalInvoiced === 0 && hasUnpricedNormal
-    ? refunded - redReversed
-    : netInvoiced - effectiveInvoicable;
+  // 历史红票金额缺失时避免重复冲红。历史正票缺金额时按已提示的退款额核对。
+  let inferredReversal = 0;
+  if (refunded > 0 && !hasUnpricedRed) {
+    if (!hasUnpricedNormal) inferredReversal = netInvoiced - effectiveInvoicable;
+    else if (row.needs_red_reversal) inferredReversal = refunded - redReversed;
+  }
   const requiredRedReversal = Math.max(readCents(row.required_red_reversal_amount) ?? inferredReversal, 0);
+  const canInfer = !hasUnpricedNormal && !hasUnpricedRed && redReversed <= normalInvoiced;
+  const inferredRemaining = canInfer ? Math.max(effectiveInvoicable - netInvoiced, 0) : 0;
   const remainingNormal = effectiveInvoicable === 0 ? 0
-    : Math.max(readCents(row.remaining_invoice_amount) ?? (effectiveInvoicable - normalInvoiced), 0);
+    : Math.max(readCents(row.remaining_invoice_amount) ?? inferredRemaining, 0);
   return {
     effectiveInvoicable: effectiveInvoicable / 100,
     normalInvoiced: normalInvoiced / 100,

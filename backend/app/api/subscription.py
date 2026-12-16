@@ -37,6 +37,7 @@ from app.services import subscription_generation_service as gen_svc
 from app.services import subscription_import_service as import_svc
 from app.services import subscription_service as batch_svc
 from app.services import subscription_distribution_service as distribution_svc
+from app.services.subscription_postal_sync_service import check_postal_export
 from app.services.operation_log_service import record_operation
 from app.upload import read_upload
 
@@ -157,6 +158,7 @@ def activate_import(version_id: int, db: Session = Depends(get_db), user: User =
 
 @router.post("/batches/{batch_id}/generate", response_model=GenerationRunOut)
 def generate(batch_id: int, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    """按当前版本整批生成，同批投递已截断或停投时返回核对提示。"""
     batch = batch_svc.get_batch(db, batch_id)
     run = gen_svc.generate(db, batch, operator_id=getattr(user, "id", None))
     _log(db, table="subscription_generation_runs", record_id=run.id, action="create", user=user,
@@ -184,10 +186,16 @@ def list_artifacts(batch_id: int, db: Session = Depends(get_db), _user: User = D
 
 @router.get("/artifacts/{artifact_id}/download")
 def download_artifact(artifact_id: int, db: Session = Depends(get_db), _user: User = Depends(require_admin)):
-    """管理员下载含订户信息的投递文件。"""
+    """管理员下载投递文件。当前产物复核生成后的停投，历史版本仍可追溯。"""
     art = db.query(SubscriptionOutputArtifact).filter(SubscriptionOutputArtifact.id == artifact_id).first()
     if art is None:
         raise HTTPException(status_code=404, detail="产物不存在")
+    if not art.is_historical:
+        batch = batch_svc.get_batch(db, art.batch_id)
+        if batch.active_version_id != art.version_id:
+            raise HTTPException(409, "订报名单已换版，请按当前有效版本重新生成文件后下载。")
+        version = batch_svc.get_version(db, art.version_id)
+        check_postal_export(db, batch, version.records)
     try:
         path = attachment_service.resolve_path(art.stored_path)
     except ValueError:
