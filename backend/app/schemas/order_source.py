@@ -100,6 +100,40 @@ class SourceDeliveryUndoIn(SourceRevisionIn):
     expected_state: str | None = Field(default=None, min_length=64, max_length=64)
 
 
+class SourceDeliveryHistoryIn(SourceRevisionIn):
+    """首期及历史边界均由正式刊期确定，禁止指定转投期号或邮局操作。"""
+    model_config = ConfigDict(extra="forbid")
+    link_id: int = Field(gt=0)
+    history_confirmed: bool = Field(default=False, strict=True)
+    expected_state: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class SourceDeliveryHistoryPreviewOut(BaseModel):
+    expected_state: str
+    effective_from_issue: int
+    effective_date: date
+    history_through_issue: int
+    history_count: int
+    recorded_shipped_count: int
+    next_issue: int | None
+    next_date: date | None
+    delivery_end: date
+    quantity: int
+    recipient_name: str
+    recipient_phone: str | None
+    recipient_address: str
+
+
+class SourceDeliveryOptionsOut(BaseModel):
+    target_id: int
+    recipient_name: str
+    shipping_channel: str
+    full_period_issue: int
+    full_period_available: bool
+    issues: list[dict[str, int | date]]
+    history_start_date: date | None = None
+
+
 class SourceCandidateOut(BaseModel):
     order_id: int
     order_code: str | None

@@ -212,3 +212,88 @@ export const DeliveryConflict: Story = {
     expect(body.queryByRole('button', { name: '确认投递变更' })).not.toBeInTheDocument();
   },
 };
+
+const historyHandlers = [
+  ...deliveryHandlers.slice(0, 2),
+  http.get('/api/order-sources/1/delivery-options', () => HttpResponse.json({
+    target_id: 4, recipient_name: '合成订户', shipping_channel: 'post_office',
+    full_period_available: false, full_period_issue: 8994, history_start_date: '2098-11-14',
+    issues: [{ issue_number: 9001, publish_date: '2099-01-02' }],
+  })),
+  http.post('/api/order-sources/1/delivery-history-preview', async ({ request }) => {
+    expect(await request.json()).toEqual({ version: 1, link_id: 1, reason: '合成周寄清单' });
+    return HttpResponse.json({
+      expected_state: 'e'.repeat(64), effective_from_issue: 8994, effective_date: '2098-11-14',
+      history_through_issue: 9000, history_count: 7, recorded_shipped_count: 1,
+      next_issue: 9001, next_date: '2099-01-02', delivery_end: '2099-10-31', quantity: 1,
+      recipient_name: '合成订户', recipient_address: '合成路1号', recipient_phone: '00000000000',
+    });
+  }),
+];
+
+async function openHistory(canvasElement: HTMLElement) {
+  const body = within(canvasElement.ownerDocument.body);
+  await userEvent.click(await body.findByRole('button', { name: 'SYNTHETIC-SOURCE-1' }));
+  await userEvent.click(await body.findByRole('button', { name: '确认或更正投递' }));
+  await userEvent.click(await body.findByRole('radio', { name: '补录自首期中通周寄' }));
+  expect(body.queryByRole('combobox', { name: '转投生效刊期' })).not.toBeInTheDocument();
+  const preview = body.getByRole('button', { name: '预览历史履约' });
+  expect(preview).toBeDisabled();
+  await userEvent.type(body.getByRole('textbox', { name: '历史寄送依据' }), '合成周寄清单');
+  await userEvent.click(preview);
+  expect(await body.findByText(/历史 7 期，系统已关联实寄 1 期/)).toBeVisible();
+  expect(body.queryByText(/邮局截止/)).not.toBeInTheDocument();
+  expect(body.getByRole('button', { name: '确认补录' })).toBeDisabled();
+  return { body, preview };
+}
+
+export const HistoricalDelivery: Story = {
+  name: '历史履约补录 · 从首期中通周寄',
+  parameters: { auth: { isAdmin: true }, msw: { handlers: [...historyHandlers,
+    http.post('/api/order-sources/1/delivery-history', async ({ request }) => {
+      expect(await request.json()).toEqual({ version: 1, link_id: 1, reason: '合成周寄清单',
+        expected_state: 'e'.repeat(64), history_confirmed: true });
+      return HttpResponse.json(linkedRow);
+    }),
+  ] } },
+  play: async ({ canvasElement }) => {
+    const { body } = await openHistory(canvasElement);
+    await userEvent.click(body.getByRole('checkbox', { name: /已核对原始寄送依据/ }));
+    await userEvent.click(body.getByRole('button', { name: '确认补录' }));
+    await waitFor(() => expect(body.getByText('已补录自首期中通周寄')).toBeVisible());
+  },
+};
+
+export const HistoricalDeliveryReview: Story = {
+  name: '历史履约补录 · 修改依据后重新预览',
+  parameters: { auth: { isAdmin: true }, msw: { handlers: historyHandlers } },
+  play: async ({ canvasElement }) => {
+    const { body, preview } = await openHistory(canvasElement);
+    await userEvent.click(body.getByRole('checkbox', { name: /已核对原始寄送依据/ }));
+    const reason = body.getByRole('textbox', { name: '历史寄送依据' });
+    await userEvent.type(reason, '更新');
+    expect(body.queryByRole('button', { name: '确认补录' })).not.toBeInTheDocument();
+    await userEvent.clear(reason);
+    await userEvent.type(reason, '合成周寄清单');
+    await waitFor(() => expect(preview).toBeEnabled());
+    await userEvent.click(preview);
+    expect(await body.findByRole('button', { name: '确认补录' })).toBeDisabled();
+  },
+};
+
+export const HistoricalDeliveryConflict: Story = {
+  name: '历史履约补录 · 核对期间出现邮局记录',
+  parameters: { auth: { isAdmin: true }, msw: { handlers: [...historyHandlers,
+    http.post('/api/order-sources/1/delivery-history', () => HttpResponse.json({
+      detail: '订期内存在疑似邮局投递记录，请先核对台账',
+    }, { status: 409 })),
+  ] } },
+  play: async ({ canvasElement }) => {
+    const { body, preview } = await openHistory(canvasElement);
+    await userEvent.click(body.getByRole('checkbox', { name: /已核对原始寄送依据/ }));
+    await userEvent.click(body.getByRole('button', { name: '确认补录' }));
+    expect(await body.findByText(/订期内存在疑似邮局投递记录/)).toBeVisible();
+    expect(body.queryByRole('button', { name: '确认补录' })).not.toBeInTheDocument();
+    await waitFor(() => expect(preview).toBeEnabled());
+  },
+};

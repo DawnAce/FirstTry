@@ -158,14 +158,43 @@ export interface SourceDeliveryChange {
   to_target_id: number;
   effective_from_issue: number;
   effective_date: string;
+  history_through_issue?: number | null;
   status: string;
   reason: string;
+}
+export interface SourceDeliveryHistoryPayload {
+  version: number;
+  link_id: number;
+  reason: string;
+  expected_state?: string;
+  history_confirmed?: boolean;
+}
+export interface SourceDeliveryHistoryReview {
+  expected_state: string;
+  effective_from_issue: number;
+  effective_date: string;
+  history_through_issue: number;
+  history_count: number;
+  recorded_shipped_count: number;
+  next_issue: number | null;
+  next_date: string | null;
+  delivery_end: string;
+  quantity: number;
+  recipient_name: string;
+  recipient_phone: string | null;
+  recipient_address: string;
 }
 export interface SourceDeliveryUndoPayload { version: number; reason: string; change_id: number; expected_state?: string }
 export const getSourceFinanceSummary = (orderId?: number) => api.get<SourceFinanceSummary>('/order-sources/financial-summary', { params: { order_id: orderId } });
 export const previewSourceRefund = (id: number, body: SourceRefundPayload) => api.post(`/order-sources/${id}/refund-preview`, body);
 export const saveSourceRefund = (id: number, body: SourceRefundPayload) => api.put<OrderSource>(`/order-sources/${id}/refund`, body);
-export const getSourceDeliveryOptions = (id: number, linkId: number) => api.get<DeliveryOptions & { target_id: number; recipient_name: string; shipping_channel: string }>(`/order-sources/${id}/delivery-options`, { params: { link_id: linkId } });
+export const getSourceDeliveryOptions = (id: number, linkId: number) => api.get<DeliveryOptions & {
+  target_id: number; recipient_name: string; shipping_channel: string; history_start_date?: string | null;
+}>(`/order-sources/${id}/delivery-options`, { params: { link_id: linkId } });
+export const previewSourceDeliveryHistory = (id: number, body: SourceDeliveryHistoryPayload) =>
+  api.post<SourceDeliveryHistoryReview>(`/order-sources/${id}/delivery-history-preview`, body);
+export const saveSourceDeliveryHistory = (id: number, body: SourceDeliveryHistoryPayload) =>
+  api.post<OrderSource>(`/order-sources/${id}/delivery-history`, body);
 export const previewSourceDelivery = (id: number, body: SourceDeliveryPayload) => api.post<SourceDeliveryReview>(`/order-sources/${id}/delivery-preview`, body);
 export const saveSourceDelivery = (id: number, body: SourceDeliveryPayload) => api.post<OrderSource>(`/order-sources/${id}/delivery`, body);
 export const previewSourceDeliveryUndo = (id: number, body: SourceDeliveryUndoPayload) => api.post<{ expected_state: string; message: string }>(`/order-sources/${id}/delivery-undo-preview`, body);

@@ -10,7 +10,9 @@ from app.schemas.order_source import SourceListOut, SourceOut, SourceLinkIn, Sou
 from app.services.order_source_service import source_search_ids
 from app.services import order_source_finance_service as finance, order_source_delivery_service as delivery
 from app.schemas.order_source import (SourceRefundIn, SourceDeliveryIn, SourceDeliveryUndoIn,
+                                     SourceDeliveryHistoryIn, SourceDeliveryHistoryPreviewOut, SourceDeliveryOptionsOut,
                                      SourceFinanceSummaryOut, SourceDeliveryPreviewOut)
+from app.services import order_delivery_history
 from app.services import order_source_service as service
 from app.services import order_source_arrangement_service as arrangements
 
@@ -39,6 +41,7 @@ def serialize_sources(db: Session, sources: list[OrderSource], history: bool = F
             changes[change.source_id].append({"id": change.id, "link_id": change.link_id,
                 "from_target_id": change.from_target_id, "to_target_id": change.to_target_id,
                 "effective_from_issue": change.effective_from_issue, "effective_date": change.effective_date,
+                "history_through_issue": change.previous_state.get("history_through_issue"),
                 "status": change.status, "reason": change.reason})
     return [{"id": s.id, "platform": s.platform, "store": s.store, "external_order_no": s.external_order_no,
              "kind": s.kind, "revision": s.revision, "order_date": s.order_date,
@@ -134,11 +137,32 @@ def verify_refund(source_id: int, body: SourceRefundIn, db: Session = Depends(ge
     return serialize_sources(db, [source], history=True)[0]
 
 
-@router.get("/{source_id}/delivery-options")
+@router.get("/{source_id}/delivery-options", response_model=SourceDeliveryOptionsOut)
 def delivery_options(source_id: int, link_id: int, db: Session = Depends(get_db),
                      _user: User = Depends(get_current_user)):
-    """读取订期内的正式未来刊期和当前目标。"""
+    """读取未来转投刊期、当前目标和可单独核对的历史首期日期。"""
     return delivery.options(db, source_id, link_id)
+
+
+@router.post("/{source_id}/delivery-history-preview", response_model=SourceDeliveryHistoryPreviewOut)
+def preview_delivery_history(source_id: int, body: SourceDeliveryHistoryIn, db: Session = Depends(get_db),
+                             _user: User = Depends(require_admin)):
+    """按订期首个正式刊期核对中通周寄、已有实寄和后续排发边界。"""
+    return order_delivery_history.preview(db, source_id, body)
+
+
+@router.post("/{source_id}/delivery-history", response_model=SourceOut)
+def confirm_delivery_history(source_id: int, body: SourceDeliveryHistoryIn, db: Session = Depends(get_db),
+                             user: User = Depends(require_admin)):
+    """锁内复核并记录原目标自首期的中通渠道，历史发货和报数保留原件。"""
+    try:
+        source = order_delivery_history.apply(db, source_id, body, user.id)
+        result = serialize_sources(db, [source], history=True)[0]
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return result
 
 
 @router.post("/{source_id}/delivery-preview", response_model=SourceDeliveryPreviewOut)

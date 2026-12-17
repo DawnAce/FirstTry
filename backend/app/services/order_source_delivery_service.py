@@ -21,9 +21,11 @@ from app.services.order_source_service import get_source, bump_version, source_e
 from app.services.order_source_finance_service import finance_state
 from app.services.order_event_logger import log_event
 from app.services.order_delivery_policy import (
-    applies_to_issue, item_cutoff, managed_target_ids, refund_cutoffs, target_channel,
+    applies_to_issue, fee_arrangement_available, item_cutoff, managed_target_ids, refund_cutoffs, target_channel,
 )
 from app.services.postal_delivery_service import address_histories, postal_recipient_on
+
+DeliveryContext = tuple[OrderSource, OrderSourceLink, Order, OrderItem, FulfillmentTarget, FulfillmentAllocation]
 
 
 def _digest(value: object) -> str:
@@ -31,7 +33,7 @@ def _digest(value: object) -> str:
 
 
 def _load(db: Session, source_id: int, link_id: int, version: int | None = None, lock: bool = False,
-          proposed_link: OrderSourceLink | None = None) -> tuple[OrderSource, OrderSourceLink, Order, OrderItem, FulfillmentTarget, FulfillmentAllocation]:
+          proposed_link: OrderSourceLink | None = None) -> DeliveryContext:
     source = get_source(db, source_id, version, lock=lock)
     def current(query):
         return (query.with_for_update() if lock else query).populate_existing()
@@ -85,8 +87,23 @@ def _cutoff(db: Session, order: Order, item: OrderItem, *, lock: bool = False) -
     return item_cutoff(refund_cutoffs(db, {order.id}, lock=lock), order.id, item.id)
 
 
+def original_postal_target(context: DeliveryContext, first: PublicationSchedule, managed: set[int]) -> bool:
+    """首期补录仅适用于覆盖全订期、未换版且可明确归属的原始邮局目标。"""
+    _, link, order, item, target, allocation = context
+    return (
+        item.order_id == order.id and allocation.order_item_id == item.id and target.order_item_id == item.id
+        and target.id == link.target_id and link.delivery_from_issue is None
+        and item.delivery_method == DeliveryMethod.post_office and not managed
+        and allocation.version_no == 1 and target.effective_until_issue is None
+        and target.distribution_unit_id is None and target.quantity == item.total_quantity
+        and target.shipping_channel in {ShippingChannel.post_office, ShippingChannel.zto_outsource}
+        and applies_to_issue(allocation, first.issue_number) and applies_to_issue(target, first.issue_number)
+    )
+
+
 def options(db: Session, source_id: int, link_id: int) -> dict:
-    source, link, order, item, target, allocation = _load(db, source_id, link_id)
+    context = _load(db, source_id, link_id)
+    source, link, order, item, target, allocation = context
     cutoff = _cutoff(db, order, item)
     rows = db.query(PublicationSchedule).filter(
         PublicationSchedule.issue_number.isnot(None), PublicationSchedule.is_suspended.is_(False),
@@ -97,8 +114,14 @@ def options(db: Session, source_id: int, link_id: int) -> dict:
     rows = [row for row in rows if applies_to_issue(allocation, row.issue_number)
             and applies_to_issue(target, row.issue_number)]
     first = first_issue(db, item)
+    managed = managed_target_ids(db, [item.id])
+    channel = target_channel(item, target, managed).value
+    history_available = (first.publish_date <= date.today() and cutoff > item.coverage_end_date
+                         and order.commercial_status != OrderCommercialStatus.pending_payment
+                         and fee_arrangement_available(source) and link.amount > 0
+                         and original_postal_target(context, first, managed))
     return {"target_id": target.id, "recipient_name": target.recipient_name,
-            "shipping_channel": _channel(db, item, target),
+            "shipping_channel": channel, "history_start_date": first.publish_date if history_available else None,
             "full_period_issue": first.issue_number, "full_period_available": first in rows,
             "issues": [{"issue_number": row.issue_number, "publish_date": row.publish_date} for row in rows[:200]]}
 
@@ -325,6 +348,8 @@ def undo(db: Session, source_id: int, data: SourceDeliveryUndoIn, operator_id: i
     change = current(db.query(OrderSourceDeliveryChange).filter_by(id=data.change_id, source_id=source_id)).first()
     if change is None or change.status != "applied":
         raise HTTPException(409, "该转投已撤回或不存在")
+    if change.previous_state.get("history_through_issue") is not None:
+        raise HTTPException(409, "首期中通已按历史依据确认，仅可从后续刊期更正投递")
     link = current(db.query(OrderSourceLink).filter_by(id=change.link_id, active=1)).first()
     if not link or link.target_id != change.to_target_id:
         raise HTTPException(409, "该关联已有后续更正，不能直接撤回旧安排")
