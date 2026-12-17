@@ -5,6 +5,12 @@ import { channelReturnQueryKeys, invoiceQueryKeys, settlementQueryKeys } from '.
 import { orderQueryKeys } from './orders';
 import { sourceQueryKeys } from './orderSources';
 
+export const taskKeys = {
+  owner: (username: string) => ['personal-tasks', username] as const,
+  lists: (username: string) => [...taskKeys.owner(username), 'list'] as const,
+  summary: (username: string) => [...taskKeys.owner(username), 'summary'] as const,
+};
+
 const reportPrefix = ['report'] as const;
 const reportSourcesPrefix = ['reportSources'] as const;
 const issuePrefix = ['issue'] as const;
@@ -63,6 +69,10 @@ async function invalidate(qc: QueryClient, keys: readonly QueryKey[]): Promise<v
 }
 
 const circulationKeys = [circulationPrefix, appQueryKeys.channelBilling, appQueryKeys.ztoBilling, appQueryKeys.operations];
+
+export function invalidateTasks(qc: QueryClient, username: string): Promise<void> {
+  return invalidate(qc, [taskKeys.owner(username), operationLogs]);
+}
 
 export function invalidateCirculationQueries(qc: QueryClient): Promise<void> {
   return invalidate(qc, circulationKeys);

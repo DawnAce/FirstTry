@@ -10,7 +10,7 @@ import { appQueryKeys, invalidateOrderDomain } from '../api/invalidation';
 import { listOrderSources, sourceQueryKeys } from '../api/orderSources';
 import { listDeliveries } from '../api/postal';
 import { formatMoney, orderCommercialStatusMeta, orderStatusMeta, resolveEffectiveRecipient, salesSourceMeta } from '../utils/displayDictionary';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -172,7 +172,9 @@ export default function OrderList() {
   const sourceSearchParams = { search: filters.search, pending: true, limit: 5 };
   const sourceMatches = useQuery({ queryKey: sourceQueryKeys.list(sourceSearchParams),
     queryFn: async () => (await listOrderSources(sourceSearchParams)).data, enabled: !!filters.search?.trim() });
-  const [view, setView] = useState<OrderView>('all');
+  const [params] = useSearchParams();
+  const [view, setView] = useState<OrderView>(() =>
+    params.get('view') === 'pending_confirmation' ? 'pending_confirmation' : 'all');
   const [filterOpen, setFilterOpen] = useState(false);
   const [quickSearch, setQuickSearch] = useState('');
   const [page, setPage] = useState(1);

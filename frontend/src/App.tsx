@@ -59,6 +59,7 @@ const ContractManagement = lazy(loadContractManagement);
 const FinanceManagement = lazy(loadFinanceManagement);
 const Login = lazy(loadLogin);
 const BusinessHome = lazy(() => loadBusinessPortal().then((module) => ({ default: module.BusinessHome })));
+const PersonalTasks = lazy(() => import('./pages/PersonalTasks'));
 const BusinessCenterPortal = lazy(() => loadBusinessPortal().then((module) => ({ default: module.BusinessCenterPortal })));
 
 const routeModuleLoaders = [
@@ -141,6 +142,7 @@ function App() {
           <Route path="/login" element={<Login />} />
           <Route element={<RequireAuth><AppLayout /></RequireAuth>}>
             <Route path="/" element={<BusinessHome />} />
+            <Route path="/tasks" element={<PersonalTasks />} />
             <Route path="/business/:centerKey" element={<BusinessCenterPortal />} />
             <Route path="/business/fulfilment/postal" element={<Navigate to="/post-delivery/deliveries" replace />} />
             <Route path="/print" element={<Dashboard />} />
