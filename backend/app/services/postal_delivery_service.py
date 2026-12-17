@@ -548,7 +548,8 @@ def address_histories(
         ).filter(FulfillmentTarget.order_item_id.in_(ids), OrderSourceDeliveryChange.status == "applied").order_by(
             OrderSourceDeliveryChange.id)
         for link in (links.with_for_update() if lock else links):
-            result[link.to_target_id].extend(result[link.from_target_id])
+            if link.from_target_id != link.to_target_id:
+                result[link.to_target_id].extend(result[link.from_target_id])
     return result
 
 

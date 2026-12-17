@@ -100,14 +100,16 @@ export default function OrderSources({ orderId, financeView }: { orderId?: numbe
           </Card>}
           <Collapse key={`${source.id}-${search}`} defaultActiveKey={search ? source.versions.filter(version => normalizeSearch(JSON.stringify(version.snapshot)).includes(normalizeSearch(search))).map(version => version.revision) : []}
             items={source.versions.map(version => ({ key: version.revision, label: `原始版本 ${version.revision}`, children: <Snapshot value={version.snapshot} /> }))} />
-          {!!source.delivery_changes?.length && <Card size="small" title="转投历史">
-            {source.delivery_changes.map(change => <p key={change.id}>第 {change.effective_from_issue} 期 · {change.effective_date} · {change.status === 'reverted' ? '已撤回' : '已确认'} · {change.reason}
-              {isAdmin && change.status === 'applied' && <Button type="link" onClick={() => setDelivery({ changeId: change.id })}>核对撤回</Button>}
+          {!!source.delivery_changes?.length && <Card size="small" title="投递历史">
+            {source.delivery_changes.map(change => <p key={change.id}>
+              {change.history_through_issue != null && <strong>历史补录 · 自首期中通周寄 · </strong>}
+              第 {change.effective_from_issue} 期 · {change.effective_date} · {change.status === 'reverted' ? '已撤回' : '已确认'} · {change.reason}
+              {isAdmin && change.status === 'applied' && change.history_through_issue == null && <Button type="link" onClick={() => setDelivery({ changeId: change.id })}>核对撤回</Button>}
             </p>)}
           </Card>}
-          {!!source.events?.length && <Collapse items={[{ key: 'events', label: '查看核对与更正记录', children: source.events.map(event => <p key={event.id}>{event.created_at} · {({ imported: '留存原件', source_updated: '来源更新', identity_normalized: '统一销售来源', identity_order_relinked: '更正重复订单关联', linked: '关联订阅', unlinked: '解除关联', refund_verified: '核对退款', delivery_applied: '确认转投', delivery_reverted: '撤回转投' } as Record<string, string>)[event.action] || event.action} · {String(event.payload.reason || '')}</p>) }]} />}
+          {!!source.events?.length && <Collapse items={[{ key: 'events', label: '查看核对与更正记录', children: source.events.map(event => <p key={event.id}>{event.created_at} · {({ imported: '留存原件', source_updated: '来源更新', identity_normalized: '统一销售来源', identity_order_relinked: '更正重复订单关联', linked: '关联订阅', unlinked: '解除关联', refund_verified: '核对退款', delivery_applied: '确认转投', delivery_history_confirmed: '补录自首期中通周寄', delivery_reverted: '撤回转投' } as Record<string, string>)[event.action] || event.action} · {String(event.payload.reason || '')}</p>) }]} />}
           {refundOpen && <OrderSourceRefundEditor source={source} onClose={() => setRefundOpen(false)} />}
-          {delivery && <OrderSourceDeliveryEditor source={source} {...delivery} onClose={() => setDelivery(null)} />}
+          {delivery && <OrderSourceDeliveryEditor key={source.version} source={source} {...delivery} onClose={() => setDelivery(null)} />}
           {linking && isAdmin && source.kind === 'shipping_fee' && <OrderSourceLinkEditor source={source} onClose={() => setLinking(false)} />}
         </Space>}
     </Drawer>

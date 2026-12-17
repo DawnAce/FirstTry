@@ -6,7 +6,7 @@ from datetime import date
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.models import FulfillmentAllocation, FulfillmentTarget, Order, OrderCommercialStatus, OrderEvent, OrderEventType, OrderItem, PublicationSchedule, Refund, ShippingDetail
+from app.models import FulfillmentAllocation, FulfillmentTarget, Issue, Order, OrderCommercialStatus, OrderEvent, OrderEventType, OrderItem, PublicationSchedule, Refund, ShippingDetail
 from app.models.fulfillment_target import ShippingChannel
 from app.models.order_item import DeliveryMethod
 from app.models.order_source import OrderSource, OrderSourceDeliveryChange
@@ -94,14 +94,31 @@ def item_cutoff(cutoffs: dict[tuple[int, int | None], date], order_id: int, item
 
 
 def managed_target_ids(db: Session, item_ids: Iterable[int], *, lock: bool = False) -> set[int]:
+    return managed_delivery_targets(db, item_ids, lock=lock)[0]
+
+
+def managed_delivery_targets(
+    db: Session, item_ids: Iterable[int], *, issue: Issue | None = None, lock: bool = False,
+) -> tuple[set[int], set[int]]:
+    """一次读取确认过的目标及本期只读的补录目标。按补录当天冻结边界，避免日后补建期重复排发。"""
     ids = list(item_ids)
     if not ids:
-        return set()
-    query = db.query(OrderSourceDeliveryChange.from_target_id, OrderSourceDeliveryChange.to_target_id).join(
-        FulfillmentTarget, FulfillmentTarget.id == OrderSourceDeliveryChange.to_target_id).filter(
-        FulfillmentTarget.order_item_id.in_(ids), OrderSourceDeliveryChange.status == "applied")
+        return set(), set()
+    change = OrderSourceDeliveryChange
+    query = db.query(change.from_target_id, change.to_target_id).join(
+        FulfillmentTarget, FulfillmentTarget.id == change.to_target_id).filter(
+        FulfillmentTarget.order_item_id.in_(ids), change.status == "applied")
+    if issue is not None:
+        query = query.add_columns(change.previous_state["history_through_issue"].as_integer(),
+                                  change.previous_state["history_as_of"].as_string())
     changes = (query.with_for_update(read=True) if lock else query).all()
-    return {target for row in changes for target in row}
+    managed = {target for row in changes for target in row[:2]}
+    protected = set()
+    if issue is not None:
+        for _, target_id, through, as_of in changes:
+            if through is not None and (issue.issue_number <= through or issue.publish_date.isoformat() <= as_of):
+                protected.add(target_id)
+    return managed, protected
 
 
 def target_channel(item: OrderItem, target: FulfillmentTarget, managed: set[int]) -> ShippingChannel:

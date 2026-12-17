@@ -47,7 +47,7 @@ from app.services.order_event_logger import log_event
 from app.services.order_delivery_policy import (
     applies_to_issue,
     has_actual_shipment,
-    managed_target_ids,
+    managed_delivery_targets,
     refund_delivery_stops,
     refund_stops_issue,
     target_channel,
@@ -132,9 +132,9 @@ def _build_plan(db: Session, order_id: int, issue_number: int, *, lock: bool = F
 
     stops = refund_delivery_stops(db, [order_id], lock=lock).get(order_id, ())
     item_ids = [item.id for item in order.items]
-    managed = managed_target_ids(db, item_ids, lock=lock)
+    managed, protected = managed_delivery_targets(db, item_ids, issue=issue, lock=lock)
     histories = address_histories(db, item_ids, lock=lock) if managed else {}
-    candidates, items = _build_candidates(order, issue_number, issue.publish_date, managed, stops, histories)
+    candidates, items = _build_candidates(order, issue_number, issue.publish_date, managed, protected, stops, histories)
     writes: list[PlannedShippingWrite] = []
     summary = OrderShippingSyncSummary(skipped=len(items))
     # 历史换版可能只关闭了旧分配，已有计划仍绑定旧目标。整单一次核对。
@@ -368,6 +368,7 @@ def _build_candidates(
     issue_number: int,
     publish_date: date,
     managed: set[int],
+    protected: set[int],
     stops: Iterable[tuple[int | None, int | None]],
     histories: dict[int, list[PostalAddressChange]],
 ) -> tuple[list[SyncCandidate], list[OrderShippingSyncItem]]:
@@ -412,6 +413,9 @@ def _build_candidates(
                 skipped.append(_skip_item(order.id, item.id, target.id, "非中通外包目标"))
                 continue
             if not applies_to_issue(target, issue_number):
+                continue
+            if target.id in protected:
+                skipped.append(_skip_item(order.id, item.id, target.id, "历史履约已补录，保留本期原发货记录"))
                 continue
             recipient = postal_recipient_on(target, publish_date, histories.get(target.id, []))
             if not recipient[0] or not recipient[2]:

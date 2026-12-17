@@ -2441,6 +2441,7 @@ function summarizeEventPayload(payload: Record<string, unknown> | null): string 
     return `${entry} · ${formatMoney(String(payload.amount_before))} → ${formatMoney(String(payload.amount_after))} · ${payload.reason}`;
   }
   const details: string[] = [];
+  if (payload.scope === 'historical_full_period') details.push('历史补录 · 自首期中通周寄');
   if (typeof payload.order_item_id === 'number') details.push(`明细 #${payload.order_item_id}`);
   if (Array.isArray(payload.additional_stop_item_ids) && payload.additional_stop_item_ids.length) {
     details.push(`同时停发明细 #${payload.additional_stop_item_ids.join('、#')}`);

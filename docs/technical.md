@@ -2394,11 +2394,15 @@ python -m scripts.backup --verify /path/to/offsite-backups/zgjyb_YYYYMMDD_HHMMSS
 
 ### 来源费用及转投实现
 
+管理员通过 `POST /api/order-sources/{id}/delivery-history-preview` 和 `POST /api/order-sources/{id}/delivery-history` 核实自首期中通周寄。`delivery-options.history_start_date` 表示可进入历史核对的首期日期。请求只接受已保存的关联 ID（`link_id`）、来源版本（`version`）、依据（`reason`）及确认字段。服务端按 `publication_schedule` 计算边界，排除休刊，并比对已建期日期。预览返回首期、历史截止期、系统关联实寄期数及下次排发日期。提交携带 `expected_state` 和 `history_confirmed=true`，锁内复核来源、目标、停发、台账、实寄期及后续发货冲突。普通转投和导入仍限未来。
+
+补录沿用原目标 ID，`order_source_delivery_changes` 的 `from_target_id` 和 `to_target_id` 相同，保留发货外键，收件人替换链不追加自身。`previous_state` 记录原渠道、目标签名、版本及 `history_as_of` 和 `history_through_issue`。同一事务更新实际渠道和运费起始期，写来源事件 `delivery_history_confirmed` 和订单事件 `allocation_updated`。单笔与批量同步共享 `managed_delivery_targets`，按固定截止日期或期号跳过历史，即使日后补建期也保留原发货明细。实寄期数沿用订单关联、实寄判定和投诉补发排除规则。此变更复用已有字段。
+
 **2026-10-29 运费关联与投递范围统一**：`order_source_arrangement_service` 在同一外层事务中完成关联与逐目标投递变更，任一步失败全部回滚。原 `SourceAllocationIn` / `ImportFeeAllocation` 兼容可选 `delivery`：`scope=full_period|from_issue`、中途起始期、邮局记录选择、人工确认和 `expected_state`。来源 `link-preview` 返回逐目标签名和投递预览；新增 `POST /api/order-import/sessions/{session_id}/fee-links/preview` 只读预览。导入关联仅保存带签名草稿，最终提交前重新核对正式刊期、目标、费用与邮局记录；支持同批尚未落库的订阅，不创建临时订单。
 
 全订期取覆盖期内首个非休刊正式刊期；中途保留此前邮局段，前段截止使用前一个正式刊期，不能简单将期号减一。两者都只修改未来、未确认报数、无既有发货范围；原订期、份数、价格不重算。费用已退或待核时保留纯关联，不由费用状态推定投递。原同一交易内的商品投递识别核对仍沿用导入规则，此处针对独立运费关联。
 
-`order_delivery_policy` 统一订单详情、快递同步、邮局待续投及履约进度的实际渠道。没有已应用转投的邮局明细仍按邮局处理，历史默认中通值给出差异提示；显式转投按目标链和有效刊期分段。新建邮局明细显式保存邮局目标渠道。响应新增 `resolved_shipping_channel`、`delivery_warning` 及有类型的 `delivery_segments`，前端显示全订期中通、转换顺序或分收件人履约。
+`order_delivery_policy` 统一订单详情、快递同步、邮局待续投及履约进度的实际渠道。尚未确认转投或历史补录的邮局明细按原订阅处理，历史默认中通值给出差异提示；显式转投按目标链和有效刊期分段。新建邮局明细显式保存邮局目标渠道。响应新增 `resolved_shipping_channel`、`delivery_warning` 及有类型的 `delivery_segments`，前端显示全订期中通、转换顺序或分收件人履约。
 
 本次复用已有表和审计，无新增 schema 或迁移，也不批量修复历史数据。`PostalDelivery` 的关联记录与续投缺口参与转投边界；订报转投的上传源版本、独立文件和模板不自动重写，出具给邮局的文件仍需按实际手续核对有效来源版本。
 
@@ -2410,7 +2414,7 @@ python -m scripts.backup --verify /path/to/offsite-backups/zgjyb_YYYYMMDD_HHMMSS
 
 运费关联、转投预览及确认、撤回和邮局续投共用 `order_delivery_policy.refund_cutoffs`。按整单和明细的最早停发日限制可选刊期。预览签名纳入实际截止日期，恢复邮局时按该日期写入投递段。撤回若会恢复已停发的投递范围则返回 409。
 
-转投在当前 allocation 中保留单目标替换链及前后期号边界，item.delivery_method 保留原商业产品属性。旧 postal 明细可能保留默认 zto 目标值，继续兼容；只有显式转投目标按新渠道决定后续投递。邮局已开始的记录缩短截止，尚未开始且完全落入新中通范围的记录归档，原值留审计且可按条件撤回；恢复邮局时新建后续投递段且不重复计订阅金额。中通发货仍走现有同步流程。
+转投在当前 allocation 中保留单目标替换链及前后期号边界，item.delivery_method 保留原商业产品属性。旧 postal 明细可能保留默认 zto 目标值，继续兼容；显式转投或历史补录确认的目标按实际渠道决定后续投递。邮局已开始的记录缩短截止，尚未开始且完全落入新中通范围的记录归档，原值留审计且可按条件撤回；恢复邮局时新建后续投递段且不重复计订阅金额。中通发货仍走现有同步流程。
 
 转投、更正及发货同步写入共用父订单锁，写入前使用 MySQL 当前读重新读取目标与版本，避免 REPEATABLE READ 的旧快照覆盖其他操作。CI 的临时 MySQL 包含双事务目标变更测试；该测试在本地或非 CI 数据库环境跳过，不连接用户业务库。
 
@@ -2459,6 +2463,14 @@ MySQL 启动工具会检查残留的 PID、socket 和 socket lock：拒绝符号
 本机已启用双刊分摊、退款冲红、邮局续投、中通查重及跨页刷新修复。此次沿用 `e58f3c4d5a01`。在独立目录完成构建，备份原入口并保留旧静态资源，停止应用后原子替换入口，再启动后端。重启会清空内存中的导入预览，正在核对的批次需重新预览。
 
 启动工具已核对数据库版本及应用就绪状态。静态文件与验证构建逐一匹配。登录后只读核对了首页与待续投明细、首页与财务工作台的待开金额，并从订单发票追溯到同笔订单的来源原件、分摊和订期。
+
+### 本机历史履约补录发布（2026-12-17）
+
+本机正式版本以 `b43a69d` 为基线，单独加入历史履约补录，沿用 `e58f3c4d5a01`。切换前已备份数据库和附件并校验归档，保留上一版应用和静态资源。重启后核对了前端入口、依赖、补录接口和正式订单页。
+
+本机的 `local-data/app-control.py` 在存在 `local-data/deployments/active` 符号链接时，从其指向的同级发布目录加载后端、Alembic 迁移及 `frontend/dist`。解释器和进程管理仍使用原位置，发布目录中的配置和附件引用本机原件。启动时核对正式库版本与所选发布目录的迁移版本。未设置该链接时使用工作区。
+
+下次发布或回退先核对目标目录、数据库兼容性及备份，停应用后原子切换链接，再按原方式启动并核对页面和接口。若切回工作区，停应用后移开该链接。工作区构建和重启本身不会更新已选中的发布包。办理过补录后，后续版本需保留历史排发保护。
 
 ### 订单按刊期起投（2026-09-22）
 
