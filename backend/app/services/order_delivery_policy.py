@@ -1,7 +1,7 @@
 """订单各期实际投递的共同口径；历史默认中通不构成转投依据。"""
 from collections import defaultdict
 from collections.abc import Iterable
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -17,6 +17,31 @@ NON_SHIPPABLE_COMMERCIAL_STATUSES = (
     OrderCommercialStatus.refunded,
     OrderCommercialStatus.cancelled,
 )
+
+# 自动拆段后邮局明细使用自定义期限。保留其付费月数供促销赠期核对。
+DECEMBER_POSTAL_TERM = "12 月起订转邮局，付费"
+
+
+def december_delivery_pairs(db: Session, items: list[OrderItem]) -> dict[int, int]:
+    """仅按正式拆分事件合并仍然衔接的等份订阅，返回中通明细到邮局明细的映射。"""
+    candidates = {item.order_id for item in items if item.coverage_start_date and item.coverage_start_date.month == 12}
+    if not candidates or len(items) < 2:
+        return {}
+    by_id = {item.id: item for item in items if item.order_id in candidates}
+    events = db.query(OrderEvent.payload_json).filter(
+        OrderEvent.order_id.in_(candidates), OrderEvent.event_type == OrderEventType.split,
+    )
+    pairs = {}
+    for (payload,) in events:
+        if not payload or payload.get("operation") != "december_delivery":
+            continue
+        first = by_id.get(payload["zto_item_id"])
+        postal = by_id.get(payload["postal_item_id"])
+        if (first and postal and first.total_quantity == postal.total_quantity
+                and first.coverage_end_date and postal.coverage_start_date
+                and postal.coverage_start_date - first.coverage_end_date == timedelta(days=1)):
+            pairs[first.id] = postal.id
+    return pairs
 
 
 def actual_shipment_quantity(detail: ShippingDetail) -> int:

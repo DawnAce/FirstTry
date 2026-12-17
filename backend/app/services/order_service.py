@@ -87,6 +87,7 @@ from app.services.shipping_plan import (
     require_unlinked_shipping, shipped_detail_row, shipping_item_id, valid_shipping_plan_row,
 )
 from app.services.order_code_service import generate_order_code
+from app.services.order_delivery_policy import december_delivery_pairs
 from app.services.order_action_service import ActionPayload, locked_order_action, shipping_stop
 from app.services.order_event_logger import log_event
 from app.services.financial_entity_service import order_entity, refresh_order_entity, validate_collection
@@ -1473,6 +1474,7 @@ class _OrderListContext:
         shipping_counts: dict[int, tuple[int, int]],
         source_counts: dict[int, int] | None = None,
         mixed_progress: dict[int, tuple[int, int]] | None = None,
+        december_pairs: dict[int, int] | None = None,
     ):
         self.schedule_issue_dates = schedule_issue_dates
         self.schedule_all_dates = schedule_all_dates
@@ -1480,6 +1482,7 @@ class _OrderListContext:
         self.shipping_counts = shipping_counts
         self.source_counts = source_counts or {}
         self.mixed_progress = mixed_progress or {}
+        self.december_pairs = december_pairs or {}
 
 
 def _build_order_list_context(db: Session, orders: list[Order]) -> _OrderListContext:
@@ -1561,6 +1564,7 @@ def _build_order_list_context(db: Session, orders: list[Order]) -> _OrderListCon
         shipping_counts=shipping_counts,
         source_counts=source_counts,
         mixed_progress=mixed_progresses(db, items, date.today()),
+        december_pairs=december_delivery_pairs(db, items),
     )
 
 
@@ -1663,7 +1667,7 @@ def _build_list_row(
     schedule. Drift compares each item's ``expected_issues_at_creation`` with
     the freshly-computed expectation."""
     items = list(order.items)
-    total_quantity = sum((i.total_quantity or 0) for i in items)
+    total_quantity = sum((i.total_quantity or 0) for i in items if not context or i.id not in context.december_pairs)
 
     paid = _as_money(order.paid_amount)
     total = _as_money(order.total_amount)

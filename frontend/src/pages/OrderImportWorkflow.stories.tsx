@@ -82,6 +82,30 @@ async function upload(canvasElement: HTMLElement) {
   await canvas.findByText('当前显示 ' + data.rows.length + ' 笔 / 全部 ' + data.rows.length + ' 笔');
 }
 
+export const DecemberPostalSubscription: Story = {
+  name: '12 月中通周寄与次年邮局共用一笔报款',
+  beforeEach: () => {
+    const base = { ...normal.items[0], subscription_term: 'custom' };
+    data = { ...data, can_commit: true, pending_review_count: 0, rows: [{
+      ...normal, december_splits: [{ postal_index: 0, zto_index: 1, subtotal: '120.00' }],
+      items: [
+        { ...base, coverage_start_date: '2027-01-01', coverage_end_date: '2027-05-31', unit_price: '100.00', subtotal: '100.00' },
+        { ...base, delivery_method: 'zto_mf', coverage_start_date: '2026-12-01', coverage_end_date: '2026-12-31', unit_price: '20.00', subtotal: '20.00' },
+      ],
+    }] };
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await upload(canvasElement);
+    await expect(canvas.getByText(/12 月中通周寄.*免收额外快递费/)).toBeVisible();
+    await userEvent.click(canvas.getByRole('button', { name: '核对／修改识别' }));
+    await userEvent.click(await body.findByRole('button', { name: '核对金额分摊' }));
+    await expect(body.getByLabelText(/明细 1 ·/)).toHaveDisplayValue('120.00');
+    await expect(body.queryByLabelText(/明细 2 ·/)).not.toBeInTheDocument();
+  },
+};
+
 function mixedReviewPreview() {
   data = { ...data, counts: { import: 1, retain: 1 },
     issue_review_options: [{ issue_number: 2638, publish_date: '2026-01-26' }],

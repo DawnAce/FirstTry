@@ -35,8 +35,11 @@ export default function OrderImportReviewEditor({ row, sessionId, version, disab
   const busy = disabled || save.isPending || refresh.isPending;
   const names = Array.isArray(row.source_snapshot?.product_lines) ? row.source_snapshot.product_lines as { name: string; is_shipping: boolean }[] : [];
   const pending = row.reviews?.filter(review => review.status === 'pending').length ?? 0;
-  const amountItemIndices = row.items.flatMap((item, index) => item.billing_type === 'free_gift' ? [] : [index]);
-  const amounts = amountItemIndices.map(index => row.items[index].subtotal);
+  const decemberIndices = new Set(row.december_splits?.map(split => split.zto_index));
+  const originalPrices = new Map(row.december_splits?.map(split => [split.postal_index, split.subtotal]));
+  const amountItemIndices = row.items.flatMap((item, index) =>
+    item.billing_type === 'free_gift' || decemberIndices.has(index) ? [] : [index]);
+  const amounts = amountItemIndices.map(index => originalPrices.get(index) ?? row.items[index].subtotal);
   return <Modal open title={`核对本单识别 · ${row.external_order_no}`} width={760} onCancel={busy ? undefined : onClose} footer={null}>
     <Space orientation="vertical" className="order-import-workflow">
       <Alert showIcon type={pending ? 'warning' : 'info'} title={pending ? `还有 ${pending} 项需要核对` : '识别结果可查看或更正'}
@@ -58,9 +61,13 @@ export default function OrderImportReviewEditor({ row, sessionId, version, disab
         <Button disabled={busy} onClick={() => start({ kind: 'date', value: String(row.order_date ?? row.source_snapshot?.order_date ?? ''), reason: '' })}>补充或更正下单日期</Button>
         <Button disabled={busy || !names.some(line => !line.is_shipping)} onClick={() => start({ kind: 'product', reason: '' })}>更正本单商品</Button>
         {amounts.length > 0 && <Button disabled={busy} onClick={() => start({ kind: 'amount', amounts, reason: '' })}>核对金额分摊</Button>}
-        {row.items.map((item, index) => item.delivery_method && <Button key={index} disabled={busy} onClick={() => start({ kind: 'delivery', item_index: index, value: item.delivery_method, reason: '' })}>修改明细 {index + 1} 投递</Button>)}
+        {row.items.map((item, index) => item.delivery_method && !decemberIndices.has(index) && <Button key={index} disabled={busy} onClick={() => start({ kind: 'delivery', item_index: index, value: item.delivery_method, reason: '' })}>
+          {originalPrices.has(index) ? `修改明细 ${index + 1} 整个订期的投递` : `修改明细 ${index + 1} 投递`}
+        </Button>)}
       </Space>}
       {editing && <Form form={form} layout="vertical" disabled={busy} onFinish={value => save.mutate(value)}>
+        {editing.kind === 'delivery' && editing.item_index != null && originalPrices.has(editing.item_index) &&
+          <Alert type="info" showIcon title="确认后，整个订期按所选方式投递，取消 12 月单独中通周寄。请核对起投月。" />}
         {editing.kind === 'delivery' && <Form.Item name="value" label="本条明细的最终投递方式" rules={[{ required: true }]}><Select options={DELIVERY_OPTIONS} /></Form.Item>}
         {editing.kind === 'status' && <Form.Item name="value" label={`真实交易状态（原文：${row.status_raw || '未填写'}）`} rules={[{ required: true }]}><Select options={STATUS_OPTIONS} /></Form.Item>}
         {editing.kind === 'date' && <Form.Item name="value" label="下单日期" rules={[{ required: true, pattern: /^\d{4}-\d{2}-\d{2}$/, message: '请填写 YYYY-MM-DD' }]}><Input placeholder="YYYY-MM-DD" /></Form.Item>}
@@ -72,6 +79,7 @@ export default function OrderImportReviewEditor({ row, sessionId, version, disab
           <Typography.Text type="secondary">本次只更正本单关联；公共商品别名仍在原有商品关联入口维护。</Typography.Text>
         </>}
         {editing.kind === 'amount' && <>
+          {originalPrices.size > 0 && <Typography.Text>跨年订阅请填写两段报款合计，系统按月重新分摊。</Typography.Text>}
           <p>原实付 ¥{row.money?.paid ?? row.paid_amount} · 运费 ¥{row.money?.shipping ?? '0'} · 已排除商品 ¥{row.money?.excluded ?? '0'} · 明细应合计 ¥{row.money?.items ?? row.paid_amount}</p>
           {Number(row.money?.items) < 0 && <Alert type="error" showIcon title="原表中的运费和已排除商品金额超过实付，请核对原表金额后重新上传。" />}
           {row.dual_subscription_splits?.map(split => {

@@ -63,7 +63,35 @@ def cache_row(row: "PreviewRow", historical: bool) -> dict:
             "commercial_status": row.commercial_status.value if row.commercial_status else None,
             "source_status_raw": row.status_raw, "is_historical_archive": historical,
             "issue_reviews": row.issue_reviews, "reviews": row.reviews,
+            "december_splits": [split.model_dump() for split in row.december_splits],
             "product_signatures": row.product_signatures}
+
+
+def refresh_december_coverage(db: Session, payload: dict, numbers: set[str]) -> None:
+    """批量补日期后按同一导入规则重算，保留已核对的原商品索引和审计。"""
+    from app.services.cbj_order_import_service import build_import_preview, _serialize_row
+
+    validate_products(db, payload)
+    rebuilt = build_import_preview(
+        db, [payload["parsed"][number] for number in numbers], payload["settings"],
+        payload["platform"], payload["store"], payload["corrections"],
+    )
+    cached = {r["order_create"]["external_order_no"]: r for r in payload["rows"]}
+    displayed = {r["external_order_no"]: r for r in payload["preview_rows"]}
+    if rebuilt.issue_review_options and rebuilt.issue_review_options != payload.get("issue_review_options"):
+        raise HTTPException(409, "刊期表已变化，请重新预览并核对期号")
+    for row in rebuilt.rows:
+        if row.decision != "import":
+            raise HTTPException(409, "补订期时来源订单已变化，请重新预览")
+        number = row.external_order_no
+        updated = _serialize_row(row)
+        # 补订期不得顺带改写同单零售明细的已识别期号或核对要求。
+        for index, item in enumerate(updated["items"]):
+            if item["fulfillment_type"] == "single_issue" and item != displayed[number]["items"][index]:
+                raise HTTPException(409, "单期商品的刊期已变化，请重新预览并核对期号")
+        cached[number].update(cache_row(row, payload["mode"] == "historical"))
+        displayed[number].update(updated)
+    payload["requires_version"] = True
 
 
 @serialized_import
@@ -79,16 +107,12 @@ def review(db: Session, session_id: str, request: ImportReviewIn, owner_id: int)
     correction = payload.setdefault("corrections", {}).setdefault(number, {})
     previous = deepcopy(display)
     old_cache = next((r for r in payload["rows"] if r["order_create"]["external_order_no"] == number), None)
-    # 批量补录的日期是真实人工输入，后续投递核对必须保留并重新确认。
-    if old_cache:
-        for fill in old_cache.get("coverage_fills", []):
-            index = fill["item_index"]
-            item = old_cache["order_create"]["items"][index]
-            correction.setdefault("coverage", {})[str(index)] = [item.get("coverage_start_date"), item.get("coverage_end_date")]
     index = request.item_index
     if request.kind in {"delivery", "coverage"}:
         if index is None or index >= len(display["items"]):
             raise HTTPException(422, "请选择本单的有效明细")
+        if any(split["zto_index"] == index for split in display.get("december_splits", [])):
+            raise HTTPException(422, "12 月中通段随原订阅重算，请核对原订阅的投递方式")
         if request.kind == "delivery":
             if request.value not in {method.value for method in DeliveryMethod} or not display["items"][index]["delivery_method"]:
                 raise HTTPException(422, "请选择该明细的有效投递方式")

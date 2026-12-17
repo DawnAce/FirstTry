@@ -257,6 +257,7 @@ def apply_coverage(db: Session, token: str, owner_id: int) -> CoverageApplyOut:
                 sources = _import_candidates(draft)
                 import_rows = {r["order_create"]["external_order_no"]: r for r in draft["rows"]}
             orders = set()
+            december_orders: set[str] = set()
             for change in request.changes:
                 candidate, item = sources[change.key]
                 orders.add(candidate.order_id or candidate.external_order_no)
@@ -267,8 +268,16 @@ def apply_coverage(db: Session, token: str, owner_id: int) -> CoverageApplyOut:
                     field_diff = {k: {"from": item.get(k), "to": str(v)} for k, v in values.items()
                                   if item.get(k) != str(v)}
                     item.update({k: v.isoformat() if isinstance(v, date) else v for k, v in values.items()})
+                    # 保存拆段前的完整人工订期，后续核对金额或投递时仍以此为准。
+                    number, _, index = change.key.rpartition("#")
+                    correction = draft.setdefault("corrections", {}).setdefault(number, {})
+                    correction.setdefault("coverage", {})[index] = [item["coverage_start_date"], item["coverage_end_date"]]
+                    if (candidate.publication == "cbj" and candidate.delivery_method == "post_office"
+                            and change.coverage_start_date.month == 12
+                            and change.coverage_end_date.year > change.coverage_start_date.year):
+                        december_orders.add(number)
                     import_rows[candidate.external_order_no].setdefault("coverage_fills", []).append({
-                        "item_index": int(change.key.rsplit("#", 1)[1]), "field_diff": field_diff,
+                        "item_index": int(index), "field_diff": field_diff,
                         "change_reason": request.reason, "batch_id": token,
                     })
                 else:
@@ -280,18 +289,23 @@ def apply_coverage(db: Session, token: str, owner_id: int) -> CoverageApplyOut:
                               operator_id=owner_id, payload={"item_id": item.id, "field_diff": diff, "targets_changed": False,
                               "change_reason": request.reason, "operation": "coverage_fill", "batch_id": token})
             if request.import_session_id:
-                payload["rows"] = draft["rows"]
-                if "preview_rows" in payload:
-                    payload["version"] = payload.get("version", 1) + 1
-                    for row in payload["preview_rows"]:
-                        for change in request.changes:
-                            number, _, index = change.key.rpartition("#")
-                            if row["external_order_no"] == number:
-                                row["items"][int(index)].update(coverage_start_date=change.coverage_start_date.isoformat(),
-                                                              coverage_end_date=change.coverage_end_date.isoformat())
+                if "preview_rows" in draft:
+                    draft["version"] = draft.get("version", 1) + 1
+                    displayed = {row["external_order_no"]: row for row in draft["preview_rows"]}
+                    for change in request.changes:
+                        number, _, index = change.key.rpartition("#")
+                        displayed[number]["items"][int(index)].update(
+                            coverage_start_date=change.coverage_start_date.isoformat(),
+                            coverage_end_date=change.coverage_end_date.isoformat(),
+                        )
+                    if december_orders:
+                        from app.services.order_import_review_service import refresh_december_coverage
+                        refresh_december_coverage(db, draft, december_orders)
+                payload.update(draft)
             else:
                 db.commit()
             result = CoverageApplyOut(updated=len(request.changes), order_count=len(orders), changes=request.changes,
+                                      refresh_import=bool(december_orders),
                                       import_version=payload.get("version") if request.import_session_id else None)
             plan["result"] = result
             return result

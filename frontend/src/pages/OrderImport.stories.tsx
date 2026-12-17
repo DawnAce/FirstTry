@@ -114,7 +114,7 @@ export const InterruptedCommit: Story = {
     await expect(canvas.queryByText('导入未完成')).not.toBeInTheDocument();
     await userEvent.click(canvas.getByRole('button', { name: /预览导入/ }));
     await waitFor(() => expect(canvas.queryByText('尚未收到导入结果')).not.toBeInTheDocument());
-    await expect(canvas.getByRole('button', { name: '确认导入 1 笔' })).toBeEnabled();
+    await waitFor(() => expect(canvas.getByRole('button', { name: '确认导入 1 笔' })).toBeEnabled());
   },
 };
 
@@ -159,23 +159,59 @@ export const PreviewFailureRetry: Story = {
   },
 };
 
+async function fillCoverage(canvasElement: HTMLElement, month: string) {
+  const body = within(canvasElement.ownerDocument.body);
+  await userEvent.click(body.getByText('历史归档（只补记录）'));
+  const upload = canvasElement.querySelector('input[type="file"]') as HTMLInputElement;
+  await userEvent.upload(upload, new File(['synthetic fixture'], 'synthetic.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  await userEvent.click(body.getByRole('button', { name: /预览导入/ }));
+  await userEvent.click(await body.findByRole('button', { name: '批量补订期' }));
+  await userEvent.click(await body.findByRole('checkbox', { name: '选择明细 SYNTHETIC-IMPORT#0' }));
+  await userEvent.type(body.getByLabelText('批量起始月份'), month);
+  await userEvent.keyboard('{Enter}');
+  await userEvent.click(body.getByRole('button', { name: '填入所选明细' }));
+  await userEvent.click(body.getByRole('button', { name: '核对修改' }));
+  await userEvent.click(await body.findByRole('button', { name: '应用到导入预览' }));
+  await body.findByText('当前筛选 0 单、0 条明细');
+  await userEvent.click(canvasElement.ownerDocument.querySelector('.ant-drawer-close') as HTMLElement);
+  return body;
+}
+
+export const FillDecemberBeforeImport: Story = {
+  name: '历史归档补十二月订期后刷新分段预览',
+  parameters: { msw: { handlers: [
+    http.post('/api/order-coverage/apply', () => {
+      applied = true;
+      return HttpResponse.json({ updated: 1, order_count: 1, changes, import_version: 2, refresh_import: true });
+    }),
+    http.get('/api/order-import/sessions/synthetic-session', () => {
+      const item = { ...candidate, fulfillment_type: 'subscription', billing_type: 'paid', subscription_term: 'custom', total_quantity: 1 };
+      return HttpResponse.json({ session_id: 'synthetic-session', version: 2, counts: { import: 1 }, can_commit: true, rows: [{
+        external_order_no: candidate.external_order_no, recipient_name: candidate.recipient_name, paid_amount: '199.00',
+        status_raw: '卖家已发货', commercial_status: 'shipped', decision: 'import', warnings: [],
+        december_splits: [{ postal_index: 0, zto_index: 1, subtotal: '199.00' }],
+        items: [
+          { ...item, coverage_start_date: '2027-01-01', coverage_end_date: '2027-11-30', subtotal: '182.42', unit_price: '182.42' },
+          { ...item, coverage_start_date: '2026-12-01', coverage_end_date: '2026-12-31', delivery_method: 'zto_mf', subtotal: '16.58', unit_price: '16.58' },
+        ],
+      }] });
+    }),
+    ...meta.parameters.msw.handlers,
+  ] } },
+  play: async ({ canvasElement }) => {
+    const body = await fillCoverage(canvasElement, '2026-12');
+    await expect(await body.findByText(/两段报款合计 ¥199.00/)).toBeVisible();
+    await expect(body.getByText(/订期：2026-12-01 至 2026-12-31/)).toBeVisible();
+    await expect(body.getByText(/订期：2027-01-01 至 2027-11-30/)).toBeVisible();
+    await expect(body.getByRole('button', { name: '确认导入 1 笔' })).toBeEnabled();
+    await expect(parsed).toHaveBeenCalledTimes(1);
+  },
+};
+
 export const FillBeforeImport: Story = {
   name: '补订期后保留预览并确认导入',
   play: async ({ canvasElement }) => {
-    const body = within(canvasElement.ownerDocument.body);
-    await userEvent.click(body.getByText('历史归档（只补记录）'));
-    const upload = canvasElement.querySelector('input[type="file"]') as HTMLInputElement;
-    await userEvent.upload(upload, new File(['synthetic fixture'], 'synthetic.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
-    await userEvent.click(body.getByRole('button', { name: /预览导入/ }));
-    await userEvent.click(await body.findByRole('button', { name: '批量补订期' }));
-    await userEvent.click(await body.findByRole('checkbox', { name: '选择明细 SYNTHETIC-IMPORT#0' }));
-    await userEvent.type(body.getByLabelText('批量起始月份'), '2026-03');
-    await userEvent.keyboard('{Enter}');
-    await userEvent.click(body.getByRole('button', { name: '填入所选明细' }));
-    await userEvent.click(body.getByRole('button', { name: '核对修改' }));
-    await userEvent.click(await body.findByRole('button', { name: '应用到导入预览' }));
-    await body.findByText('当前筛选 0 单、0 条明细');
-    await userEvent.click(canvasElement.ownerDocument.querySelector('.ant-drawer-close') as HTMLElement);
+    const body = await fillCoverage(canvasElement, '2026-03');
     await userEvent.click(body.getByRole('button', { name: /预览导入/ }));
     await userEvent.click(await body.findByRole('button', { name: '保留当前预览' }));
     await expect(parsed).toHaveBeenCalledTimes(1);
