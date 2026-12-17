@@ -13,6 +13,7 @@ from app.models.recipient import Recipient, RecipientType, RecipientFrequency, R
 from app.models.subscription import Subscription, SubscriptionType
 from app.models.shipping_record import ShippingRecord, ShippingStatus
 from app.models.user import User, UserRole
+from app.models.personal_task import PersonalTask
 from app.models.report_revision import ReportRevision
 from app.models.temp_print_detail import TempPrintDetail
 from app.models.shipping_detail import (
@@ -130,7 +131,7 @@ __all__ = [
     "Recipient", "RecipientType", "RecipientFrequency", "RecipientStatus",
     "Subscription", "SubscriptionType",
     "ShippingRecord", "ShippingStatus",
-    "User", "UserRole",
+    "User", "UserRole", "PersonalTask",
     "ReportRevision",
     "TempPrintDetail",
     "ShippingDetail", "ShippingDetailSourceType", "ShippingDetailSyncStatus",

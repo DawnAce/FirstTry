@@ -19,7 +19,10 @@ vi.mock('../contexts/AuthContext', async () => {
   const { capabilitiesForRole } = await import('../permissions');
   return { useAuth: () => capabilitiesForRole(state.role) };
 });
-vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn() }));
+vi.mock('react-router-dom', () => ({
+  useNavigate: () => vi.fn(),
+  useSearchParams: () => [new URLSearchParams()],
+}));
 vi.mock('@tanstack/react-query', () => ({
   useQueryClient: vi.fn(),
   useMutation: () => ({ isPending: false }),

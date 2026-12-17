@@ -45,6 +45,7 @@ from app.api.channel_demands import router as channel_demands_router
 from app.api.order_coverage import router as order_coverage_router
 from app.api.analytics import router as analytics_router
 from app.api.customers import router as customers_router
+from app.api.personal_tasks import router as personal_tasks_router
 from app.api.partners import router as partners_router
 from app.api.contracts import router as contracts_router
 from app.api.financial_entities import router as financial_entities_router
@@ -145,6 +146,7 @@ app.include_router(channel_demands_router, dependencies=[Depends(require_mutatio
 app.include_router(order_coverage_router, dependencies=[Depends(get_current_user)])
 app.include_router(analytics_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(customers_router, dependencies=[Depends(require_mutation_permission)])
+app.include_router(personal_tasks_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(partners_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(contracts_router, dependencies=[Depends(require_mutation_permission)])
 app.include_router(financial_entities_router, dependencies=[Depends(require_mutation_permission)])
