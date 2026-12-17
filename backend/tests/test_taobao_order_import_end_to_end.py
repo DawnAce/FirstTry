@@ -115,6 +115,16 @@ def _rows_by_no(out):
     return {r["external_order_no"]: r for r in out["rows"]}
 
 
+def test_december_split_only_changes_the_postal_sku(db):
+    settings = BatchSettings(post_office_start_month="2025-12", zto_start_month="2025-12")
+    result, session_id = preview_import(db, _wb_bytes(ROWS[1:3]), settings)
+    rows = _rows_by_no(result)
+    assert [item["subtotal"] for item in rows["T-SUB-POST"]["items"]] == ["220.00", "20.00"]
+    assert len(rows["T-SUB-ZTO"]["items"]) == 1
+    assert rows["T-SUB-ZTO"]["items"][0]["coverage_end_date"] == "2026-11-30"
+    assert commit_import(db, session_id)["created"] == 2
+
+
 def test_taobao_preview_decisions(db):
     out, _ = preview_import(db, _wb_bytes(ROWS), SETTINGS)
     assert out["counts"] == {

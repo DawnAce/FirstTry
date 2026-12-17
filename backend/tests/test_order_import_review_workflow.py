@@ -6,7 +6,7 @@ from decimal import Decimal
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -25,6 +25,7 @@ from app.services.search_service import global_search
 
 NATIVE = '《中国经营报》半年订阅（中通 周送）X1,单价:195'
 POSTAL = '《中国经营报》半年订阅（邮局周投）X1,单价:120'
+ANNUAL_POST = '《中国经营报》全年订阅（邮局周投）X1,单价:240'
 FEE = '《中国经营报》运费补拍（邮局转中通）X1,单价:30'
 BUNDLE = '《中国经营报》和《商学院》全年订阅（8折优惠）X1,单价:200'
 DIGITAL = '《商学院》合成电子刊X1,单价:36'
@@ -147,6 +148,181 @@ def test_zto_product_does_not_change_other_postal_item(env):
     data = preview(client, [('MIXED', NATIVE + '\n' + POSTAL, 315, '卖家已发货')])
     assert [item['delivery_method'] for item in data['rows'][0]['items']] == ['zto_mf', 'post_office']
     assert data['rows'][0]['reviews'] == []
+
+
+def test_december_postal_import_routes_one_copy_per_issue_and_renewal(env):
+    from app.models import Issue, IssueStatus, PublicationSchedule
+    from app.services.excel_service import export_orders_excel
+    from app.services.order_service import list_orders
+    from app.services.order_shipping_sync_service import preview_order_shipping_sync
+    from app.services.postal_renewal_service import list_renewals
+    from app.services.subscription_reminders import list_reminders
+
+    client, db, _ = env
+    for number, day in [(7101, date(2026, 12, 7)), (7102, date(2026, 12, 28)),
+                        (7103, date(2027, 1, 4)), (7104, date(2027, 11, 29))]:
+        db.add(Issue(issue_number=number, publish_date=day, status=IssueStatus.draft))
+        db.add(PublicationSchedule(year=day.year, issue_number=number, publish_date=day, is_suspended=False))
+    db.commit()
+    source = [('WINTER', ANNUAL_POST, 192, '卖家已发货')]
+    settings = {'post_office_start_month': '2026-12', 'zto_start_month': '2026-11'}
+    data = preview(client, source, settings=settings)
+    row = data['rows'][0]
+    assert data['can_commit'] and db.query(Order).count() == 0
+    assert [(it['delivery_method'], it['coverage_start_date'], it['coverage_end_date'], Decimal(it['subtotal']))
+            for it in row['items']] == [
+        ('post_office', '2027-01-01', '2027-11-30', 176),
+        ('zto_mf', '2026-12-01', '2026-12-31', 16),
+    ]
+    assert Decimal(row['money']['shipping']) == 0
+    assert len(row['source_snapshot']['product_lines']) == 1
+    assert commit(client, data).status_code == 200
+    order = db.query(Order).one()
+    assert order.total_amount == order.paid_amount == 192
+    assert db.query(OrderSource).count() == 1
+    postal, zto = sorted(order.items, key=lambda it: it.id)
+    assert [it.allocations[0].targets[0].shipping_channel.value for it in (postal, zto)] == ['post_office', 'zto_outsource']
+    assert postal.allocations[0].targets[0].recipient_address == zto.allocations[0].targets[0].recipient_address
+    assert [it.total_quantity for it in (postal, zto)] == [1, 1]
+    assert [it.expected_issues_at_creation for it in (postal, zto)] == [2, 2]
+    assert [preview_order_shipping_sync(db, order.id, n).summary.to_create for n in (7101, 7102, 7103)] == [1, 1, 0]
+    assert list_renewals(db, '2026-12')['rows'] == []
+    renewal, = list_renewals(db, '2027-01')['rows']
+    assert renewal['status'] == 'pending' and renewal['copies'] == 1
+    assert renewal['proposed_amount'] == 176 and renewal['proposed_end_date'] == date(2027, 11, 30)
+    assert list_reminders(db, as_of=date(2026, 12, 1)).total == 0
+    reminder, = list_reminders(db, as_of=date(2027, 11, 1)).rows
+    assert reminder.coverage_end_date == date(2027, 11, 30) and reminder.quantity == 1
+    exported = load_workbook(export_orders_excel(list_orders(db)[0]), data_only=True)['订单']
+    assert exported.max_row == 2 and exported['G2'].value == 1
+    assert exported['H2'].value == exported['I2'].value == 192
+    assert str(exported['K2'].value).startswith('2026-12-01') and str(exported['L2'].value).startswith('2027-11-30')
+    assert preview(client, source, settings=settings)['rows'][0]['decision'] == 'duplicate'
+
+
+def test_december_promotion_keeps_bonus_out_of_paid_months(env):
+    from app.services.circulation_classification import _extension
+
+    client, db, _ = env
+    data = preview(client, [('BONUS', POSTAL, 120, '已完成')], settings={
+        'post_office_start_month': '2026-12', 'bonus_months': 1, 'gift_publication': 'business_school',
+    })
+    assert [Decimal(i['subtotal']) for i in data['rows'][0]['items']] == [100, 0, 20]
+    assert commit(client, data).status_code == 200
+    postal, gift, zto = sorted(db.query(Order).one().items, key=lambda it: it.id)
+    assert gift.billing_type == BillingType.free_gift
+    assert postal.coverage_end_date == date(2027, 6, 30)
+    assert _extension(postal, date(2027, 5, 31)) is None
+    assert _extension(postal, date(2027, 6, 7)).scene == 'promotion'
+    assert _extension(zto, date(2026, 12, 7)) is None
+
+
+def test_december_split_recomputes_after_review_and_keeps_bundle_indices(env):
+    client, db, _ = env
+    data = preview(client, [('BOTH', BUNDLE, 576, '卖家已发货')],
+                   settings={'post_office_start_month': '2026-12', 'zto_start_month': '2027-01'})
+    row = data['rows'][0]
+    assert [Decimal(i['subtotal']) for i in row['items']] == [220, 336, 20]
+    assert row['dual_subscription_splits'][0]['business_school_index'] == 1
+    assert review(client, data, 'BOTH', 'delivery', item_index=2, value='post_office').status_code == 422
+    data = review(client, data, 'BOTH', 'amount', amounts=['192', '384']).json()
+    assert [Decimal(i['subtotal']) for i in data['rows'][0]['items']] == [176, 384, 16]
+    assert commit(client, data).status_code == 200
+    assert sum(item.subtotal for item in db.query(Order).one().items) == 576
+
+
+def test_december_split_uses_final_month_and_respects_explicit_channels(env):
+    client, _, _ = env
+    settings = {'post_office_start_month': '2027-11', 'zto_start_month': '2027-11', 'cutoff_date': '2027-10-20'}
+    data = preview(client, [
+        ('HALF', POSTAL.replace('X1,', 'X2,'), 200, '已完成'),
+        ('ZTO', NATIVE, 195, '已完成'),
+        ('REFUND', POSTAL, 120, '已退款'),
+        ('FEE', POSTAL + '\n' + FEE, 150, '已完成'),
+    ], when='2027-10-21 12:00:00', settings=settings)
+    half, native, refund, fee = data['rows']
+    assert [Decimal(i['subtotal']) for i in half['items']] == [Decimal('166.66'), Decimal('33.34')]
+    assert all(i['total_quantity'] == 2 for i in half['items'])
+    assert half['items'][0]['coverage_end_date'] == '2028-05-31'
+    assert len(native['items']) == len(refund['items']) == len(fee['items']) == 1
+    assert fee['reviews'][0]['status'] == 'pending'
+    assert commit(client, data).status_code == 409
+    data = review(client, data, 'FEE', 'delivery', item_index=0, value='zto_mf').json()
+    assert data['rows'][3]['items'][0]['delivery_method'] == 'zto_mf'
+    data = review(client, data, 'HALF', 'delivery', item_index=0, value='post_office').json()
+    assert len(data['rows'][0]['items']) == 1
+    assert Decimal(data['rows'][0]['items'][0]['subtotal']) == 200
+    settings['post_office_start_month'] = '2027-12'
+    january = preview(client, [('JAN', POSTAL, 120, '已完成')], when='2027-10-21 12:00:00', settings=settings)
+    assert len(january['rows'][0]['items']) == 1
+    assert january['rows'][0]['items'][0]['coverage_start_date'] == '2028-01-01'
+
+
+def december_plan(client: TestClient, sid: str, start: str = '2024-12-01', end: str = '2025-05-31') -> dict:
+    candidate, = client.get('/api/order-coverage/candidates', params={'import_session_id': sid}).json()['rows']
+    return client.post('/api/order-coverage/preview', json={'import_session_id': sid, 'reason': '合成登记表', 'changes': [{
+        'key': candidate['key'], 'expected_version': candidate['version'],
+        'coverage_start_date': start, 'coverage_end_date': end,
+    }]}).json()
+
+
+def test_historical_december_coverage_split_survives_review_and_retry(env):
+    client, db, _ = env
+    data = preview(client, [('ARCHIVE', POSTAL, 120, '已完成')], settings={'mode': 'historical'})
+    assert len(data['rows'][0]['items']) == 1 and not data['rows'][0]['items'][0]['coverage_start_date']
+    sid = data['session_id']
+    plan = december_plan(client, sid)
+    for _ in range(2):
+        applied = client.post('/api/order-coverage/apply', json={'preview_id': plan['preview_id']})
+        assert applied.status_code == 200 and applied.json()['import_version'] == 2
+        assert applied.json()['refresh_import']
+    assert commit(client, data).status_code == 409 and db.query(Order).count() == 0
+    data = client.get(f'/api/order-import/sessions/{sid}').json()
+    assert [Decimal(i['subtotal']) for i in data['rows'][0]['items']] == [100, 20]
+    data = review(client, data, 'ARCHIVE', 'amount', amounts=['120']).json()
+    assert [i['coverage_start_date'] for i in data['rows'][0]['items']] == ['2025-01-01', '2024-12-01']
+    assert commit(client, data).status_code == 200
+    assert len(db.query(Order).one().items) == 2
+    assert db.query(OrderEvent).filter(OrderEvent.payload_json['operation'].as_string() == 'coverage_fill').count() == 1
+
+
+def test_december_coverage_rebuild_rejects_changed_issue_dates(env):
+    from app.models import PublicationSchedule
+
+    client, db, _ = env
+    for number, day in [(7101, 19), (7102, 26)]:
+        db.add(PublicationSchedule(year=2026, issue_number=number, publish_date=date(2026, 1, day)))
+    db.commit()
+    data = preview(client, [('MIXED', POSTAL + '\n《中国经营报》最新一期订阅X1,单价:5.0', 125, '已完成')],
+                   when='2026-01-23 23:00:00', settings={'mode': 'historical'})
+    assert data['rows'][0]['items'][1]['issue_review']
+    sid = data['session_id']
+    plan = december_plan(client, sid)
+    db.query(PublicationSchedule).filter_by(issue_number=7102).one().publish_date = date(2026, 1, 27)
+    db.commit()
+    applied = client.post('/api/order-coverage/apply', json={'preview_id': plan['preview_id']})
+    assert applied.status_code == 409 and '刊期' in applied.json()['detail']
+    original = client.get(f'/api/order-import/sessions/{sid}').json()
+    assert original['version'] == data['version'] and original['rows'] == data['rows']
+
+
+def test_partial_december_cannot_be_silently_billed_as_a_month(env):
+    client, db, _ = env
+    data = preview(client, [('PARTIAL', POSTAL, 120, '已完成')], settings={'mode': 'historical'})
+    sid = data['session_id']
+    plan = december_plan(client, sid, '2024-12-16', '2025-06-15')
+    assert client.post('/api/order-coverage/apply', json={'preview_id': plan['preview_id']}).status_code == 200
+    data = client.get(f'/api/order-import/sessions/{sid}').json()
+    row = data['rows'][0]
+    assert not row['december_splits'] and not row['delivery_overridden_to_zto']
+    assert row['reviews'][0]['status'] == 'pending' and not data['can_commit']
+    assert commit(client, data).status_code == 409 and not db.query(Order).count()
+    data = review(client, data, 'PARTIAL', 'delivery', item_index=0, value='zto_mf').json()
+    assert not data['can_commit']
+    data = review(client, data, 'PARTIAL', 'coverage', item_index=0).json()
+    assert commit(client, data).status_code == 200
+    item, = db.query(Order).one().items
+    assert (item.coverage_start_date, item.coverage_end_date) == (date(2024, 12, 16), date(2025, 6, 15))
 
 
 def test_unknown_status_requires_choice_and_preserves_raw_source(env):

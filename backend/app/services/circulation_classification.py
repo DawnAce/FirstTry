@@ -16,7 +16,7 @@ from app.models import (
 )
 from app.models.order_item import DeliveryMethod
 from app.services.financial_entity_service import is_corporate
-from app.services.order_delivery_policy import NON_SHIPPABLE_COMMERCIAL_STATUSES, targets_by_date
+from app.services.order_delivery_policy import DECEMBER_POSTAL_TERM, NON_SHIPPABLE_COMMERCIAL_STATUSES, targets_by_date
 from app.services.postal_overlap_service import possible_overlaps, unlinked_deliveries
 
 
@@ -97,6 +97,10 @@ def _extension(item: OrderItem, published: date | None) -> Classification | None
     """付费订期结束后，仅在实际延长月数与导入时保留的赠期一致时拆分。"""
     term = {SubscriptionTerm.half_year: 6, SubscriptionTerm.one_year: 12}.get(item.subscription_term)
     start, end = item.coverage_start_date, item.coverage_end_date
+    if item.subscription_term == SubscriptionTerm.custom and start and start.month == 1:
+        for months in (5, 11):
+            if f"{DECEMBER_POSTAL_TERM}{months}个月" in _notes(item.notes):
+                term = months
     if not term or not start or not end or not published or not start <= published <= end:
         return None
     offset = (published.year - start.year) * 12 + published.month - start.month
@@ -252,7 +256,9 @@ def _unlinked_extension_days(db: Session, days: set[date]) -> set[tuple[int, dat
         Order.status == OrderStatus.active,
         OrderItem.status == OrderItemStatus.active, OrderItem.delivery_method == DeliveryMethod.post_office,
         OrderItem.publication == Publication.cbj, OrderItem.publication_format == PublicationFormat.paper,
-        OrderItem.subscription_term.in_([SubscriptionTerm.half_year, SubscriptionTerm.one_year]),
+        or_(OrderItem.subscription_term.in_([SubscriptionTerm.half_year, SubscriptionTerm.one_year]),
+            and_(OrderItem.subscription_term == SubscriptionTerm.custom,
+                 OrderItem.notes.contains(DECEMBER_POSTAL_TERM))),
         OrderItem.coverage_start_date <= max(days), OrderItem.coverage_end_date >= min(days),
     )
     extended = {

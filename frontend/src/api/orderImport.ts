@@ -82,6 +82,11 @@ export interface ImportPreviewRow {
   delivery_overridden_to_zto: boolean;
   warnings: string[];
   items: ImportItemPreview[];
+  december_splits?: {
+    postal_index: number;
+    zto_index: number;
+    subtotal: string;
+  }[];
   dual_subscription_splits?: {
     cbj_index: number;
     business_school_index: number;

@@ -20,7 +20,7 @@ from app.schemas.subscription_reminders import (
     SubscriptionReminder, SubscriptionRemindersOut,
 )
 from app.services.order_delivery_policy import (
-    NON_SHIPPABLE_COMMERCIAL_STATUSES, applies_to_issue, refund_delivery_stops, refund_stops_issue,
+    NON_SHIPPABLE_COMMERCIAL_STATUSES, applies_to_issue, december_delivery_pairs, refund_delivery_stops, refund_stops_issue,
 )
 from app.services.order_source_identity import normalize_source
 from app.services.order_source_service import normalize
@@ -295,12 +295,15 @@ def _matched_rows(db: Session, as_of: date) -> list[SubscriptionReminder]:
     active = _active_items(db, items, calendar)
     duplicates = _duplicate_orders(active)
     histories = address_histories(db, (item.id for item in active))
+    # 12 月中通是同一订阅的开头，次年邮局接续段才有正式到期日。
+    december_pairs = december_delivery_pairs(db, active)
+    continuations = set(december_pairs.values())
     due: list[_Term] = []
     candidates: list[_Term] = []
     for item in active:
-        if as_of <= item.coverage_end_date <= deadline:
+        if item.id not in december_pairs and as_of <= item.coverage_end_date <= deadline:
             due.extend(_terms(item, calendar, duplicates, histories, first=False))
-        if item.coverage_start_date and as_of < item.coverage_start_date <= item.coverage_end_date:
+        if item.id not in continuations and item.coverage_start_date and as_of < item.coverage_start_date <= item.coverage_end_date:
             candidates.extend(_terms(item, calendar, duplicates, histories, first=True))
 
     rows = [term.reminder(as_of) for term in due]

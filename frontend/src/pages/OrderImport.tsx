@@ -161,6 +161,7 @@ export default function OrderImport() {
     },
     onSuccess: (res) => {
       setPreview(res.data);
+      refreshDraft.reset();
       commitMutation.reset();
       setConfirmedSourceUpdates([]);
       setIssueSelections({});
@@ -371,6 +372,9 @@ export default function OrderImport() {
   const refreshDraft = useMutation({ mutationFn: () => getImportDraft(preview!.session_id), onSuccess: res => acceptDraft(res.data),
     onError: error => { void message.error(getApiErrorMessage(error, '草稿刷新失败')); } });
   const workflowActions = (row: ImportPreviewRow) => <Space wrap onClick={event => event.stopPropagation()}>
+    {row.december_splits?.map(split => <Text key={split.postal_index}>
+      12 月中通周寄（明细 {split.zto_index + 1}），免收额外快递费。次年 1 月转邮局（明细 {split.postal_index + 1}），两段报款合计 {formatImportValue('paid_amount', split.subtotal)}。
+    </Text>)}
     {row.is_shipping_fee ? row.source_id ? <Button size="small" href={`/orders/sources?source=${row.source_id}`}>查看运费关联</Button> : <>
       <Tag color={row.fee_link_count ? 'green' : 'orange'}>{row.fee_link_count ? `已选 ${row.fee_link_count} 个订阅，待导入保存` : '运费待关联'}</Tag>
       <Button size="small" disabled={!isAdmin || previewMutation.isPending || commitMutation.isPending} onClick={() => setWorkflow({ number: row.external_order_no, kind: 'fee' })}>查找关联订阅</Button>
@@ -487,6 +491,12 @@ export default function OrderImport() {
         importSessionId={preview?.session_id} orderIds={preview ? undefined : importedOrderIds ?? undefined}
         onClose={() => setCoverageOpen(false)} onApplied={result => {
           if (preview) setHasCoverageEdits(true);
+          if (preview && result.refresh_import) {
+            // 分段会改变投递渠道、金额与明细数量，以服务器重算后的整份草稿为准。
+            setPreview({ ...preview, can_commit: false });
+            refreshDraft.mutate();
+            return;
+          }
           const changed = new Map(result.changes.map(c => [c.key, c]));
           setPreview(previous => previous ? { ...previous, version: result.import_version ?? previous.version, rows: previous.rows.map(row => ({ ...row,
             items: row.items.map((item, index) => {
@@ -626,6 +636,7 @@ export default function OrderImport() {
                 </button>
               ))}
             </div>
+            {refreshDraft.isError && <Alert showIcon type="error" title={getApiErrorMessage(refreshDraft.error, '草稿刷新失败，请点击“刷新草稿”重试')} />}
             {(pendingIssueCount > 0 || pendingReviewCount > 0) && <section aria-label="导入前核对" className="order-import-review-notice">
               <Alert type="warning" showIcon title={<div className="order-import-review-notice-content">
                 <strong>导入前请完成核对</strong>

@@ -85,3 +85,4 @@ class CoverageApplyOut(BaseModel):
     order_count: int
     changes: list[CoverageChange]
     import_version: int | None = None
+    refresh_import: bool = False

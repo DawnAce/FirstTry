@@ -44,5 +44,5 @@ def preview(body: CoveragePreviewIn, db: Session = Depends(get_db), user: User =
 
 @router.post("/apply", response_model=CoverageApplyOut)
 def apply(body: CoverageApplyIn, db: Session = Depends(get_db), user: User = Depends(require_order_editor)):
-    """重新检查权限和冲突，仅写入预览通过的日期；任一冲突整批不写。"""
+    """既有订单仅补日期。导入草稿重算跨年投递时返回 refresh_import，须刷新后再提交。"""
     return apply_coverage(db, body.preview_id, user.id)

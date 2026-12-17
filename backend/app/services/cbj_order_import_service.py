@@ -27,12 +27,13 @@ issues. Versioned draft reviews also correct delivery, status, money, date and
 product mapping while preserving the original source snapshot.
 """
 
+import calendar
 import re
 from copy import deepcopy
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Literal, Optional, Tuple
 
 from fastapi import HTTPException
@@ -46,6 +47,7 @@ from app.models import (
     OrderPaymentMethod,
     Product,
     PublicationSchedule,
+    ShippingChannel,
 )
 from app.models.order_item import (
     BillingType,
@@ -58,6 +60,7 @@ from app.models.order_item import (
 from app.models.product import CoverageRule
 from app.order_import_cache import get_order_import_session, pop_order_import_session, save_order_import_session, serialized_import
 from app.schemas.order import FulfillmentTargetIn, OrderCreate, OrderItemIn
+from app.schemas.order_import_review import DecemberSplit
 from app.services.cbj_order_import_parser import (
     ParsedOrder,
     ProductLine,
@@ -69,6 +72,7 @@ from app.services.taobao_order_import_parser import (
     parse_taobao_orders,
 )
 from app.services.order_code_service import allocate_order_codes
+from app.services.order_delivery_policy import DECEMBER_POSTAL_TERM
 from app.services.order_import_status_service import StatusMapping, map_commercial_status
 from app.services.issue_label import (
     is_valid_issue_label,
@@ -141,6 +145,7 @@ class PreviewRow:
     reviews: list[dict] = field(default_factory=list)
     money: dict = field(default_factory=dict)
     dual_subscription_splits: list[dict[str, int]] = field(default_factory=list)
+    december_splits: list[DecemberSplit] = field(default_factory=list)
     product_signatures: dict[int, str] = field(default_factory=dict)
     order_create: Optional[OrderCreate] = None
     # The raw product-line name that failed to resolve (for the 待确认 queue /
@@ -262,6 +267,57 @@ def _dual_subscription_split(
     ):
         return None
     return {"cbj_index": offset + cbj, "business_school_index": offset + school, "quantity": quantity}
+
+
+def _split_december(
+    items: list[OrderItemIn], reviews: list[dict], bonus_months: int, manual_dates: dict,
+) -> list[DecemberSplit]:
+    """按最终订期拆分报款。邮局沿用原索引，中通追加，保留双刊、单期和运费的索引。"""
+    reviewed = {review["item_index"] for review in reviews if review["kind"] == "delivery"}
+    splits = []
+    for index, item in enumerate(items.copy()):
+        start, end = item.coverage_start_date, item.coverage_end_date
+        if (
+            index in reviewed or item.publication != Publication.cbj
+            or item.publication_format != PublicationFormat.paper
+            or item.fulfillment_type != FulfillmentType.subscription
+            or item.billing_type != BillingType.paid or item.subtotal <= 0
+            or item.delivery_method != DeliveryMethod.post_office
+            or not start or start.month != 12 or not end or end.year <= start.year
+        ):
+            continue
+        if start.day != 1 or end.day != calendar.monthrange(end.year, end.month)[1]:
+            reviews.append({
+                "id": f"delivery:{index}", "kind": "delivery", "item_index": index,
+                "title": "12 月起订日期待核对", "status": "pending",
+                "reason": "订期含非整月，无法按月分摊。请核对完整订期的投递方式，分段寄送需单独处理。",
+                "original": item.delivery_method.value, "suggested": item.delivery_method.value,
+                "value": item.delivery_method.value,
+            })
+            continue
+        bonus = 0 if str(index) in manual_dates else bonus_months
+        months = (end.year - start.year) * 12 + end.month - start.month + 1 - bonus
+        first_price = (item.subtotal / (months * item.total_quantity)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        january = date(start.year + 1, 1, 1)
+        splits.append(DecemberSplit(postal_index=index, zto_index=len(items), subtotal=str(item.subtotal)))
+        item.subscription_term = SubscriptionTerm.custom
+        first = item.model_copy(deep=True)
+        first.delivery_method = DeliveryMethod.zto_mf
+        first.term_start_month = start.strftime("%Y-%m")
+        first.coverage_end_date = january - timedelta(days=1)
+        first.unit_price = first_price
+        first.subtotal = first_price * first.total_quantity
+        first.notes = "12 月中通周寄，免收额外快递费，次年 1 月转邮局"
+        for target in first.targets:
+            target.shipping_channel = ShippingChannel.zto_outsource
+        items.append(first)
+
+        item.coverage_start_date = january
+        item.term_start_month = january.strftime("%Y-%m")
+        item.subtotal -= first.subtotal
+        item.unit_price = (item.subtotal / item.total_quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        item.notes = "；".join(filter(None, [item.notes, f"{DECEMBER_POSTAL_TERM}{months - 1}个月"]))
+    return splits
 
 
 def _row(po, status_map, decision, **kw) -> PreviewRow:
@@ -603,6 +659,10 @@ def build_import_preview(
         ):
             items.append(_gift_item(settings, po))
 
+        december_splits = []
+        if not invalid_money and sm.status in {OrderCommercialStatus.paid, OrderCommercialStatus.shipped}:
+            december_splits = _split_december(items, reviews, settings.bonus_months, correction.get("coverage", {}))
+
         oc = OrderCreate(
             external_order_no=po.external_order_no,
             order_date=order_date,
@@ -625,12 +685,16 @@ def build_import_preview(
                 sm,
                 "import",
                 status_unknown=status_unknown and not correction.get("status"),
-                delivery_overridden_to_zto=any(r["kind"] == "delivery" and r["status"] == "pending" for r in reviews),
+                delivery_overridden_to_zto=any(
+                    r["kind"] == "delivery" and r["status"] == "pending" and r["suggested"] == "zto_mf"
+                    for r in reviews
+                ),
                 warnings=warnings,
                 issue_reviews=issue_reviews,
                 issue_publish_dates=issue_publish_dates,
                 reviews=reviews,
                 dual_subscription_splits=dual_subscription_splits,
+                december_splits=december_splits,
                 money={"paid": str(po.paid_amount), "shipping": str(shipping_total), "excluded": str(ignored_total), "items": str(expected_items)},
                 product_signatures=product_signatures,
                 order_create=oc,
@@ -681,6 +745,7 @@ def _serialize_row(r: PreviewRow) -> dict:
         "warnings": r.warnings,
         "reviews": r.reviews,
         "dual_subscription_splits": r.dual_subscription_splits if r.order_create else [],
+        "december_splits": [split.model_dump() for split in r.december_splits] if r.order_create else [],
         "money": r.money,
         "items": items,
         "unresolved_product": r.unresolved_product,
@@ -949,16 +1014,28 @@ def _commit_import(
         )
         log_import_issue_reviews(db, order, r, operator_id)
         log_reviews(db, order, r, operator_id)
-        if r.get("coverage_fills"):
-            # 新订单明细按创建 ID 对应导入顺序，将预览中的补录依据一并入审计。
+        if r.get("coverage_fills") or r.get("december_splits"):
             created_items = sorted(order.items, key=lambda item: item.id)
-            for fill in r["coverage_fills"]:
+            for fill in r.get("coverage_fills", []):
                 log_event(db, order_id=order.id, event_type=OrderEventType.item_modified,
                           operator_id=operator_id, payload={
                               "item_id": created_items[fill["item_index"]].id,
                               "field_diff": fill["field_diff"], "targets_changed": False,
                               "change_reason": fill["change_reason"], "batch_id": fill["batch_id"],
                               "operation": "coverage_fill", "during_import": True,
+                          })
+            for split in r.get("december_splits", []):
+                postal = created_items[split["postal_index"]]
+                first = created_items[split["zto_index"]]
+                log_event(db, order_id=order.id, event_type=OrderEventType.split, operator_id=operator_id,
+                          payload={
+                              "operation": "december_delivery", "during_import": True,
+                              "zto_item_id": first.id, "postal_item_id": postal.id,
+                              "coverage_start": first.coverage_start_date.isoformat(),
+                              "coverage_end": postal.coverage_end_date.isoformat(),
+                              "subtotal": split["subtotal"], "zto_amount": str(first.subtotal),
+                              "postal_amount": str(postal.subtotal), "quantity": first.total_quantity,
+                              "change_reason": first.notes,
                           })
         created.append(order)
 

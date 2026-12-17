@@ -97,6 +97,12 @@ class DualSubscriptionSplit(BaseModel):
     quantity: int = Field(gt=0)
 
 
+class DecemberSplit(BaseModel):
+    postal_index: int = Field(ge=0)
+    zto_index: int = Field(ge=0)
+    subtotal: str
+
+
 class ImportRowOut(BaseModel):
     external_order_no: str
     recipient_name: str
@@ -111,6 +117,7 @@ class ImportRowOut(BaseModel):
     warnings: list[str]
     items: list[ImportItemOut]
     dual_subscription_splits: list[DualSubscriptionSplit] = Field(default_factory=list)
+    december_splits: list[DecemberSplit] = Field(default_factory=list)
     unresolved_product: str | None
     source_id: int | None
     source_snapshot: dict[str, Any]
