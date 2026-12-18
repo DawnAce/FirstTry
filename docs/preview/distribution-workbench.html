@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<base target="_blank">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>发行管理系统 · 两刊工作台</title>
+<style>
+:root {
+  --color-bg: #F8FAFC;
+  --color-card: #FFFFFF;
+  --color-bg-subtle: #F8FAFC;
+  --color-bg-muted: #F1F5F9;
+  --color-accent: #4F46E5;
+  --color-accent-hover: #4338CA;
+  --color-accent-soft: #EEF2FF;
+  --color-focus-ring: rgba(79, 70, 229, 0.18);
+  --color-text-primary: #0F172A;
+  --color-text-secondary: #475569;
+  --color-text-tertiary: #64748B;
+  --color-border: #E2E8F0;
+  --color-divider: #F1F5F9;
+  --color-hover: rgba(15, 23, 42, 0.04);
+  --color-success: #059669;
+  --color-success-text: #047857;
+  --color-success-soft: #ECFDF5;
+  --color-warning: #D97706;
+  --color-warning-text: #B45309;
+  --color-warning-soft: #FFFBEB;
+  --color-danger: #DC2626;
+  --color-danger-soft: #FEF2F2;
+  --color-purple: #7C3AED;
+  --color-purple-soft: #F5F3FF;
+  --color-on-accent: #FFFFFF;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card-hover: 0 6px 16px rgba(15, 23, 42, 0.08);
+  --radius-card: 8px;
+  --radius-input: 6px;
+  --radius-tag: 6px;
+  --radius-button: 6px;
+  --space-page-x: 28px;
+  --space-page-y: 24px;
+  --space-section: 20px;
+  --table-cell-block: 10px;
+  --font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --transition: 0.2s ease;
+}
+
+
+body.dark {
+  --color-bg:#0f1115; --color-card:#171a21; --color-bg-muted:#292e38;
+  --color-bg-subtle:#1f232b; --color-accent:#818cf8; --color-accent-soft:#818cf824;
+  --color-text-primary:#ffffffeb; --color-text-secondary:#ffffffbd; --color-text-tertiary:#ffffffa8;
+  --color-border:#ffffff24; --color-divider:#ffffff15; --color-on-accent:#0f172a;
+  --color-success-text:#95de64; --color-success-soft:#52c41a24;
+  --color-warning-text:#ffc069; --color-warning-soft:#fa8c1624;
+}
+
+*{box-sizing:border-box}
+body{--ink:var(--color-text-primary);--muted:var(--color-text-tertiary);--line:var(--color-border);--brand:var(--color-accent);--paper:var(--color-card);--soft:var(--color-accent-soft);--gap:20px;--pad:22px;margin:0;background:var(--color-bg);color:var(--ink);font:14px/1.55 var(--font-family);font-variant-numeric:tabular-nums}
+body.compact{--gap:12px;--pad:14px;--table-cell-block:6px}
+h1,h2,h3,p{margin:0}
+h1{font-size:25px}h2{font-size:17px}h3{font-size:16px}
+small,.muted,footer{font-size:13px;color:var(--muted)}
+button,input,select,a{font:inherit;color:inherit;border:1px solid var(--line);border-radius:var(--radius-button);background:var(--paper);padding:7px 13px;text-decoration:none}
+button,a,select{cursor:pointer}
+button:hover,a:hover{color:var(--brand);border-color:var(--brand)}
+button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+button:disabled{opacity:.48;cursor:default}
+.primary,.primary:hover{background:var(--brand);color:var(--color-on-accent);border-color:var(--brand)}
+.link{padding:3px;border:0;color:var(--brand);background:none}
+.row,header,.group,.actions,.steps{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row,header{justify-content:space-between}
+header{background:var(--paper);padding:13px 2.3%;border-bottom:1px solid var(--line)}
+.logo{font-size:18px;font-weight:700}
+.mark{display:inline-grid;place-items:center;width:34px;height:34px;border-radius:9px;background:var(--brand);color:var(--color-on-accent)}
+.group{padding:4px;background:var(--color-bg-muted);border-radius:9px;gap:2px}
+.group button{background:none;border:none;padding:6px 20px;color:var(--color-text-secondary)}
+.group button[aria-pressed=true]{color:var(--brand);background:var(--paper);box-shadow:var(--shadow-card);font-weight:650}
+.shell{display:grid;grid-template-columns:192px minmax(0,1fr);min-height:calc(100vh - 68px)}
+aside{background:var(--paper);border-right:1px solid var(--line);padding:18px 13px}
+aside p{font-size:12px;color:var(--muted);margin:23px 14px 7px}
+aside button{width:100%;text-align:left;padding:11px 14px;border:0;background:none;margin-bottom:3px;display:flex;align-items:center;gap:12px}
+aside button[aria-current=page]{background:var(--soft);color:var(--brand);font-weight:650}
+aside button:hover{background:var(--color-bg-muted)}
+.ico{font:19px/1 var(--font-family);width:20px;text-align:center}
+main{max-width:1430px;width:100%;margin:auto;margin-top:0;padding:24px 2.5% 36px;min-width:0}
+section,.column{display:grid;gap:var(--gap);min-width:0;grid-template-columns:minmax(0,1fr)}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius-card);box-shadow:var(--shadow-card);padding:var(--pad);min-width:0}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap)}
+.panel p{color:var(--color-text-secondary);margin:6px 0}
+.tag{display:inline-block;background:var(--color-bg-muted);color:var(--color-text-secondary);font-size:12px;padding:3px 9px;border-radius:var(--radius-tag)}
+.positive{background:var(--color-success-soft);color:var(--color-success-text)}
+.pending{background:var(--color-warning-soft);color:var(--color-warning-text)}
+.tint{background:var(--soft);color:var(--brand)}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:20px 0 14px}
+.metrics strong{display:block;font-size:25px;font-weight:650;line-height:1.35}
+.metrics strong small{margin-left:4px;font-weight:400}
+.big{font-size:28px;font-weight:650;color:var(--brand)}
+.bar{display:flex;gap:3px;height:9px;overflow:hidden;border-radius:4px;margin:16px 0 10px}
+.bar span{background:var(--brand)}.bar span+span{background:var(--color-success)}
+.bar span:nth-child(3){background:var(--color-warning)}.bar span:nth-child(4){background:var(--color-text-tertiary)}
+.tail{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
+.steps{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+.steps button{padding:12px 3px;background:var(--color-bg-subtle)}
+.steps button.active{background:var(--soft);border-color:var(--brand);color:var(--brand)}
+.steps small{display:block;font-size:12px;margin-top:3px}
+.steps button.done small{color:var(--color-success-text)}
+.scroll{overflow:auto;margin:14px calc(-1 * var(--pad)) 0}
+table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}
+th,td{padding:calc(var(--table-cell-block) + 2px) var(--pad);border-bottom:1px solid var(--color-divider)}
+th{color:var(--muted);font-size:13px;font-weight:500;background:var(--color-bg-subtle)}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--color-bg-subtle)}
+footer{margin-top:20px}
+input{width:116px}
+.msg{color:var(--color-warning-text);margin-top:12px}
+[hidden]{display:none!important}
+@media(max-width:1100px){.shell{grid-template-columns:1fr}aside{display:flex;padding:7px 15px;overflow:auto;border-bottom:1px solid var(--line)}aside p,aside .ico{display:none}aside button{width:auto;white-space:nowrap;margin:0;padding:8px 14px}}
+@media(max-width:820px){.pair{grid-template-columns:1fr}.steps{grid-template-columns:repeat(3,1fr)}.group{order:3;width:100%}.group button{flex:1;padding:7px 3px}main{padding:18px 13px}body{--pad:15px;--gap:14px}.metrics strong{font-size:20px}.logo{font-size:16px}header .actions{gap:5px}header .actions button{padding:6px 8px}.metrics{gap:4px}.metrics small{font-size:12px}h1{font-size:22px}}
+.count{margin-left:auto;border-radius:12px;background:var(--color-danger);color:var(--color-on-accent);font-size:12px;padding:1px 7px}
+#quick{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+#quick input,#quick select{width:auto;min-width:0}
+#quick #task{flex:1;min-width:175px}
+.todo{display:grid;grid-template-columns:74px minmax(0,1fr) 96px 110px 133px;gap:10px;align-items:center;padding:calc(var(--table-cell-block) + 5px) 0;border-top:1px solid var(--line)}
+.todo .tag{justify-self:start}
+.todo strong{display:block;overflow-wrap:anywhere;font-weight:550}
+.todo .actions{justify-content:flex-end}
+.over{color:var(--color-danger);background:var(--color-danger-soft)}
+#taskTabs button[aria-pressed=true]{background:var(--soft);border-color:var(--brand);color:var(--brand)}
+#taskList{margin-top:14px}
+#taskNotice{color:var(--color-warning-text)}
+@media(min-width:1101px){aside{position:sticky;top:0;height:100vh;overflow:auto}}
+@media(max-width:1100px){aside{position:sticky;top:0;z-index:2}aside #todoNav{position:sticky;left:0;background:var(--paper)}}
+@media(max-width:780px){.todo{grid-template-columns:74px minmax(0,1fr) 115px}.todo>div:nth-child(2){grid-column:2/4}.todo .actions{grid-column:3}.todo{font-size:13px;gap:6px}#quick #task{flex-basis:100%}#quick input,#quick select{flex:1}}
+</style>
+<header>
+<div class="actions logo"><span class="mark">刊</span>发行管理系统</div>
+<div class="group" id="pubs" aria-label="刊物选择"></div>
+<div class="actions"><button id="density">紧凑</button><button id="theme">深色</button></div>
+</header>
+<div class="shell">
+<aside id="nav" aria-label="业务导航"></aside>
+<main>
+<section id="view"></section>
+<section id="todoView" hidden>
+  <div class="row"><div><h1>我的待办</h1><p class="muted">按逾期、加急、今天、明天和后续日期排序</p></div><span class="tag tint" id="dateToday"></span></div>
+  <div class="panel">
+    <h2 id="entryTitle">随手记</h2>
+    <form id="quick">
+      <input required maxlength="120" id="task" aria-label="待办内容" placeholder="输入待办，按回车添加">
+      <select id="scope" aria-label="所属刊物"><option value="all">通用</option><option value="paper">中国经营报</option><option value="mag">商学院</option></select>
+      <input type="date" id="due" aria-label="首次截止日" required max="9999-12-31">
+      <select id="repeat" aria-label="重复频率"><option value="once">仅一次</option><option value="day">每天</option><option value="week">每周</option><option value="month">每月末</option><option value="print">商学院确认印数日</option></select>
+      <select id="urgency" aria-label="紧急程度"><option value="normal">普通</option><option value="urgent">加急</option></select>
+      <button class="primary" id="saveTask">＋ 添加</button>
+      <button type="button" id="cancelTask" hidden>取消</button>
+    </form>
+    <div class="actions"><small>快速填写</small><button id="weekly" class="link">每周一核对中通库存</button><button id="monthly" class="link">商学院月底确认印数</button></div>
+    <small id="repeatHint"></small>
+    <p id="taskNotice" role="status"></p>
+  </div>
+  <div class="panel">
+    <div class="row"><div id="taskTabs" class="actions"></div><select id="source" aria-label="待办来源"><option value="all">全部来源</option><option value="mine">个人待办</option><option value="business">业务提醒</option></select></div>
+    <div id="taskList"></div>
+    <small>业务提醒随模拟办理进度更新。周期待办按期生成，完成后保留记录。导航数字统计所有刊物的未完成事项。</small>
+  </div>
+</section>
+<footer>交互草稿 · 业务流程使用模拟数据，刷新后重置。个人待办仅保存在当前浏览器。</footer>
+</main>
+</div>
+<script>
+const get=id=>document.getElementById(id)
+const names={all:'全部刊物',paper:'中国经营报',mag:'商学院'}
+const pages=['业务首页','刊期管理','订单与订阅','印数报数','发货计划','实际发货与核销','库存核对']
+const icons=['▦','▤','☷','▥','▧','◎','▣']
+const flow=['选刊期','核订单','确认印数','排发货','核运单','对库存']
+const tasks=['核对出版安排','核对本期应发数量','核对印厂直送与中通合计','核对寄送和留库明细','核验实寄与转库凭据','核对周报余额','本期演示完成']
+const examples={
+  paper:{title:'总第 2682 期',date:'2026-12-21',unit:'份',direct:4800,orders:650,other:250,reserve:100,channel:'北京邮发、报零等',stage:2},
+  mag:{title:'2027 年 1 月刊',date:'2027-01-08',unit:'本',direct:1200,orders:300,other:700,reserve:400,channel:'邮发、报零、书店及营报传媒',stage:0}
+}
+let pub='all'
+let page=0
+let historyView=false
+const fmt=n=>n.toLocaleString('en-US')
+const tag=(text,tone='')=>'<span class="tag '+tone+'">'+text+'</span>'
+const go=(label,target,key,style='link')=>'<button class="'+style+'" data-page="'+target+'" data-key="'+key+'">'+label+'</button>'
+const action=(label,mode,style='primary')=>'<button class="'+style+'" data-action="'+mode+'">'+label+'</button>'
+const table=(headers,rows)=>'<div class="scroll" tabindex="0"><table><thead><tr>'+headers.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+const panel=inner=>'<div class="panel">'+inner+'</div>'
+const row=(a,b)=>'<div class="row">'+a+b+'</div>'
+const bar=values=>'<div class="bar" aria-hidden="true">'+values.map(v=>'<span style="flex:'+v+'"></span>').join('')+'</div>'
+function totals(d){
+  const delivery=d.orders+d.other
+  const zto=delivery+d.reserve
+  return {delivery,zto,total:d.direct+zto}
+}
+function metrics(array,unit) {
+  return '<div class="metrics">'+array.map(([k,v])=>'<div><small>'+k+'</small><strong>'+fmt(v)+'<small>'+unit+'</small></strong></div>').join('')+'</div>'
+}
+function activeKeys(){return pub==='all'?['paper','mag']:[pub]}
+function nextPage(d){return Math.min(d.stage+1,6)}
+function title(text,caption,tools=''){
+  return row('<div><h1>'+text+'</h1><p class="muted">'+caption+'</p></div>',tools)
+}
+function summary(key) {
+  const d=examples[key]
+  const {total,zto}=totals(d)
+  return panel(row('<h2>'+names[key]+'　'+d.title+'</h2>',tag(d.stage>=3?'印数已锁定':'印数草稿',d.stage>=3?'positive':'tint'))+
+    '<p>'+d.date+' 出版　·　模拟数据</p>'+
+    metrics([[d.stage>=3?'确认印数':'建议印数',total],['印厂直送',d.direct],['交中通',zto]],d.unit)+
+    bar([d.direct,zto])+row('<small>印厂直送 '+(d.direct/total*100).toFixed(1)+'%</small>','<small>交中通 '+(zto/total*100).toFixed(1)+'%</small>')+
+    '<div class="tail">'+row('<span>'+tasks[d.stage]+'</span>',go(d.stage===6?'查看结果':'继续办理 →',nextPage(d),key,'primary'))+'</div>')
+}
+function home(){
+  const keys=activeKeys()
+  const rows=keys.map(k=>{
+    const d=examples[k]
+    return [names[k],d.title,tasks[d.stage],tag(d.stage+' / 6 步',d.stage===6?'positive':'tint'),go('进入工作台',nextPage(d),k)]
+  })
+  if(keys.includes('mag')) rows.push(['商学院','2026 年 12 月刊','编辑部寄刊、库存与补发凭证',tag('历史核对','pending'),action('查看明细','history','link')])
+  return title('业务首页','本期发行工作台 · 选择刊物后，各环节沿用同一期数据',tag('交互预览','tint'))+
+    '<div class="'+(keys.length===2?'pair':'column')+'">'+keys.map(summary).join('')+'</div>'+
+    panel(row('<h2>本期办理进度</h2>','<small>订单 → 报数 → 发货 → 核销 → 库存</small>')+table(['刊物','刊期','当前事项','进度','操作'],rows))+
+    panel(row('<h2>常用入口</h2>','<div class="actions"><a href="publication-calendar.html">年度刊期与订期试算 ↗</a><a href="inventory-2027.html">商学院两库登记 ↗</a></div>'))
+}
+function historyPanel(){
+  return title('商学院 · 2026 年 12 月刊','模拟核对样例 · 只读',go('返回首页',0,'mag',''))+
+  panel(row('<h2>印厂交付</h2>',tag('数量相符','positive'))+metrics([['总印数',2700],['印厂直送',1200],['交中通',1500]],'本')+bar([900,115,80,405])+
+    table(['交中通项目','数量','依据与状态'],[
+    ['运单表有记录','900 本','按本刊数量核对，揽收另核'],
+    ['高铁展示','115 本','中通已补发，待关联凭证'],
+    ['编辑部预留','80 本','名单分配 20 本，余 60 本可分配'],
+    ['其他计划留库','405 本','网店预留 60 本，备用及其他 345 本']]))+
+    panel('<h2>中通周报 · 12 月 13 日</h2><p class="big">320 本</p><p>同一期混放，周报只核一个总数。在库预留已包含在内。12 月 16 日名单按实际出库日扣减，保留此前周报。</p>')+
+    panel('<h2>待核对</h2><p>模拟名单中有地址变更，需核实生效日期。核实后再归档。</p>')
+}
+function work(key){
+  const d=examples[key]
+  const {delivery,zto,total}=totals(d)
+  const amount=n=>fmt(n)+' '+d.unit
+  const mag=key==='mag'
+  const current=page===nextPage(d) && d.stage<6
+  const steps='<div class="steps">'+flow.map((name,i)=>go(name+'<small>'+(i<d.stage?'已完成':i===d.stage?'待办理':'待前序完成')+'</small>',i+1,key,(page===i+1?'active ':'')+(i<d.stage?'done':''))).join('')+'</div>'
+  const unitInput=(id,n)=>'<input aria-label="'+(id==='orders'?'订单应发量':'周报总库存')+'" type="number" step="1" min="0" max="999999" id="'+id+'" value="'+n+'"> '+d.unit
+  const bill=metrics([[d.stage>=3?'已确认印数':'建议印数',total],['印厂直送',d.direct],['中通物流公司',zto]],d.unit)
+  let content=''
+  if(page===1) content=table(['刊期','出版日','印数确认安排','计量单位'],[[d.title,d.date,mag?'2026-12-31':'按经营报报数流程',d.unit]])+
+    '<p>'+(mag?'月刊每月 8 日出版，2～3 月合刊于 3 月 8 日出版，全年 11 期。':'按年度刊期表选择出版日，跳过休刊日。')+'</p><a class="link" href="publication-calendar.html#'+key+'">查看两刊日历与起订试算 ↗</a>'
+  if(page===2) content=table(['需求来源','本期应发','处理方式'],[
+    ['有效订阅与单期订单',current?unitInput('orders',d.orders):amount(d.orders),'汇总有效明细，排除取消项'],
+    ['渠道、赠阅与其他名单',amount(d.other),'先与订单核重'],
+    ['中通寄送小计','<span id="subtotal">'+amount(delivery)+'</span>','另计当期库房留存']])+
+    '<p>'+(mag?'新订取最新已出版刊期，售罄顺延。续订接原到期次月，客户指定优先。淘宝首发核对付款后 48 小时揽收。':'按正式刊期、订阅覆盖范围和投递安排确定本期应发。')+'</p>'
+  if(page===3) content=bill+table(['印厂交付去向','数量','核对说明'],[
+    [d.channel,amount(d.direct),'印厂直送'],
+    ['中通物流公司',amount(zto),'寄送 '+amount(delivery)+' ＋ 留库 '+amount(d.reserve)],
+    ['合计',amount(total),tag(d.stage>=3?'印数锁定':'待人工确认',d.stage>=3?'positive':'pending')]])+
+    '<p>演示假设来源已核清。确认后锁定印数，后续从库存寄出的数量单独登记。</p>'
+  if(page===4) content=table(['中通发货计划','计划量','安排'],[
+    ['订单寄送',amount(d.orders),'按履约对象排发'],
+    ['其他寄送',amount(d.other),'按渠道与名单排发'],
+    ['当期库房留存',amount(d.reserve),'转库入库'],
+    ['有效计划合计',amount(zto),tag(d.stage>=3?'与确认数相符':'预览','tint')]])+
+    '<p>印厂交付总量 '+amount(total)+'。往期库存补发单列，按原期库存出库。</p>'
+  if(page===5) content=table(['核销对象','计划数量','凭据','状态'],[
+    ['正常寄送',amount(delivery),'模拟运单与揽收记录',tag(d.stage>=5?'已核销':'待核销',d.stage>=5?'positive':'pending')],
+    ['转库留存',amount(d.reserve),'模拟中通入库单',tag(d.stage>=5?'已入库':'待核入库',d.stage>=5?'positive':'pending')]])+
+    '<p>本例演示整批匹配成功。实际寄出和转库分别统计，转库不计入实寄。</p>'
+  if(page===6) content=table(['库房','本期账面总库存','中通周报总库存','差额'],[
+    ['中通物流公司',d.stage>=5?amount(d.reserve):'待核入库',current?unitInput('reported',d.reported??''):d.stage===6?amount(d.reported):'—','<span id="difference">'+(d.stage===6?'0 '+d.unit:'—')+'</span>']])+
+    '<p>本例为新刊首批入库，假设截至核对日尚无后续出库。按刊期核一个总数，预留已包含在内。差额须查明后复核。</p>'+
+    (mag?'<a class="link" href="inventory-2027.html">另开营报传媒与中通登记样例 ↗</a>':'')
+  const labels=['确认模拟刊期','采纳应发量','确认并锁定印数','确认发货计划','确认核销及入库','核对周报']
+  const operation=current?action(labels[page-1],'advance'):d.stage===6?go('返回首页',0,key,'primary'):go('前往'+flow[d.stage],nextPage(d),key,'primary')
+  return title(names[key]+' · '+d.title,'模拟业务　/　'+d.date+' 出版',action('重置本刊演示','reset',''))+steps+
+    panel(row('<h2>'+pages[page]+'</h2>',tag(page<=d.stage?'已完成':current?'当前环节':'提前查看',page<=d.stage?'positive':'tint'))+content+
+    '<div class="msg" id="message" role="status"></div><div class="tail">'+row(go('← 首页',0,key),operation)+'</div>')+
+    panel(row('<h2>本期进度</h2>',tag(tasks[d.stage],d.stage===6?'positive':'tint'))+
+      table(['订单应发','印数','交中通','已核实寄','已核入库'],[[amount(d.orders),amount(total)+(d.stage>=3?' · 锁定':' · 草稿'),amount(zto),d.stage>=5?amount(delivery):'—',d.stage>=5?amount(d.reserve):'—']]))
+}
+const taskPage=7
+if(location.hash==='#tasks') page=taskPage
+const storageKey='distribution-workbench-tasks-v1'
+const cycles={once:'仅一次',day:'每天',week:'每周',month:'每月末',print:'商学院确认印数日'}
+const datestr=date=>[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-')
+function dateAfter(days=0){
+  const date=new Date()
+  date.setDate(date.getDate()+days)
+  return datestr(date)
+}
+function monthEnd(day,cycle,offset=0){
+  const date=new Date(day+'T12:00:00')
+  date.setMonth(date.getMonth()+offset+1,0)
+  if(cycle==='print' && date.getMonth()===0) date.setMonth(2,0)
+  return datestr(date)
+}
+function nextDue(day,cycle){
+  if(cycle==='month'||cycle==='print') return monthEnd(day,cycle,1)
+  const date=new Date(day+'T12:00:00')
+  date.setDate(date.getDate()+(cycle==='week'?7:1))
+  return datestr(date)
+}
+let personal=[]
+let taskFilter='open'
+let editing=null
+let today=dateAfter()
+function loadTasks(){
+  try{
+    const data=JSON.parse(localStorage.getItem(storageKey)||'[]')
+    if(Array.isArray(data)) personal=data
+  }catch{
+    get('taskNotice').textContent='无法读取浏览器存储，请检查浏览器设置。'
+  }
+}
+function saveTasks(){
+  try{localStorage.setItem(storageKey,JSON.stringify(personal))}
+  catch{get('taskNotice').textContent='当前浏览器无法保存，待办仅在本次打开期间可用。'}
+}
+function repeatTasks(){
+  let changed=false
+  for(const item of personal.slice()){
+    if(!item.repeat || item.repeat==='once') continue
+    let current=item
+    while(current.due<today || (current.done && current.due===today)){
+      const due=nextDue(current.due,current.repeat)
+      if(due<=current.due || due.length!==10) break
+      const next={...current,id:crypto.randomUUID(),due,done:false}
+      current.repeat='once'
+      personal.push(next)
+      current=next
+      changed=true
+    }
+  }
+  if(changed) saveTasks()
+}
+function businessTasks(){
+  return Object.entries(examples).filter(([,d])=>d.stage<6).map(([scope,d])=>({
+    scope, title:d.title+' · '+tasks[d.stage], business:true,
+    due:scope==='mag' && d.stage<=2?'2026-12-31':d.date,
+    target:nextPage(d)
+  }))
+}
+function rank(item){
+  if(item.done) return 5
+  if(item.due<today) return 0
+  if(item.urgent) return 1
+  if(item.due===today) return 2
+  if(item.due===dateAfter(1)) return 3
+  return 4
+}
+function updateBadge(){
+  const count=personal.filter(t=>!t.done).length+businessTasks().length
+  get('taskCount').textContent=count
+  get('taskCount').hidden=!count
+}
+function resetTask(){
+  editing=null
+  get('quick').reset()
+  get('due').value=today
+  get('scope').value=pub
+  get('entryTitle').textContent='随手记'
+  get('saveTask').textContent='＋ 添加'
+  get('cancelTask').hidden=true
+  get('repeatHint').textContent=''
+}
+function setFrequency(){
+  const cycle=get('repeat').value
+  const date=get('due').value||today
+  if(cycle==='month'||cycle==='print') get('due').value=monthEnd(date,cycle)
+  if(cycle==='print') get('scope').value='mag'
+  const hints={week:'每周按首次截止日的星期重复。',month:'每个自然月的最后一天。',print:'按出版月的上月末提醒。1 月底跳过，2 月底确认 2～3 月合刊。'}
+  get('repeatHint').textContent=hints[cycle]||''
+}
+function editTask(item){
+  editing=item.id
+  get('task').value=item.title
+  get('scope').value=item.scope
+  get('due').value=item.due
+  get('repeat').value=item.repeat
+  get('urgency').value=item.urgent?'urgent':'normal'
+  get('entryTitle').textContent='编辑待办'
+  get('saveTask').textContent='保存'
+  get('cancelTask').hidden=false
+  setFrequency()
+  get('task').focus()
+}
+function renderTasks(){
+  updateBadge()
+  get('dateToday').textContent=today
+  const rows=[...personal,...businessTasks()].filter(item=>
+    (pub==='all'||item.scope===pub||item.scope==='all') &&
+    (get('source').value==='all'||get('source').value===(item.business?'business':'mine')))
+  const tabs={open:'未完成',now:'今天及逾期',repeat:'周期待办',done:'已完成'}
+  const matches=(item,filter)=>{
+    if(filter==='done') return item.done
+    if(item.done) return false
+    if(filter==='now') return item.due<=today
+    if(filter==='repeat') return !item.business && item.repeat!=='once'
+    return true
+  }
+  get('taskTabs').replaceChildren()
+  for(const [key,label] of Object.entries(tabs)){
+    const button=document.createElement('button')
+    button.textContent=label+' '+rows.filter(t=>matches(t,key)).length
+    button.setAttribute('aria-pressed',String(taskFilter===key))
+    button.onclick=()=>{taskFilter=key;renderTasks()}
+    get('taskTabs').append(button)
+  }
+  const list=get('taskList')
+  list.replaceChildren()
+  const visible=rows.filter(t=>matches(t,taskFilter))
+  visible.sort((a,b)=>rank(a)-rank(b)||a.due.localeCompare(b.due))
+  if(!visible.length) list.textContent='当前筛选下暂无事项'
+  for(const item of visible){
+    const line=document.createElement('div')
+    line.className='todo'
+    const index=rank(item)
+    const status=['已逾期','加急','今天','明天','稍后','已完成'][index]
+    const tone=['over','over','pending','tint','','positive'][index]
+    line.innerHTML=tag(status,tone)+'<div><strong></strong><small></small></div><span></span><time></time><div class="actions"></div>'
+    line.querySelector('strong').textContent=item.title
+    line.querySelector('small').textContent=item.business?'业务提醒 · '+pages[item.target]:'个人待办 · '+cycles[item.repeat]
+    line.children[2].textContent=item.scope==='all'?'通用':names[item.scope]
+    line.querySelector('time').textContent=item.due
+    const operations=line.lastElementChild
+    if(item.business){
+      operations.innerHTML=go('去办理 →',item.target,item.scope)
+    }else{
+      const addButton=(text,handler)=>{
+        const button=document.createElement('button')
+        button.className='link'
+        button.textContent=text
+        button.onclick=handler
+        operations.append(button)
+      }
+      if(!item.done) addButton('编辑',()=>editTask(item))
+      addButton(item.done?'恢复':'完成',()=>{
+        item.done=!item.done
+        if(item.done && item.repeat!=='once'){
+          const due=nextDue(item.due,item.repeat)
+          personal.push({...item,id:crypto.randomUUID(),due,done:false})
+          item.repeat='once'
+          get('taskNotice').textContent='本次已完成，下次日期为 '+due
+        }else get('taskNotice').textContent=item.done?'已完成，可在已完成列表恢复。':'已恢复。'
+        if(editing===item.id) resetTask()
+        saveTasks()
+        renderTasks()
+      })
+    }
+    list.append(line)
+  }
+}
+get('quick').onsubmit=event=>{
+  event.preventDefault()
+  const text=get('task').value.trim()
+  if(!text){get('task').focus();return}
+  setFrequency()
+  const data={title:text,due:get('due').value,scope:get('scope').value,repeat:get('repeat').value,urgent:get('urgency').value==='urgent'}
+  const existing=personal.find(t=>t.id===editing)
+  if(existing) Object.assign(existing,data)
+  else personal.unshift({...data,id:crypto.randomUUID(),done:false})
+  get('taskNotice').textContent=existing?'待办已更新。':'已添加待办。'
+  repeatTasks()
+  saveTasks()
+  resetTask()
+  taskFilter='open'
+  get('source').value='all'
+  if(pub!=='all' && data.scope!=='all' && pub!==data.scope) pub=data.scope
+  render()
+}
+get('weekly').onclick=()=>{
+  resetTask()
+  get('task').value='核对中通周报与两刊账面库存'
+  get('repeat').value='week'
+  get('scope').value='all'
+  get('due').value=dateAfter((8-new Date().getDay())%7)
+  setFrequency()
+}
+get('monthly').onclick=()=>{
+  resetTask()
+  get('task').value='确认商学院下期印数'
+  get('repeat').value='print'
+  setFrequency()
+}
+get('cancelTask').onclick=resetTask
+get('repeat').onchange=setFrequency
+get('due').onchange=setFrequency
+get('source').onchange=renderTasks
+loadTasks()
+repeatTasks()
+resetTask()
+function checkDay(){
+  if(today===dateAfter()) return
+  today=dateAfter()
+  repeatTasks()
+  if(!editing&&!get('task').value) resetTask()
+  renderTasks()
+}
+setInterval(checkDay,60000)
+document.addEventListener('visibilitychange',checkDay)
+function render(){
+  const hash=page===taskPage?'#tasks':''
+  if(location.hash!==hash) history.replaceState(null,'',location.pathname+location.search+hash)
+  get('pubs').innerHTML=Object.entries(names).map(([key,label])=>'<button data-key="'+key+'" aria-pressed="'+(key===pub)+'">'+label+'</button>').join('')
+  const sections={1:'发行准备',3:'印数与履约',6:'库存管理'}
+  get('nav').innerHTML=pages.map((name,i)=>(sections[i]?'<p>'+sections[i]+'</p>':'')+'<button data-page="'+i+'" aria-current="'+(!historyView && i===page?'page':'false')+'"><span class="ico" aria-hidden="true">'+icons[i]+'</span>'+name+'</button>').join('')
+  const todo=document.createElement('button')
+  todo.id='todoNav'
+  todo.dataset.page=taskPage
+  todo.setAttribute('aria-current',page===taskPage?'page':'false')
+  todo.innerHTML='<span class="ico" aria-hidden="true">☑</span>我的待办<span class="count" id="taskCount"></span>'
+  get('nav').firstElementChild.after(todo)
+  updateBadge()
+  get('view').hidden=page===taskPage
+  get('todoView').hidden=page!==taskPage
+  if(page===taskPage){
+    if(!editing&&!get('task').value) get('scope').value=pub
+    renderTasks()
+    return
+  }
+  if(historyView) get('view').innerHTML=historyPanel()
+  else if(!page) get('view').innerHTML=home()
+  else if(pub==='all') get('view').innerHTML=title(pages[page],'选择刊物查看本期明细')+'<div class="pair">'+activeKeys().map(k=>panel('<h2>'+names[k]+' · '+examples[k].title+'</h2><p>'+tasks[examples[k].stage]+'</p>'+go('查看'+pages[page],page,k,'primary'))).join('')+'</div>'
+  else get('view').innerHTML=work(pub)
+  const d=examples[pub]
+  if(get('orders')) get('orders').oninput=e=>{
+    const value=e.target.valueAsNumber
+    get('subtotal').textContent=e.target.validity.valid && Number.isInteger(value)?fmt(value+d.other)+' '+d.unit:'待核对'
+  }
+  if(get('reported')) get('reported').oninput=e=>{
+    const n=e.target.valueAsNumber
+    get('difference').textContent=e.target.validity.valid && Number.isInteger(n)?fmt(n-d.reserve)+' '+d.unit:'—'
+  }
+}
+function advance(){
+  const d=examples[pub]
+  if(!d || d.stage!==page-1) return
+  const field=get('orders')||get('reported')
+  if(field && (!field.validity.valid || !Number.isInteger(field.valueAsNumber))){
+    get('message').textContent='请填写 0 至 999999 的整数。'
+    field.focus()
+    return
+  }
+  if(page===2) d.orders=field.valueAsNumber
+  if(page===3 && !confirm('锁定本期模拟印数 '+fmt(totals(d).total)+' '+d.unit+'？')) return
+  if(page===6){
+    if(field.valueAsNumber!==d.reserve){
+      get('message').textContent='账面与周报有差异，请复核出入库凭证。可修改模拟周报数后重试。'
+      return
+    }
+    d.reported=field.valueAsNumber
+  }
+  d.stage++
+  page=nextPage(d)
+  render()
+}
+document.addEventListener('click',event=>{
+  const button=event.target.closest('button')
+  if(!button) return
+  const {key,page:target,action:mode}=button.dataset
+  if(mode==='advance') return advance()
+  if(mode==='history'){pub='mag';historyView=true;page=0}
+  else if(mode==='reset'){
+    if(!confirm('清除当前刊物的模拟操作并从选刊期重新开始？')) return
+    const d=examples[pub]
+    d.stage=0
+    d.orders=pub==='paper'?650:300
+    delete d.reported
+    page=1
+  } else if(key || target!==undefined){
+    historyView=false
+    if(key) pub=key
+    if(target!==undefined) page=Number(target)
+    if(Number(target)===taskPage && !key) pub='all'
+  } else return
+  render()
+  window.scrollTo(0,0)
+})
+get('density').onclick=e=>{e.currentTarget.textContent=document.body.classList.toggle('compact')?'舒适':'紧凑'}
+get('theme').onclick=e=>{e.currentTarget.textContent=document.body.classList.toggle('dark')?'浅色':'深色'}
+render()
+</script>
+</html>

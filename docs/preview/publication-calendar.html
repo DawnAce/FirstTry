@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>刊期管理 · 发行系统草稿</title>
+<style>
+
+/* ===== Workbench Theme: light defaults from theme.tsx ===== */
+/* ponytail: page-local chart/inline colors stay explicit until each page is migrated with renderer-safe tokens. */
+
+:root {
+  --color-bg: #F8FAFC;
+  --color-card: #FFFFFF;
+  --color-bg-subtle: #F8FAFC;
+  --color-bg-muted: #F1F5F9;
+  --color-accent: #4F46E5;
+  --color-accent-hover: #4338CA;
+  --color-accent-soft: #EEF2FF;
+  --color-focus-ring: rgba(79, 70, 229, 0.18);
+  --color-text-primary: #0F172A;
+  --color-text-secondary: #475569;
+  --color-text-tertiary: #64748B;
+  --color-border: #E2E8F0;
+  --color-divider: #F1F5F9;
+  --color-hover: rgba(15, 23, 42, 0.04);
+  --color-success: #059669;
+  --color-success-text: #047857;
+  --color-success-soft: #ECFDF5;
+  --color-warning: #D97706;
+  --color-warning-text: #B45309;
+  --color-warning-soft: #FFFBEB;
+  --color-danger: #DC2626;
+  --color-danger-soft: #FEF2F2;
+  --color-purple: #7C3AED;
+  --color-purple-soft: #F5F3FF;
+  --color-on-accent: #FFFFFF;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card-hover: 0 6px 16px rgba(15, 23, 42, 0.08);
+  --radius-card: 8px;
+  --radius-input: 6px;
+  --radius-tag: 6px;
+  --radius-button: 6px;
+  --space-page-x: 28px;
+  --space-page-y: 24px;
+  --space-section: 20px;
+  --table-cell-block: 10px;
+  --font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --transition: 0.2s ease;
+}
+
+
+body.dark {
+  --color-bg:#0f1115; --color-card:#171a21; --color-bg-muted:#292e38;
+  --color-bg-subtle:#1f232b; --color-accent:#818cf8; --color-accent-soft:#818cf824;
+  --color-text-primary:#ffffffeb; --color-text-secondary:#ffffffbd; --color-text-tertiary:#ffffffa8;
+  --color-border:#ffffff24; --color-divider:#ffffff15; --color-on-accent:#0f172a;
+  --color-success-text:#95de64; --color-success-soft:#52c41a24;
+  --color-warning-text:#ffc069; --color-warning-soft:#fa8c1624;
+}
+* {box-sizing:border-box}
+body {margin:0; background:var(--color-bg); color:var(--color-text-primary);font:14px/1.5 var(--font-family);font-variant-numeric:tabular-nums}
+header {background:var(--color-card);border-bottom:1px solid var(--color-border)}
+.wrap {max-width:1320px;margin:auto;padding:0 3%}
+.row,nav,.brand,.tools {display:flex;align-items:center;gap:10px}
+.row {justify-content:space-between;flex-wrap:wrap}
+header .row {min-height:68px;padding-block:10px}
+.brand {font-size:17px;font-weight:650}
+.logo {background:var(--color-accent);color:var(--color-on-accent);padding:6px 8px;border-radius:var(--radius-card);line-height:1.2}
+nav {padding:4px;gap:2px;background:var(--color-bg-muted);border-radius:var(--radius-card)}
+button,select,input {color:inherit;background:var(--color-card);border:1px solid var(--color-border);font:inherit;border-radius:var(--radius-input);padding:7px 12px}
+button,select {cursor:pointer}
+button:hover,select:hover,input:hover {border-color:var(--color-accent)}
+:focus-visible {outline:3px solid var(--color-accent);outline-offset:2px}
+nav button {background:transparent;border:0;color:var(--color-text-secondary);padding:6px 20px}
+nav button[aria-pressed=true] {background:var(--color-card);color:var(--color-accent);font-weight:650;box-shadow:var(--shadow-card)}
+.primary {background:var(--color-accent);color:var(--color-on-accent);border-color:transparent}
+h1,h2,p {margin:0}
+h1 {font-size:25px;letter-spacing:.02em}
+h2 {font-size:17px}
+small,.muted,footer {font-size:13px;color:var(--color-text-tertiary)}
+.heading {margin:24px 0 18px}
+.heading p {margin-top:4px}
+.panel {background:var(--color-card);border:1px solid var(--color-border);border-radius:var(--radius-card);box-shadow:var(--shadow-card);overflow:hidden}
+#metrics {display:grid;grid-template-columns:repeat(4,1fr);padding:18px 0;margin-bottom:20px}
+.metric {padding:0 24px;border-left:1px solid var(--color-border)}
+.metric:first-child {border:0}
+.metric strong {display:block;font-size:22px;margin-top:4px}
+.metric:first-child strong {color:var(--color-accent)}
+.layout {display:grid;grid-template-columns:minmax(0,1fr) 350px;gap:20px;align-items:start}
+.layout.single {grid-template-columns:1fr}
+.panelHead {padding:17px 20px}
+.scroll {overflow:auto}
+table {border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}
+th,td {padding:var(--table-cell-block) 12px;border-top:1px solid var(--color-divider)}
+th {background:var(--color-bg-subtle);color:var(--color-text-secondary);font-weight:500;font-size:13px}
+tbody tr:hover {background:var(--color-bg-subtle)}
+td:first-child {font-weight:550}
+td small {margin-left:10px}
+.tag {display:inline-block;color:var(--color-text-secondary);background:var(--color-bg-muted);padding:2px 8px;font-size:12px;border-radius:var(--radius-tag)}
+.special {background:var(--color-accent-soft);color:var(--color-accent)}
+.warn {background:var(--color-warning-soft);color:var(--color-warning-text)}
+aside {padding:20px}
+label {display:block;color:var(--color-text-secondary);margin:18px 0 6px}
+select {min-width:100px}
+aside select,aside input {width:100%;min-width:0}
+aside label {margin-top:12px}
+.result {margin:16px 0;padding:15px;background:var(--color-accent-soft);border-radius:var(--radius-card)}
+.result strong {font-size:21px;color:var(--color-accent)}
+#months {display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:12px 0 16px}
+.month {padding:8px 0;text-align:center;background:var(--color-bg-subtle);border-radius:var(--radius-input);border:1px solid var(--color-divider)}
+.month small {display:block;font-size:12px}
+.month.special {background:var(--color-accent-soft)}
+.month.warn {background:var(--color-warning-soft)}
+.month.special small,.month.warn small {color:inherit}
+.note {border-top:1px solid var(--color-border);padding-top:14px;color:var(--color-text-secondary);font-size:13px;line-height:1.8}
+footer {padding:16px 0 30px}
+dialog {width:min(420px,92%);padding:24px;background:var(--color-card);color:inherit;border:1px solid var(--color-border);border-radius:var(--radius-card)}
+dialog::backdrop {background:#0f172a55}
+dialog input {width:100%;margin-bottom:10px}
+dialog .row {margin-top:20px}
+.compact {--table-cell-block:6px}
+[hidden] {display:none!important}
+@media(max-width:1000px){.layout{grid-template-columns:1fr}#months{grid-template-columns:repeat(6,1fr)}}
+@media(max-width:700px){
+  nav{order:3;width:100%}nav button{flex:1;padding:7px 0}
+  #metrics{grid-template-columns:1fr 1fr;row-gap:14px}.metric{padding:0 14px}.metric strong{font-size:18px}
+  #months{grid-template-columns:repeat(3,1fr)}.tools{gap:6px}th,td{padding-inline:12px}
+  .heading{margin:16px 0}.panelHead{padding:14px}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap row">
+  <div class="brand"><span class="logo">刊</span>发行管理系统 <span class="tag">网页草稿</span></div>
+  <nav aria-label="选择刊物">
+    <button data-pub="all">全部刊物</button><button data-pub="paper">中国经营报</button><button data-pub="mag">商学院</button>
+  </nav>
+  <div class="tools"><button id="density">紧凑</button><button id="theme">深色</button></div>
+</div></header>
+<main class="wrap">
+  <div class="row heading">
+    <div><h1>刊期管理</h1><p class="muted" id="source"></p></div>
+    <div class="tools">
+      <select id="year" aria-label="刊期年份"><option value="2026">2026 年</option><option value="2027">2027 年</option><option value="2028">2028 年</option></select>
+      <button class="primary" id="numbering">预填总期号</button>
+    </div>
+  </div>
+  <section class="panel" id="metrics" aria-label="年度概览"></section>
+  <div class="layout" id="layout">
+    <section class="panel">
+      <div class="row panelHead">
+        <h2 id="title"></h2>
+        <select id="filter" aria-label="按季度筛选">
+          <option value="0">全年</option><option value="1">第一季度</option><option value="2">第二季度</option><option value="3">第三季度</option><option value="4">第四季度</option>
+        </select>
+      </div>
+      <div class="scroll" tabindex="0" aria-label="刊期表，可横向滚动">
+        <table aria-labelledby="title">
+          <thead><tr><th>刊物</th><th>刊期</th><th>总期号</th><th id="confirmHeader">印数确认日</th><th>计划出版日</th><th>类型</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <p class="panelHead muted" id="summary" aria-live="polite"></p>
+      <p class="panelHead note" id="lockNote">商学院按出版月的上月末确认印数。确认后印数锁定，追加随批寄送和单独寄送均按实际出库扣减对应刊期库存。</p>
+    </section>
+    <aside class="panel" id="calculator">
+      <div class="row"><h2>全年订阅试算</h2><span class="tag special">商学院</span></div>
+      <label for="mode">起订方式</label>
+      <select id="mode">
+        <option value="new">新订 · 按日期和库存确定首期</option>
+        <option value="renew">续订 · 接上期订阅</option>
+        <option value="manual">指定起订 · 含往期及特殊续订</option>
+      </select>
+      <div id="orderField">
+        <label for="orderDate">下单日期</label>
+        <input type="date" id="orderDate" value="2026-05-08" required>
+        <label for="stock">最新已出版刊期的库存</label>
+        <select id="stock">
+          <option value="available">中通有货</option>
+          <option value="office">中通无货 · 营报传媒有货</option>
+          <option value="reserve">仅剩应急留存 · 已确认够发</option>
+          <option value="empty">含应急留存均无货 · 顺延一期</option>
+        </select>
+      </div>
+      <div id="expiryField" hidden>
+        <label for="expiry">原订阅到期月份</label>
+        <input type="month" id="expiry" value="2026-04" required>
+      </div>
+      <div id="manualField" hidden>
+        <label for="start">指定起订刊期</label>
+        <select id="start"></select>
+      </div>
+      <div class="result" aria-live="polite">
+        <div class="row"><b id="firstIssue"></b><strong id="count"></strong></div>
+        <p id="range"></p>
+      </div>
+      <b>逐月发刊安排</b>
+      <div id="months"></div>
+      <p class="note" id="explain"></p>
+    </aside>
+  </div>
+  <footer><a href="inventory-2027.html" style="color:var(--color-accent)">试填 2027 年出入库登记</a>　刷新页面后清除试填的总期号。</footer>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <form id="form">
+    <h2 id="dialogTitle">商学院 · 预填总期号</h2>
+    <label for="first" id="firstLabel"></label>
+    <input type="number" id="first" min="1" max="99999999" required placeholder="填写正式刊期表中的总期号">
+    <p class="muted">按全年 11 期连续顺排。2 月不单独编号，3 月合刊占一个总期号。结果仅用于本年度预览。</p>
+    <div class="row"><button type="button" id="clear">清除试填</button><div class="tools"><button type="button" id="cancel">取消</button><button class="primary">预览顺排</button></div></div>
+  </form>
+</dialog>
+<script>
+// 中国经营报 2026 年刊期来自 backend/app/seeds/publication_schedule_2026.py，0 为休刊。
+const paperSchedule = [[1,5,2635],[1,12,2636],[1,19,2637],[1,26,2638],[2,2,2639],[2,9,2640],[2,16,0],[2,23,0],[3,2,2641],[3,9,2642],[3,16,2643],[3,23,2644],[3,30,2645],[4,6,2646],[4,13,2647],[4,20,2648],[4,27,2649],[5,4,2650],[5,11,2651],[5,18,2652],[5,25,2653],[6,1,2654],[6,8,2655],[6,15,2656],[6,22,2657],[6,29,2658],[7,6,2659],[7,13,2660],[7,20,2661],[7,27,2662],[8,3,2663],[8,10,2664],[8,17,2665],[8,24,2666],[8,31,2667],[9,7,2668],[9,14,2669],[9,21,2670],[9,28,2671],[10,5,0],[10,12,2672],[10,19,2673],[10,26,2674],[11,2,2675],[11,9,2676],[11,16,2677],[11,23,2678],[11,30,2679],[12,7,2680],[12,14,2681],[12,21,2682],[12,28,2683]]
+const byId = id => document.getElementById(id)
+const years = byId('year')
+const start = byId('start')
+const dialog = byId('dialog')
+const firstNumbers = new Map()
+let publication = 'mag'
+const pad = value => String(value).padStart(2,'0')
+const issueMonths = Array.from({length:12}, (_,index) => index+1).filter(month => month !== 2)
+const label = month => month === 3 ? '2～3月合刊' : month+'月刊'
+const week = '日一二三四五六'
+
+function subscriptionStart(mode) {
+  if (mode === 'manual') return new Date(Number(years.value), Number(start.value)-1, 1)
+  const field = byId(mode === 'renew' ? 'expiry' : 'orderDate')
+  if (!field.value || !field.validity.valid) return null
+  const [year,month,day] = field.value.split('-').map(Number)
+  if (mode === 'renew') return new Date(year, month, 1)
+  const latest = new Date(year, month-1, 8)
+  if (day < 8) latest.setMonth(latest.getMonth()-1)
+  if (latest.getMonth() === 1) latest.setMonth(0)
+  if (byId('stock').value === 'empty') {
+    const nextMonth = latest.getMonth() === 0 ? 2 : latest.getMonth()+1
+    return new Date(latest.getFullYear(), nextMonth, 8)
+  }
+  return latest
+}
+
+function calculate() {
+  const mode = byId('mode').value
+  byId('orderField').hidden = mode !== 'new'
+  byId('expiryField').hidden = mode !== 'renew'
+  byId('manualField').hidden = mode !== 'manual'
+  const from = subscriptionStart(mode)
+  if (!from) {
+    byId('firstIssue').textContent = mode === 'new' ? '请填写下单日期' : '请填写原到期月份'
+    for (const id of ['range','count','months','explain']) byId(id).textContent = ''
+    return
+  }
+  const period = Array.from({length:12}, (_,index) => new Date(from.getFullYear(),from.getMonth()+index,8))
+  const monthName = date => date.getFullYear()+'年'+(date.getMonth()+1)+'月'
+  const deliveries = period.filter(date => date.getMonth() !== 1)
+  byId('firstIssue').textContent = '首期 · '+deliveries[0].getFullYear()+'年'+label(deliveries[0].getMonth()+1)
+  byId('count').textContent = deliveries.length+' 期'
+  byId('range').textContent = monthName(period[0])+' 至 '+monthName(period[11])
+  byId('months').innerHTML = period.map(date => {
+    const month = date.getMonth()+1
+    const kind = month===2 ? 'warn' : month===3 ? 'special' : ''
+    const action = month===2 ? '不发刊' : month===3 ? '8日 · 合刊' : '8日'
+    return '<div class="month '+kind+'"><b>'+month+'月</b><small>'+action+'</small></div>'
+  }).join('')
+  const stockReasons = {
+    available:'从最新已出版的一期起订，由中通寄送。',
+    office:'从最新已出版的一期起订，由发行部从营报传媒库房寄送。',
+    reserve:'营报传媒应急留存够发，首期照常寄送，按实际用量扣减留存。',
+    empty:'单期下架，全年订阅从下一期起算。淘宝揽收时限仍需核对。'
+  }
+  const reasons = {
+    new:stockReasons[byId('stock').value],
+    renew:'从原订阅到期的次月接续。2 月无单独刊期，合刊于 3 月 8 日出版。',
+    manual:'按所选刊期起订。切换页面年份可选其他年度。'
+  }
+  byId('explain').textContent = reasons[mode]+'首期出版日为'+monthName(deliveries[0])+'8日，末期出版日为'+monthName(deliveries.at(-1))+'8日。'
+}
+
+function render() {
+  const year = Number(years.value)
+  const magazine = publication !== 'paper'
+  const newspaper = publication !== 'mag'
+  for (const button of document.querySelectorAll('[data-pub]')) {
+    button.setAttribute('aria-pressed',String(button.dataset.pub === publication))
+  }
+  byId('numbering').hidden = !magazine
+  byId('calculator').hidden = !magazine
+  byId('layout').classList.toggle('single',!magazine)
+  byId('source').textContent = [
+    magazine && '商学院按固定规则预排，待与正式刊期表核对',
+    newspaper && (year===2026 ? '中国经营报取自 2026 年刊期表样例' : '草稿未载入中国经营报 '+year+' 年刊期表')
+  ].filter(Boolean).join(' · ')
+  const paper = year===2026 ? paperSchedule : []
+  const paperCount = paper.filter(row => row[2]).length
+  const metrics = publication==='mag' ?
+    [['全年出刊','11 期'],['出版日','每月 8 日'],['2～3 月合刊','3 月 8 日'],['全年订期','12 个月']] :
+    [['中国经营报',paper.length ? paperCount+' 期':'待载入'],['休刊安排',paper.length ? (paper.length-paperCount)+' 次':'待载入'],
+      ...(magazine ? [['商学院','11 期'],['合刊','3 月 8 日']] : [['出版周期','周报'],['计量单位','份']])]
+  byId('metrics').innerHTML = metrics.map(([name,value]) => '<div class="metric"><small>'+name+'</small><strong>'+value+'</strong></div>').join('')
+  const rows = []
+  if (magazine) {
+    const first = firstNumbers.get(year)
+    issueMonths.forEach((month,index) => rows.push({
+      month,day:8,name:'商学院',issue:label(month),number:first ? first+index : null,
+      kind:month===3?'合刊':'月刊',preview:Boolean(first)
+    }))
+  }
+  if (newspaper) {
+    paper.forEach(([month,day,number]) => rows.push({
+      month,day,number,name:'中国经营报',issue:month+'月'+day+'日',kind:number?'周报':'休刊'
+    }))
+  }
+  const quarter = Number(byId('filter').value)
+  const visible = rows.filter(row => !quarter || Math.ceil(row.month/3)===quarter)
+  visible.sort((a,b) => a.month-b.month || a.day-b.day)
+  byId('title').textContent = year+' 年出版计划'
+  byId('confirmHeader').hidden = !magazine
+  byId('lockNote').hidden = !magazine
+  byId('rows').innerHTML = visible.map(row => {
+    const day = new Date(year,row.month-1,row.day).getDay()
+    let confirmation = ''
+    if (magazine) {
+      let dateText = '—'
+      if (row.name === '商学院') {
+        // 出版月的第 0 天即上月末，合刊按 3 月出版计算。
+        const end = new Date(year,row.month-1,0)
+        dateText = [end.getFullYear(),pad(end.getMonth()+1),pad(end.getDate())].join('-')
+      }
+      confirmation = '<td>'+dateText+'</td>'
+    }
+    const number = row.number ? '总第'+row.number+'期'+(row.preview?'<small>试排</small>':'') :
+      row.kind==='休刊' ? '—' : '<span class="muted">待核对</span>'
+    const tone = row.kind==='合刊'?'special':row.kind==='休刊'?'warn':''
+    return '<tr><td>'+row.name+'</td><td>'+row.issue+'</td><td>'+number+'</td>'+confirmation+'<td>'+year+'-'+pad(row.month)+'-'+pad(row.day)+'<small>周'+week[day]+'</small></td><td><span class="tag '+tone+'">'+row.kind+'</span></td></tr>'
+  }).join('')
+  byId('summary').textContent = visible.length ? '当前显示 '+visible.length+' 条安排，计划出刊 '+visible.filter(row => row.kind!=='休刊').length+' 期' : '草稿暂无该年度的周报数据，请切换至 2026 年。'
+  if (magazine) calculate()
+}
+function updateYear() {
+  const previous = start.value || '5'
+  start.replaceChildren()
+  for (const month of issueMonths) start.add(new Option(years.value+'年'+label(month),String(month)))
+  start.value = previous
+  render()
+}
+for (const button of document.querySelectorAll('[data-pub]')) {
+  button.onclick = () => {publication = button.dataset.pub;render()}
+}
+years.onchange = updateYear
+for (const id of ['start','mode','orderDate','expiry','stock']) byId(id).oninput = calculate
+byId('filter').onchange = render
+byId('numbering').onclick = () => {
+  byId('firstLabel').textContent = years.value+'年1月刊总期号'
+  byId('first').value = firstNumbers.get(Number(years.value)) || ''
+  dialog.showModal()
+}
+byId('form').onsubmit = event => {
+  event.preventDefault()
+  firstNumbers.set(Number(years.value),byId('first').valueAsNumber)
+  dialog.close()
+  render()
+}
+byId('cancel').onclick = () => dialog.close()
+byId('clear').onclick = () => {
+  firstNumbers.delete(Number(years.value))
+  dialog.close()
+  render()
+}
+byId('theme').onclick = event => {
+  event.currentTarget.textContent = document.body.classList.toggle('dark') ? '浅色' : '深色'
+}
+byId('density').onclick = event => {
+  event.currentTarget.textContent = document.body.classList.toggle('compact') ? '舒适' : '紧凑'
+}
+if(location.hash==='#paper') publication='paper'
+updateYear()
+</script>
+</body>
+</html>
