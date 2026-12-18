@@ -3,14 +3,14 @@
 **表头已按 7月/8月 黄金样本锁定**（按表头名识别、不靠文件名，文档 §5）：
 
 * 来源A《…订阅明细~陈海影.xls/.xlsx》—— 17 列，**全量纳入**明细。
-* 来源B《读者统计表~M月.xlsx/.csv》—— 标题在第1行、表头在第2行；**仅取 物流平台=邮局
-  且 起投日期月份=本批月份** 的行。CSV **必须 UTF-8/BOM**，其它编码拒绝（不猜）。
-
-明细 = 全部A（顺序在前）+ 筛后B（追加），按 姓名+电话 去重（见 import_service）。
+* 来源B《读者统计表》取本月起投邮局行，1 月另取往年起订且仍有效的行。
 """
 
 import csv
 import io
+import re
+from calendar import monthrange
+from datetime import date
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -26,6 +26,7 @@ SOURCE_A_HEADERS: Dict[str, List[str]] = {
     "copies": ["份数"],
     "channel": ["渠道"],
     "remittance_name": ["汇款名称"],
+    "end_date": ["止月日", "终止日期", "截止日期"],
     "remittance_date": ["汇款日期"],
 }
 SOURCE_A_REQUIRED = ["name", "copies"]
@@ -38,6 +39,7 @@ SOURCE_B_HEADERS: Dict[str, List[str]] = {
     "copies": ["份数"],
     "channel": ["订单平台", "来源平台"],
     "logistics": ["物流平台"],
+    "end_date": ["终止日期", "截止日期", "止月日"],
     "start_date": ["起投日期"],
     "status": ["状态"],
 }
@@ -78,6 +80,9 @@ class ParsedRow:
     channel: str = ""
     remittance_name: str = ""
     remittance_date: str = ""
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    term_label: str = ""
 
 
 @dataclass
@@ -130,6 +135,8 @@ def _read_rows(content: bytes, filename: str) -> Tuple[str, List[list], Optional
 
         def _xls_cell(r, c):
             v = sh.cell_value(r, c)
+            if sh.cell_type(r, c) == xlrd.XL_CELL_DATE:
+                return xlrd.xldate_as_datetime(v, book.datemode).date()
             # xlrd 把所有数字读成 float；整数值还原成 int（否则电话/邮编带 .0）。
             if isinstance(v, float) and v.is_integer():
                 return int(v)
@@ -171,7 +178,28 @@ def _get(row, hm, fld) -> str:
     return _norm(row[idx]) if idx is not None and idx < len(row) else ""
 
 
-def parse_source_a(content: bytes, filename: str) -> ParseResult:
+def _date_value(raw: str, year: Optional[int] = None) -> date:
+    """兼容 Excel 日期、完整年月日和邮局模板的文本或数值 MMDD。"""
+    if year and re.fullmatch(r"\d{3,4}", raw):
+        return date(year, int(raw[:-2]), int(raw[-2:]))
+    if re.fullmatch(r"\d{8}", raw):
+        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:]))
+    match = re.fullmatch(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?: 00:00:00)?", raw)
+    if not match:
+        raise ValueError("请填写有效年月日")
+    return date(*map(int, match.groups()))
+
+
+def _term_end(raw: str, start: date) -> Optional[date]:
+    if raw in {"长期", "长期赠阅", "无截止日期", "-"}:
+        return None
+    end = _date_value(raw, start.year)
+    if end < start or end.day != monthrange(end.year, end.month)[1]:
+        raise ValueError("截止日须为起投后或当月的月末")
+    return end
+
+
+def parse_source_a(content: bytes, filename: str, year: Optional[int] = None, month: int = 1) -> ParseResult:
     result = ParseResult()
     sheet, rows, err = _read_rows(content, filename)
     if err:
@@ -186,14 +214,29 @@ def parse_source_a(content: bytes, filename: str) -> ParseResult:
             "block", "A", sheet, 1, "", "missing_header",
             f"来源A 未找到含 {SOURCE_A_REQUIRED} 的表头（请核对样本表头）"))
         return result
+    if "物流平台" in rows[hidx]:
+        result.issues.append(ParseIssue("block", "A", sheet, hidx + 1, "物流平台", "wrong_source",
+                                       "读者统计表请上传到来源 B，以筛选邮局及有效订期"))
+        return result
     for i, row in enumerate(rows[hidx + 1:], start=hidx + 2):
         if not row or all(_norm(c) == "" for c in row):
             continue
         name = _get(row, hm, "name")
         if not name:
             continue  # 无姓名 = 非订户记录（空行/占位），跳过
+        start = date(year, month, 1) if year else None
+        raw_end = _get(row, hm, "end_date")
+        end = None
+        if start and "end_date" in hm:
+            try:
+                end = _term_end(raw_end, start)
+            except ValueError:
+                result.issues.append(ParseIssue("block", "A", sheet, i, "止月日", "invalid_term",
+                                               "请填写有效止月日，如 0630，且不能早于本批起投月"))
+                continue
         result.rows.append(ParsedRow(
             source_file_role="A", source_row=i,
+            start_date=start, end_date=end, term_label=raw_end,
             name=name, phone=_get(row, hm, "phone"),
             address=_get(row, hm, "address") or _get(row, hm, "addr_alt"),
             postal_code=_get(row, hm, "postal_code"),
@@ -205,31 +248,8 @@ def parse_source_a(content: bytes, filename: str) -> ParseResult:
     return result
 
 
-def _month_of(start_raw: str) -> Optional[int]:
-    """来源B 起投日期 'YYYY/M/D' → month。"""
-    s = start_raw.strip().replace("-", "/")
-    parts = [p for p in s.split("/") if p]
-    if len(parts) >= 2:
-        try:
-            return int(parts[1])
-        except ValueError:
-            return None
-    return None
-
-
-def _year_of(start_raw: str) -> Optional[int]:
-    s = start_raw.strip().replace("-", "/")
-    parts = [p for p in s.split("/") if p]
-    if parts:
-        try:
-            return int(parts[0])
-        except ValueError:
-            return None
-    return None
-
-
 def parse_source_b(content: bytes, filename: str, year: int, month: int) -> ParseResult:
-    """来源B → 仅 物流平台=邮局 且 起投日期(年,月)=本批 的行。"""
+    """1 月兼收跨年权益，其他月份仅接收本月起投，避免每月重复报订。"""
     result = ParseResult()
     sheet, rows, err = _read_rows(content, filename)
     if err:
@@ -241,23 +261,39 @@ def parse_source_b(content: bytes, filename: str, year: int, month: int) -> Pars
     hidx, hm = _find_header_row(rows, SOURCE_B_HEADERS, SOURCE_B_REQUIRED)
     if hm is None:
         result.issues.append(ParseIssue(
-            "warn", "B", sheet, None, "", "missing_header",
-            f"来源B 未找到含 {SOURCE_B_REQUIRED} 的表头，跳过来源B"))
+            "block", "B", sheet, None, "", "missing_header",
+            f"来源B 未找到含 {SOURCE_B_REQUIRED} 的表头，请核对来源"))
         return result
+    batch_start = date(year, month, 1)
     for i, row in enumerate(rows[hidx + 1:], start=hidx + 2):
         if not row or all(_norm(c) == "" for c in row):
             continue
         logistics = _get(row, hm, "logistics")
         if logistics != "邮局":
             continue
-        start_raw = _get(row, hm, "start_date")
-        if _month_of(start_raw) != month or _year_of(start_raw) != year:
-            continue
         name = _get(row, hm, "name")
         if not name:
-            continue  # 无姓名 = 空行/占位，跳过
+            continue
+        raw_end = _get(row, hm, "end_date")
+        try:
+            start = _date_value(_get(row, hm, "start_date"))
+            carryover = month == 1 and start < batch_start
+            if not carryover and start.replace(day=1) != batch_start:
+                continue
+            if carryover and "end_date" not in hm:
+                continue  # 旧格式无截止列，仅能识别当月起投。
+            end = _term_end(raw_end, start) if "end_date" in hm else None
+            if end and end < batch_start:
+                continue
+            if not carryover and start.day != 1:
+                raise ValueError("起投应为月初")
+        except ValueError:
+            result.issues.append(ParseIssue("block", "B", sheet, i, "订期", "invalid_term",
+                                           "请核对起投日期和终止日期，按月初起投、月末截止，长期订阅请填写“长期”"))
+            continue
         result.rows.append(ParsedRow(
             source_file_role="B", source_row=i,
+            start_date=start, end_date=end, term_label=raw_end,
             name=name, phone=_get(row, hm, "phone"),
             address=_get(row, hm, "address"), postal_code=_get(row, hm, "postal_code"),
             copies=_to_int(row[hm["copies"]]) if hm["copies"] < len(row) else None,

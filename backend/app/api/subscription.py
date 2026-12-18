@@ -93,19 +93,22 @@ def update_distribution_units(
 @router.post("/batches/{batch_id}/imports", response_model=ImportVersionOut)
 async def create_import(
     batch_id: int,
-    file_a: List[UploadFile] = File(..., description="来源A 订阅明细（可多份）"),
+    file_a: Optional[List[UploadFile]] = File(None, description="来源A 订阅明细（可多份）"),
     file_b: Optional[List[UploadFile]] = File(None, description="来源B 读者统计（可多份）"),
     reason: Optional[str] = Form(None),
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
+    """至少上传一种来源，1 月读者统计含跨年权益，校验结果包含逐月份数及拟报订期。"""
     batch = batch_svc.get_batch(db, batch_id)
-    files_b = file_b or []
-    if len(file_a) > MAX_FILES_PER_SOURCE or len(files_b) > MAX_FILES_PER_SOURCE:
+    files_a, files_b = file_a or [], file_b or []
+    if not files_a and not files_b:
+        raise HTTPException(status_code=400, detail="至少上传一份订阅明细或读者统计表")
+    if len(files_a) > MAX_FILES_PER_SOURCE or len(files_b) > MAX_FILES_PER_SOURCE:
         raise HTTPException(status_code=400, detail=f"每个来源最多上传 {MAX_FILES_PER_SOURCE} 个文件")
 
     files = []
-    for upload in file_a:
+    for upload in files_a:
         files.append(("A", upload.filename, await read_upload(upload, label="来源A文件")))
     for upload in files_b:
         files.append(("B", upload.filename, await read_upload(upload, label="来源B文件")))
@@ -139,8 +142,15 @@ def get_import_records(version_id: int, db: Session = Depends(get_db), _user: Us
 
 
 @router.post("/imports/{version_id}/activate", response_model=ActivateOut)
-def activate_import(version_id: int, db: Session = Depends(get_db), user: User = Depends(require_admin)):
-    version = batch_svc.activate_version(db, version_id, operator_id=getattr(user, "id", None))
+def activate_import(
+    version_id: int, confirm_terms: bool = Query(False, description="已核对分订、长期及既有投递"),
+    db: Session = Depends(get_db), user: User = Depends(require_admin),
+):
+    """明确确认存在分订、无截止日或已登记投递的版本，再原子同步该批次。"""
+    summary = batch_svc.get_version(db, version_id).summary_json or {}
+    if (summary.get("review_notes") or summary.get("existing_deliveries") or summary.get("renewals")) and not confirm_terms:
+        raise HTTPException(409, "请先核对分订、长期投递及已登记的邮局投递段，再确认设为有效")
+    version = batch_svc.activate_version(db, version_id, operator_id=user.id, commit=False)
     sync = getattr(
         version,
         "postal_sync",
@@ -149,7 +159,8 @@ def activate_import(version_id: int, db: Session = Depends(get_db), user: User =
     _log(db, table="subscription_import_versions", record_id=version.id, action="update", user=user,
          name=(
              f"设为有效 V{version.version_no} · 名册新增 {sync.get('created', 0)} / "
-             f"更新 {sync.get('updated', 0)} / 归档 {sync.get('archived', 0)}"
+             f"更新 {sync.get('updated', 0)} / 归档 {sync.get('archived', 0)} / "
+             f"沿用 {sync.get('existing', 0)} / 续投 {sync.get('renewed', 0)} / 订期确认 {confirm_terms}"
          ))
     return ActivateOut(version=version, postal_sync=sync)
 

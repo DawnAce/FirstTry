@@ -9,7 +9,7 @@ import {
   ThunderboltOutlined, UploadOutlined,
 } from '@ant-design/icons';
 import type { TableColumnsType, UploadFile } from 'antd';
-import type { Dayjs } from 'dayjs';
+import dayjs, { type Dayjs } from 'dayjs';
 import { useAuth } from '../contexts/AuthContext';
 import { invalidatePostalChangeDomain } from '../api/invalidation';
 import { getApiErrorMessage } from '../api/errorMessage';
@@ -18,7 +18,7 @@ import {
   getSubBatch, getSubImportIssues, getSubImportRecords, listSubArtifacts, listSubBatches,
 } from '../api/subscription';
 import type {
-  Artifact, BatchStatus, ImportStatus, ImportVersion, IssueLevel, SubRecord, ValidationIssue,
+  Artifact, BatchStatus, ImportStatus, ImportVersion, IssueLevel, BatchDetail, PostalTerm, SubBatch, SubRecord, ValidationIssue,
 } from '../api/subscription';
 import { DrawerTitle, PageHeader, StatusPill } from '../components/UiPrimitives';
 import SubscriptionDistributionUnitsModal from '../components/SubscriptionDistributionUnitsModal';
@@ -64,9 +64,9 @@ function BatchCreateModal({ open, onClose }: { open: boolean; onClose: () => voi
   const qc = useQueryClient();
   const [form] = Form.useForm();
   const mut = useMutation({
-    mutationFn: (v: { year: number; month: Dayjs; unit_price?: number; make_date?: Dayjs }) =>
+    mutationFn: (v: { month: Dayjs; unit_price?: number; make_date?: Dayjs }) =>
       createSubBatch({
-        year: v.year, start_month: v.month.month() + 1,
+        year: v.month.year(), start_month: v.month.month() + 1,
         make_date: v.make_date ? v.make_date.format('YYYY-MM-DD') : null,
         unit_price: v.unit_price ?? null,
       }),
@@ -80,14 +80,11 @@ function BatchCreateModal({ open, onClose }: { open: boolean; onClose: () => voi
   });
   return (
     <Modal title="新建订报批次" open={open} onCancel={onClose} onOk={() => form.submit()}
-      okText="创建" confirmLoading={mut.isPending} destroyOnClose>
+      okText="创建" confirmLoading={mut.isPending} destroyOnHidden>
       <Form form={form} layout="vertical" onFinish={(v) => mut.mutate(v)}>
         <Flex gap={12} wrap>
-          <Form.Item name="year" label="业务年份" rules={[{ required: true }]} style={{ width: 140 }} initialValue={2026}>
-            <InputNumber style={{ width: '100%' }} min={2000} max={2100} />
-          </Form.Item>
-          <Form.Item name="month" label="订阅起始月" rules={[{ required: true }]} style={{ width: 160 }}>
-            <DatePicker picker="month" style={{ width: '100%' }} placeholder="如 2026-08" />
+          <Form.Item name="month" label="订阅起始年月" rules={[{ required: true }]} style={{ width: 200 }}>
+            <DatePicker picker="month" style={{ width: '100%' }} placeholder="选择起投年月" />
           </Form.Item>
         </Flex>
         <Flex gap={12} wrap>
@@ -145,7 +142,11 @@ function IssuesDrawer({ versionId, open, onClose }: { versionId: number | null; 
 }
 
 /** 明细预览抽屉（只读，解析出的全部记录） */
-function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null; open: boolean; onClose: () => void }) {
+function RecordsDrawer({ versionId, batch, onClose }: {
+  versionId: number | null; batch: BatchDetail; onClose: () => void;
+}) {
+  const open = versionId != null;
+  const existing = batch.versions.find((v) => v.id === versionId)?.summary_json?.existing_deliveries;
   const q = useQuery({
     queryKey: ['subRecords', versionId],
     queryFn: () => getSubImportRecords(versionId as number).then((r) => r.data),
@@ -166,11 +167,19 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
         ) : '—';
       },
     },
+    {
+      title: '拟报截止 / 台账', width: 148,
+      render: (_, record) => {
+        const month = batch.start_month + (record.months ?? (13 - batch.start_month)) - 1;
+        return <Space>{dayjs(new Date(batch.year, month, 0)).format('YYYY-MM-DD')}
+          {existing?.[record.id] && <Tag>已登记</Tag>}</Space>;
+      },
+    },
     { title: '份数', dataIndex: 'copies', width: 64, align: 'right' },
     { title: '金额', dataIndex: 'amount', width: 100, align: 'right', render: (v) => (v != null ? `¥${v}` : '—') },
     {
       title: '渠道 / 来源', key: 'source', width: 132,
-      render: (_: unknown, record) => [record.source_channel, record.source_file_role && `来源 ${record.source_file_role}`].filter(Boolean).join(' · ') || '—',
+      render: (_: unknown, record) => [record.source_channel, record.source_file_role && `来源 ${record.source_file_role} 第 ${record.source_row} 行`].filter(Boolean).join(' · ') || '—',
     },
   ];
   return (
@@ -189,9 +198,55 @@ function RecordsDrawer({ versionId, open, onClose }: { versionId: number | null;
         </div>
       )}>
       <Table<SubRecord> rowKey="id" size="small" loading={q.isLoading}
-        columns={cols} dataSource={q.data ?? []} scroll={{ x: 916 }}
+        columns={cols} dataSource={q.data ?? []} scroll={{ x: 1100 }}
         pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }} />
     </Drawer>
+  );
+}
+
+function TermReview({ version, batch, onCancel, onConfirm, pending }: {
+  version: ImportVersion | null;
+  batch: SubBatch;
+  onCancel: () => void;
+  onConfirm: (id: number) => void;
+  pending: boolean;
+}) {
+  const summary = version?.summary_json;
+  const start = dayjs(new Date(batch.year, batch.start_month - 1, 1)).format('YYYY-MM-DD');
+  return (
+    <Modal title={`核对 V${version?.version_no ?? ''} 订期并设为有效`} open={!!version} width={680}
+      onCancel={onCancel} onOk={() => version && onConfirm(version.id)} confirmLoading={pending}
+      okText="确定并设为有效" destroyOnHidden>
+      <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+        {summary?.review_notes?.map((note, index) => <Alert key={index} type="warning" showIcon title={note} />)}
+        {!!summary?.existing_copies && <Alert type="info" showIcon
+          title={`其中 ${summary.existing_copies} 份已有投递记录，沿用原台账，接续部分按下列订期办理。`} />}
+        {summary?.monthly_copies && <div>
+          <Text strong>每月投递份数 · 共 {summary.copy_months} 份月</Text>
+          <Flex wrap gap={8} style={{ marginTop: 8 }}>
+            {summary.monthly_copies.map((copies, index) => index + 1 >= batch.start_month &&
+              <Tag key={index}>{index + 1} 月 {copies} 份</Tag>)}
+          </Flex>
+        </div>}
+        {!!summary?.renewals?.length && <>
+          <Text strong>同时登记 {summary.renewals.length} 段待续投</Text>
+          <Table size="small" pagination={false} scroll={{ y: 180, x: 610 }}
+            rowKey="target_id" dataSource={summary.renewals} columns={[
+              { title: '来源行 / 订单', render: (_, row) => `第 ${row.source_row} 行 · ${row.order_code}` },
+              { title: '订单正式订期', render: (_, row) => `${row.order_start} 至 ${row.order_end}` },
+              { title: '邮局拟登记起止范围', render: (_, row) => `${row.start} 至 ${row.end}` },
+              { title: '份数', dataIndex: 'copies', width: 60, align: 'right' },
+            ]} />
+        </>}
+        {summary?.terms && <Table<PostalTerm> size="small" pagination={false} scroll={{ y: 220, x: 510 }}
+          rowKey={(row) => `${row.source_start}/${row.source_end}`} dataSource={summary.terms} columns={[
+            { title: '来源订期', render: (_, row) => `${row.source_start} 至 ${row.source_end}` },
+            { title: '邮局拟登记订期', render: (_, row) => `${start} 至 ${row.postal_end}` },
+            { title: '份数', dataIndex: 'copies', width: 68, align: 'right' },
+          ]} />}
+        <Text>确认后将同步投递明细，旧版本保留在版本历史中。</Text>
+      </Space>
+    </Modal>
   );
 }
 
@@ -205,6 +260,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   const [filesA, setFilesA] = useState<UploadFile[]>([]);
   const [filesB, setFilesB] = useState<UploadFile[]>([]);
   const [draftVersion, setDraftVersion] = useState<ImportVersion | null>(null);
+  const [reviewVersion, setReviewVersion] = useState<ImportVersion | null>(null);
   const [activated, setActivated] = useState(false);
   const [activationNotice, setActivationNotice] = useState<{ versionNo: number; skipped: number; warnings: string[] } | null>(null);
   const [generationDone, setGenerationDone] = useState(false);
@@ -237,8 +293,9 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
       const skipped = s.skipped_protected ?? 0;
       const warnings = s.warnings ?? [];
       setActivationNotice(skipped > 0 || warnings.length > 0 ? { versionNo: res.data.version.version_no, skipped, warnings } : null);
-      message.success(`已设为当前有效版本 · 名册新增 ${s.created}、更新 ${s.updated}、归档 ${s.archived} 条${skipped > 0 ? `，保护性跳过 ${skipped} 条` : ''}`);
+      message.success(`已设为当前有效版本 · 名册新增 ${s.created}、更新 ${s.updated}、归档 ${s.archived} 条${s.renewed ? `，续投 ${s.renewed} 段` : ''}${skipped > 0 ? `，保护性跳过 ${skipped} 条` : ''}`);
       if (draftVersion?.id === res.data.version.id) setActivated(true);
+      setReviewVersion(null);
       setDistributionOpen(true);
       refresh();
       void invalidatePostalChangeDomain(qc);
@@ -268,9 +325,8 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
   if (!batch) return <Card loading />;
   const activeVersion = versions.find((v) => v.id === batch.active_version_id) ?? null;
   const activeSummary = activeVersion?.summary_json as Record<string, unknown> | null;
-  const effectiveUnitPrice = batch.unit_price != null
-    ? Number(batch.unit_price)
-    : (13 - batch.start_month) * 20;
+  const termReview = <TermReview version={reviewVersion} batch={batch} pending={activateMut.isPending}
+    onCancel={() => setReviewVersion(null)} onConfirm={(id) => activateMut.mutate(id)} />;
   const activationWarning = activationNotice && <Alert type="warning" showIcon
     title={`V${activationNotice.versionNo} 已激活 · 邮局台账同步提示${activationNotice.skipped > 0 ? `（保护性跳过 ${activationNotice.skipped} 条）` : ''}`}
     description={<>
@@ -293,9 +349,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
           <Button key="r" type="link" size="small" onClick={() => setRecordsFor(v.id)}>查看明细</Button>,
           <Button key="i" type="link" size="small" onClick={() => setIssuesFor(v.id)}>校验问题</Button>,
           ...(isAdmin && v.status === 'validation_passed'
-            ? [<Popconfirm key="a" title="设为当前有效版本？旧有效版本将被替代。" onConfirm={() => activateMut.mutate(v.id)}>
-                <Button type="link" size="small">设为有效</Button>
-              </Popconfirm>]
+            ? [<Button key="a" type="link" size="small" onClick={() => setReviewVersion(v)}>设为有效</Button>]
             : []),
         ]}
       >
@@ -336,6 +390,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
     const compareRows = [
       { key: 'count', label: '记录', old: activeSummary?.total_count, next: summary.total_count },
       { key: 'copies', label: '份数', old: activeSummary?.total_copies, next: summary.total_copies },
+      { key: 'copyMonths', label: '份月', old: activeSummary?.copy_months, next: summary.copy_months },
       { key: 'amount', label: '金额', old: activeSummary?.total_amount, next: summary.total_amount },
       { key: 'region', label: '地区', old: activeSummary?.region_count, next: summary.region_count },
     ];
@@ -359,20 +414,20 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
                 fileList={filesA}>
                 <p className="ant-upload-drag-icon"><InboxOutlined /></p>
                 <p className="ant-upload-text">来源 A · 订阅明细</p>
-                <p className="ant-upload-hint">.xlsx / .xls，必填，可多选（最多 20 个）</p>
+                <p className="ant-upload-hint">.xlsx / .xls / .csv，按止月日登记（最多 20 个）</p>
               </Upload.Dragger>
               <Upload.Dragger className="subscription-upload" multiple maxCount={20} accept=".xlsx,.csv"
                 beforeUpload={(f) => { setFilesB((prev) => [...prev, f]); return false; }}
                 onRemove={(f) => { setFilesB((prev) => prev.filter((item) => item.uid !== f.uid)); }}
                 fileList={filesB}>
                 <p className="ant-upload-drag-icon"><InboxOutlined /></p>
-                <p className="ant-upload-text">来源 B · 读者统计（可选）</p>
-                <p className="ant-upload-hint">可多选（最多 20 个）；CSV 需 UTF-8 / 带 BOM</p>
+                <p className="ant-upload-text">来源 B · 读者统计</p>
+                <p className="ant-upload-hint">可单独上传，1 月含跨年邮局订阅。CSV 需 UTF-8</p>
               </Upload.Dragger>
             </Flex>
             <Flex justify="flex-end" gap={8}>
               <Button onClick={() => setWorkspaceOpen(false)}>取消</Button>
-              <Button type="primary" icon={<UploadOutlined />} disabled={filesA.length === 0} loading={uploadMut.isPending}
+              <Button type="primary" icon={<UploadOutlined />} disabled={filesA.length + filesB.length === 0} loading={uploadMut.isPending}
                 onClick={() => uploadMut.mutate()}>上传并校验</Button>
             </Flex>
           </Space>
@@ -404,9 +459,8 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
               </Space>
               <Space>
                 <Button onClick={() => { setDraftVersion(null); setFilesA([]); setFilesB([]); }}>重新选择文件</Button>
-                <Popconfirm title={`设 V${draftVersion.version_no} 为当前有效版本？`} description="旧有效版本会保留在版本历史中。" onConfirm={() => activateMut.mutate(draftVersion.id)}>
-                  <Button type="primary" disabled={!canActivate} loading={activateMut.isPending}>设为有效版本</Button>
-                </Popconfirm>
+                <Button type="primary" disabled={!canActivate} loading={activateMut.isPending}
+                  onClick={() => setReviewVersion(draftVersion)}>设为有效版本</Button>
               </Space>
             </Flex>
           </Space>
@@ -427,7 +481,8 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
           </div>
         )}
         <IssuesDrawer versionId={issuesFor} open={issuesFor != null} onClose={() => setIssuesFor(null)} />
-        <RecordsDrawer versionId={recordsFor} open={recordsFor != null} onClose={() => setRecordsFor(null)} />
+        <RecordsDrawer versionId={recordsFor} batch={batch} onClose={() => setRecordsFor(null)} />
+        {termReview}
         {distributionModal}
       </>
     );
@@ -445,7 +500,7 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
             <Title level={4} style={{ margin: 0 }}>{batch.year}年{batch.start_month}月订报批次</Title>
             <Tag color={BATCH_STATUS_META[batch.status].color}>{BATCH_STATUS_META[batch.status].label}</Tag>
           </Space>
-          <Text type="secondary">当前有效 V{activeVersion?.version_no ?? '—'} · 完整订期单价 ¥{effectiveUnitPrice.toFixed(2)}{batch.unit_price == null ? '（默认 20 元/月）' : ''}</Text>
+          <Text type="secondary">当前有效 V{activeVersion?.version_no ?? '—'} · {batch.unit_price == null ? '按实际订期计费，每份每月 20 元' : `完整订期单价 ¥${Number(batch.unit_price).toFixed(2)}`}</Text>
         </div>
         {isAdmin && (
           <Space>
@@ -491,7 +546,8 @@ function BatchDetailPanel({ batchId }: { batchId: number }) {
       </Card>
 
       <IssuesDrawer versionId={issuesFor} open={issuesFor != null} onClose={() => setIssuesFor(null)} />
-      <RecordsDrawer versionId={recordsFor} open={recordsFor != null} onClose={() => setRecordsFor(null)} />
+      <RecordsDrawer versionId={recordsFor} batch={batch} onClose={() => setRecordsFor(null)} />
+      {termReview}
       {distributionModal}
     </Space>
   );

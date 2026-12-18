@@ -652,7 +652,9 @@ def generate_renewals(
     fulfillment_target_ids: list[int],
     confirm_period_mismatch: bool = False,
     operator_id: Optional[int] = None,
+    commit: bool = True,
 ) -> dict:
+    """创建投递段。订报批次调用时延迟提交，与版本激活原子落库。"""
     month_start, month_end = month_range(target_month)
     target_ids = list(dict.fromkeys(fulfillment_target_ids))
     if not target_ids:
@@ -748,9 +750,10 @@ def generate_renewals(
         created.append(delivery)
         next_number += 1
 
-    db.commit()
-    for delivery in created:
-        db.refresh(delivery)
+    if commit:
+        db.commit()
+        for delivery in created:
+            db.refresh(delivery)
     return {
         "created": created,
         "created_count": len(created),

@@ -73,7 +73,9 @@ def next_version_no(db: Session, batch_id: int) -> int:
     return (last[0] + 1) if last else 1
 
 
-def activate_version(db: Session, version_id: int, operator_id: Optional[int] = None) -> SubscriptionImportVersion:
+def activate_version(
+    db: Session, version_id: int, operator_id: Optional[int] = None, *, commit: bool = True,
+) -> SubscriptionImportVersion:
     """把校验通过的版本设为当前有效；旧 active 版本置 superseded；同事务汇入投递明细。"""
     version = get_version(db, version_id)
     # 与激活后的人工投递单位调整串行，避免版本切换时覆盖正在保存的结果。
@@ -90,6 +92,15 @@ def activate_version(db: Session, version_id: int, operator_id: Optional[int] = 
     if version.status not in (SubscriptionImportStatus.validation_passed, SubscriptionImportStatus.active):
         raise HTTPException(status_code=409, detail="仅校验通过的版本可设为当前有效")
 
+    previous = next((v for v in versions if v.id == batch.active_version_id), None)
+    previous_ends = (previous.summary_json or {}).get("planned_ends", {}) if previous else {}
+    from app.services import subscription_postal_sync_service as sync_svc
+    try:
+        sync_result = sync_svc.sync_version_to_postal(db, version, previous_ends, operator_id=operator_id)
+    except Exception:
+        db.rollback()
+        raise
+
     # 旧 active → superseded。
     for v in versions:
         if v.id != version.id and v.status == SubscriptionImportStatus.active:
@@ -100,12 +111,11 @@ def activate_version(db: Session, version_id: int, operator_id: Optional[int] = 
     if batch.status in (SubscriptionBatchStatus.draft, SubscriptionBatchStatus.pending_validation):
         batch.status = SubscriptionBatchStatus.ready
 
-    # 汇入投递明细（方向 B：订报转投为唯一真源）。
-    from app.services import subscription_postal_sync_service as sync_svc
-    sync_result = sync_svc.sync_version_to_postal(db, version, operator_id=operator_id)
-
-    db.commit()
-    db.refresh(version)
+    if commit:
+        db.commit()
+        db.refresh(version)
+    else:
+        db.flush()
     setattr(version, "postal_sync", sync_result)
     return version
 

@@ -182,7 +182,10 @@ const POSTAL_CHANNELS = [
   '商学院APP',
   '中国经营报APP',
 ];
-const YEAR_OPTS = [2024, 2025, 2026].map((y) => ({ label: `${y}年`, value: y }));
+const YEAR_OPTS = Array.from({ length: new Date().getFullYear() + 2 - 2024 }, (_, index) => {
+  const year = 2024 + index;
+  return { label: `${year}年`, value: year };
+});
 const MONTH_OPTS = Array.from({ length: 12 }, (_, i) => ({ label: `${i + 1} 月`, value: i + 1 }));
 const POSTAL_SOURCE_META: Record<string, { label: string; color: string }> = {
   subscription_generated: { label: '订报转投', color: 'green' },

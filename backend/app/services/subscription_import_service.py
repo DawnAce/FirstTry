@@ -2,14 +2,14 @@
 
 一次上传一组来源文件即建一个新版本 V_n：
 1. 原样落盘全部来源文件（含 SHA-256）。
-2. 逐份解析来源A（全量）+ 来源B（仅 物流=邮局 且 起投月=本批月）。
-3. 合并（A 在前、B 追加），按 姓名+电话 去重。
-4. 逐行补：cpca 拆 省/市/区 + 地区短名、月数 N=13−起始月、金额=份数×N×20。
+2. 解析来源 A 和/或来源 B（1 月含仍有效的跨年邮局订阅）。
+3. 合并（A 在前、B 追加），识别重复及分订。
+4. 逐行拆地址、按当年实际订期计算月数、金额。
 5. 三级校验；有 block → validation_failed，否则 validation_passed。
 旧版不覆盖；激活新版时旧 active 置 superseded（见 subscription_service.activate_version）。
 """
 
-from decimal import Decimal
+from datetime import date
 from typing import List, Optional, Tuple
 
 import cpca
@@ -30,13 +30,9 @@ from app.services import subscription_calc_service as calc
 from app.services import subscription_parser as parser
 from app.services import subscription_service as batch_svc
 from app.services import subscription_validation_service as validator
+from app.services.subscription_postal_sync_service import existing_coverage
 
 DEFAULT_REASON = "来源数据修正后重新导入"
-
-
-def months_for(start_month: int) -> int:
-    """邮局订报到当年 12 月底：N = 13 − 起始月。"""
-    return 13 - int(start_month)
 
 
 def _cpca_split(addresses: List[str]) -> List[Tuple[Optional[str], Optional[str], Optional[str]]]:
@@ -67,7 +63,7 @@ def _parse_source_files(
     combined = parser.ParseResult()
     for filename, content in files:
         if role == "A":
-            current = parser.parse_source_a(content, filename)
+            current = parser.parse_source_a(content, filename, batch.year, batch.start_month)
         else:
             current = parser.parse_source_b(content, filename, batch.year, batch.start_month)
         for row in current.rows:
@@ -115,33 +111,43 @@ def create_version(
 
     all_issues: List[dict] = []
 
-    if not source_files["A"]:
-        all_issues.append({"level": "block", "source": "A", "code": "missing_file",
-                           "message": "缺来源A（订阅明细）", "row_no": None, "field": "", "sheet_or_file": ""})
-        pr_a = parser.ParseResult()
-    else:
-        pr_a = _parse_source_files(source_files["A"], "A", batch)
-        all_issues.extend(_pi(i) for i in pr_a.issues)
-
-    pr_b = parser.ParseResult()
-    if source_files["B"]:
-        pr_b = _parse_source_files(source_files["B"], "B", batch)
-        all_issues.extend(_pi(i) for i in pr_b.issues)
+    pr_a = _parse_source_files(source_files["A"], "A", batch)
+    pr_b = _parse_source_files(source_files["B"], "B", batch)
+    all_issues.extend(_pi(i) for i in pr_a.issues + pr_b.issues)
 
     merged = _merge_rows(pr_a.rows, pr_b.rows)
-    N = months_for(batch.start_month)
+    if not merged:
+        all_issues.append({"level": "block", "code": "no_records",
+                           "message": "本批次没有符合起投条件的邮局记录，请检查来源及订期"})
+    year_end = date(batch.year, 12, 31)
+    monthly_copies = [0] * 12
+    terms: dict[tuple[str, str], dict] = {}
 
     # 批量拆地址。
     provs = _cpca_split([r.address or "" for r in merged])
     records: List[SubscriptionRecord] = []
     for row, (prov, city, dist) in zip(merged, provs):
-        amount = calc.compute_amount(row.copies, N, batch.unit_price)
+        end = min(row.end_date or year_end, year_end)
+        months = end.month - batch.start_month + 1
+        amount = calc.compute_amount(row.copies, months, batch.unit_price)
+        for index in range(batch.start_month - 1, end.month):
+            monthly_copies[index] += row.copies or 0
+        start_label = str(row.start_date)
+        end_label = str(row.end_date) if row.end_date else row.term_label or "旧表无截止列"
+        term = terms.setdefault((start_label, end_label), {
+            "source_start": start_label, "source_end": end_label, "postal_end": str(end), "copies": 0,
+        })
+        term["copies"] += row.copies or 0
+        if row.term_label == "-":
+            all_issues.append({"level": "warn", "source": row.source_file_role, "row_no": row.source_row,
+                               "sheet_or_file": row.source_filename, "code": "open_end",
+                               "message": "终止日期为“-”，请确认长期投递，本次只报至本年 12 月 31 日"})
         record = SubscriptionRecord(
             version_id=version.id,
             name=row.name or "(未填写)", phone=row.phone or None,
             province=prov, city=city, district=dist,
             address=row.address or None, postal_code=row.postal_code or None,
-            copies=int(row.copies) if row.copies else 0, months=N, amount=amount,
+            copies=int(row.copies) if row.copies else 0, months=months, amount=amount,
             region_name=parser.province_to_region(prov),
             source_channel=row.channel or None,
             remittance_name=row.remittance_name or None,
@@ -154,8 +160,10 @@ def create_version(
 
     all_issues.extend(validator.validate_rows(records))
 
-    for rec in records:
-        db.add(rec)
+    db.add_all(records)
+    db.flush()
+    existing, conflicts, renewals = existing_coverage(db, batch, records, preview=True)
+    all_issues.extend(conflicts)
     for it in all_issues:
         db.add(SubscriptionValidationIssue(
             version_id=version.id,
@@ -176,7 +184,17 @@ def create_version(
         "total_copies": summary["total_copies"],
         "total_amount": str(summary["total_amount"]),
         "region_count": summary["region_count"],
-        "months": N,
+        "months": max((rec.months for rec in records), default=0),
+        "monthly_copies": monthly_copies,
+        "copy_months": sum(monthly_copies),
+        "existing_deliveries": existing,
+        "renewals": renewals,
+        "existing_copies": sum(rec.copies for rec in records if str(rec.id) in existing),
+        "terms": list(terms.values()),
+        "review_notes": [
+            f"{it['sheet_or_file']} 第 {it['row_no']} 行：{it['message']}"
+            for it in all_issues if it["code"] in {"open_end", "split_subscription"}
+        ],
         "from_a": len(pr_a.rows), "from_b": len(pr_b.rows),
         "issue_block": sum(1 for it in all_issues if it["level"] == "block"),
         "issue_warn": sum(1 for it in all_issues if it["level"] == "warn"),

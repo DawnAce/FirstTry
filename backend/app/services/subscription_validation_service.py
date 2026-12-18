@@ -5,10 +5,18 @@
 """
 
 import re
+from collections import defaultdict
 from typing import List, Optional
 
 _PHONE_RE = re.compile(r"^\+?\d[\d\-\s]{5,20}$")
 _POSTAL_RE = re.compile(r"^\d{6}$")
+
+
+def record_key(name: Optional[str], phone: Optional[str]) -> tuple[str, str]:
+    """校验和台账同步共用相同的收件人标识。"""
+    normalized_name = " ".join((name or "").casefold().split())
+    normalized_phone = "".join(ch for ch in (phone or "") if ch.isdigit())
+    return normalized_name, normalized_phone
 
 
 def _issue(level, message, *, source="A", row_no=None, field="", code="", sheet=""):
@@ -25,7 +33,7 @@ def validate_rows(rows: List, summary_b: Optional[dict] = None,
     rows: 已补 region_name / months / amount 的行对象（含 source_row / province 等属性）。
     """
     issues: List[dict] = []
-    seen = {}
+    seen = defaultdict(dict)
 
     for r in rows:
         row_no = getattr(r, "source_row", None)
@@ -56,18 +64,28 @@ def validate_rows(rows: List, summary_b: Optional[dict] = None,
         if postal and not _POSTAL_RE.match(postal):
             issues.append(_issue("warn", f"邮编格式可疑：{postal}", source=src, row_no=row_no, field="postal_code", code="postal_suspicious", sheet=sheet))
 
-        # 阻断：批次内重复订户（默认 姓名+电话，可配置）。
+        # 同址分订只允许不同的实际报订截止月份。跨文件同一期限仍阻断。
         key = tuple((getattr(r, f, "") or "").strip() for f in dedup_fields)
-        if any(key):
-            if key in seen:
-                previous_row, previous_file = seen[key]
-                previous_location = f"{previous_file} 第 {previous_row} 行" if previous_file else f"第 {previous_row} 行"
+        if dedup_fields == ("name", "phone"):
+            key = record_key(*key)
+        if not any(key):
+            continue
+        entries = seen[key]
+        address = (getattr(r, "address", "") or "").strip()
+        if entries:
+            previous_row, previous_file, previous_address = entries.get(months, next(iter(entries.values())))
+            location = f"{previous_file} 第 {previous_row} 行" if previous_file else f"第 {previous_row} 行"
+            if months not in entries and phone and address and address == previous_address:
                 issues.append(_issue(
-                    "block", f"重复订户（{'+'.join(dedup_fields)}）：与{previous_location}重复",
-                    source=src, row_no=row_no, field="+".join(dedup_fields), code="duplicate_subscriber", sheet=sheet,
+                    "warn", f"与{location}同址分订，截止月不同，请确认两行份数相加",
+                    source=src, row_no=row_no, field="months", code="split_subscription", sheet=sheet,
                 ))
             else:
-                seen[key] = (row_no, sheet)
+                issues.append(_issue(
+                    "block", f"重复订户（{'+'.join(dedup_fields)}）：与{location}重复",
+                    source=src, row_no=row_no, field="+".join(dedup_fields), code="duplicate_subscriber", sheet=sheet,
+                ))
+        entries.setdefault(months, (row_no, sheet, address))
 
     # 对账：来源A 份数 vs 来源B 统计份数（B 存在时）。
     if summary_b and summary_b.get("total_copies"):
