@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>商学院 · 2027 库存登记草稿</title>
+<style>
+/* ===== Workbench Theme: light defaults from theme.tsx ===== */
+/* ponytail: page-local chart/inline colors stay explicit until each page is migrated with renderer-safe tokens. */
+
+:root {
+  --color-bg: #F8FAFC;
+  --color-card: #FFFFFF;
+  --color-bg-subtle: #F8FAFC;
+  --color-bg-muted: #F1F5F9;
+  --color-accent: #4F46E5;
+  --color-accent-hover: #4338CA;
+  --color-accent-soft: #EEF2FF;
+  --color-focus-ring: rgba(79, 70, 229, 0.18);
+  --color-text-primary: #0F172A;
+  --color-text-secondary: #475569;
+  --color-text-tertiary: #64748B;
+  --color-border: #E2E8F0;
+  --color-divider: #F1F5F9;
+  --color-hover: rgba(15, 23, 42, 0.04);
+  --color-success: #059669;
+  --color-success-text: #047857;
+  --color-success-soft: #ECFDF5;
+  --color-warning: #D97706;
+  --color-warning-text: #B45309;
+  --color-warning-soft: #FFFBEB;
+  --color-danger: #DC2626;
+  --color-danger-soft: #FEF2F2;
+  --color-purple: #7C3AED;
+  --color-purple-soft: #F5F3FF;
+  --color-on-accent: #FFFFFF;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card-hover: 0 6px 16px rgba(15, 23, 42, 0.08);
+  --radius-card: 8px;
+  --radius-input: 6px;
+  --radius-tag: 6px;
+  --radius-button: 6px;
+  --space-page-x: 28px;
+  --space-page-y: 24px;
+  --space-section: 20px;
+  --table-cell-block: 10px;
+  --font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --transition: 0.2s ease;
+}
+
+
+body.dark {
+  --color-bg:#0f1115; --color-card:#171a21; --color-bg-muted:#292e38;
+  --color-bg-subtle:#1f232b; --color-accent:#818cf8; --color-accent-soft:#818cf824;
+  --color-text-primary:#ffffffeb; --color-text-secondary:#ffffffbd; --color-text-tertiary:#ffffffa8;
+  --color-border:#ffffff24; --color-divider:#ffffff15; --color-on-accent:#0f172a;
+  --color-success-text:#95de64; --color-success-soft:#52c41a24;
+  --color-warning-text:#ffc069; --color-warning-soft:#fa8c1624;
+}
+* {box-sizing:border-box}
+body {margin:0; background:var(--color-bg); color:var(--color-text-primary);font:14px/1.5 var(--font-family);font-variant-numeric:tabular-nums}
+header {background:var(--color-card);border-bottom:1px solid var(--color-border)}
+.wrap {max-width:1320px;margin:auto;padding:0 3%}
+.row,nav,.brand,.tools {display:flex;align-items:center;gap:10px}
+.row {justify-content:space-between;flex-wrap:wrap}
+header .row {min-height:68px;padding-block:10px}
+.brand {font-size:17px;font-weight:650}
+.logo {background:var(--color-accent);color:var(--color-on-accent);padding:6px 8px;border-radius:var(--radius-card);line-height:1.2}
+nav {padding:4px;gap:2px;background:var(--color-bg-muted);border-radius:var(--radius-card)}
+button,select,input {color:inherit;background:var(--color-card);border:1px solid var(--color-border);font:inherit;border-radius:var(--radius-input);padding:7px 12px}
+button,select {cursor:pointer}
+button:hover,select:hover,input:hover {border-color:var(--color-accent)}
+:focus-visible {outline:3px solid var(--color-accent);outline-offset:2px}
+nav button {background:transparent;border:0;color:var(--color-text-secondary);padding:6px 20px}
+nav button[aria-pressed=true] {background:var(--color-card);color:var(--color-accent);font-weight:650;box-shadow:var(--shadow-card)}
+.primary {background:var(--color-accent);color:var(--color-on-accent);border-color:transparent}
+h1,h2,p {margin:0}
+h1 {font-size:25px;letter-spacing:.02em}
+h2 {font-size:17px}
+small,.muted,footer {font-size:13px;color:var(--color-text-tertiary)}
+.heading {margin:24px 0 18px}
+.heading p {margin-top:4px}
+.panel {background:var(--color-card);border:1px solid var(--color-border);border-radius:var(--radius-card);box-shadow:var(--shadow-card);overflow:hidden}
+#metrics {display:grid;grid-template-columns:repeat(4,1fr);padding:18px 0;margin-bottom:20px}
+.metric {padding:0 24px;border-left:1px solid var(--color-border)}
+.metric:first-child {border:0}
+.metric strong {display:block;font-size:22px;margin-top:4px}
+.metric:first-child strong {color:var(--color-accent)}
+.panelHead {padding:17px 20px}
+.scroll {overflow:auto}
+table {border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}
+th,td {padding:var(--table-cell-block) 12px;border-top:1px solid var(--color-divider)}
+th {background:var(--color-bg-subtle);color:var(--color-text-secondary);font-weight:500;font-size:13px}
+tbody tr:hover {background:var(--color-bg-subtle)}
+td:first-child {font-weight:550}
+td small {margin-left:10px}
+.tag {display:inline-block;color:var(--color-text-secondary);background:var(--color-bg-muted);padding:2px 8px;font-size:12px;border-radius:var(--radius-tag)}
+.special {background:var(--color-accent-soft);color:var(--color-accent)}
+.warn {background:var(--color-warning-soft);color:var(--color-warning-text)}
+label {display:block;color:var(--color-text-secondary);margin:18px 0 6px}
+select {min-width:100px}
+footer {padding:16px 0 30px}
+.compact {--table-cell-block:6px}
+[hidden] {display:none!important}
+@media(max-width:1000px){.layout{grid-template-columns:1fr}#months{grid-template-columns:repeat(6,1fr)}}
+@media(max-width:700px){
+  nav{order:3;width:100%}nav button{flex:1;padding:7px 0}
+  #metrics{grid-template-columns:1fr 1fr;row-gap:14px}.metric{padding:0 14px}.metric strong{font-size:18px}
+  #months{grid-template-columns:repeat(3,1fr)}.tools{gap:6px}th,td{padding-inline:12px}
+  .heading{margin:16px 0}.panelHead{padding:14px}
+}
+
+#metrics{grid-template-columns:repeat(3,1fr)}
+#metrics.office{grid-template-columns:repeat(4,1fr)}
+#allocation{margin-bottom:18px}
+#allocation p{margin-top:6px}
+#shelfGuide{margin-bottom:18px}
+#actualShelf{width:90px;margin:0 6px}
+@media(max-width:600px){#metrics.office{grid-template-columns:repeat(2,1fr)}}
+.wrap{max-width:1120px}
+form{padding:20px;margin-bottom:20px}
+.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin-bottom:18px}
+label{margin:0}
+input,select{width:100%;margin-top:6px;min-width:0}
+#issue{width:auto;margin:0}
+#message{color:var(--color-accent)}
+#message.error{color:var(--color-warning-text)}
+#review{margin-bottom:20px;border-color:var(--color-warning-text)}
+#review input{margin-bottom:12px}
+a{color:var(--color-accent)}
+@media(max-width:700px){.metric{padding:0 8px}.metric small{font-size:12px}nav{order:initial}}
+</style>
+</head>
+<body>
+<header><div class="wrap row">
+  <div class="brand"><span class="logo">刊</span>发行管理系统 <span class="tag">交互草稿</span></div>
+  <nav aria-label="选择库房"><button id="office" aria-pressed="true">营报传媒库房</button><button id="zto" aria-pressed="false">中通库房</button></nav>
+  <div class="tools"><button id="density">紧凑</button><button id="theme">深色</button></div>
+</div></header>
+<main class="wrap">
+  <div class="row heading">
+    <div><h1>商学院 · 出入库登记</h1><p class="muted">2027 年试填示例 · 仅在本页演示，刷新后恢复示例</p></div>
+    <select id="issue" aria-label="库存所属刊期"></select>
+  </div>
+  <section class="panel" id="metrics" aria-label="库存概览"></section>
+  <section class="panel panelHead" id="legacy" hidden style="margin-bottom:18px">
+    <h2>旧刊周报 · 参考数</h2>
+    <p class="muted">按周报截止日留存。核实期初前，参考数与账面结存分开显示。</p>
+    <p id="reference"></p>
+  </section>
+  <section class="panel panelHead" id="allocation">
+    <h2>每期固定分配</h2>
+    <p>固定分发 14 本　社长办公室 1 本、总编辑办公室 6 本、发行岗 4 人及智库岗 3 人各 1 本。</p>
+    <p>入柜留存 10 本，货架备刊 10 本。其余转普通库存，优先供报社内部人员领用。</p>
+    <p class="muted" id="allocationStatus"></p>
+    <label id="applyField" hidden><input type="checkbox" id="applyFixed" style="width:auto" checked> 同时登记已完成的固定分配</label>
+  </section>
+  <section class="panel panelHead" id="shelfGuide">
+    <div class="row">
+      <h2>本期货架检查</h2>
+      <label>架上实有<input type="number" min="0" step="1" id="actualShelf" placeholder="实数">本</label>
+    </div>
+    <p id="suggestion" role="status"></p>
+  </section>
+  <form class="panel">
+    <h2 id="title"></h2>
+    <p class="muted" id="hint"></p>
+    <div class="fields">
+      <label><span id="dateLabel">业务日期</span><input type="date" required id="date" min="2027-01-01" value="2027-12-09"></label>
+      <label>业务类型<select id="type"></select></label>
+      <label id="sourceField">登记来源<select id="source"><option>管理员代登记</option><option>扫码记录（模拟）</option></select></label>
+      <label><span id="quantityLabel">数量（本）</span><input id="quantity" type="number" min="1" max="9999999" required placeholder="请输入"></label>
+      <label id="reserveField">其中留底（本）<input type="number" id="reserve" min="0" value="0" required></label>
+      <label><span id="memoLabel">领用人或部门</span><input id="memo" maxlength="50" required autocomplete="off"></label>
+    </div>
+    <div class="row"><span id="message" role="status"></span><button class="primary" id="submit">登记一笔</button></div>
+  </form>
+  <section class="panel panelHead" id="review" hidden>
+    <h2>盘点差异待复核</h2>
+    <p id="difference"></p>
+    <p class="muted">能核实领用时，先补登记，再重新盘点。原因不明时可在复点后按实存调整，保留原流水。</p>
+    <label>复核说明<input id="reason" maxlength="80" placeholder="例如：复点一致，差异原因待查"></label>
+    <button id="adjust">确认按实存调整</button>
+  </section>
+  <section class="panel">
+    <div class="row panelHead"><h2>本期流水</h2><small id="total"></small></div>
+    <div class="scroll" tabindex="0" aria-label="流水明细">
+      <table><thead><tr><th>日期</th><th>业务</th><th>凭据或去向</th><th>增减（本）</th><th>结存（本）</th><th id="detail"></th></tr></thead>
+      <tbody id="rows"></tbody></table>
+    </div>
+    <p class="panelHead muted" id="blank">尚无记录，请先登记期初实存或首次入库。</p>
+  </section>
+  <footer><a href="publication-calendar.html">返回刊期管理</a>　请使用示例数据试填。</footer>
+</main>
+<script>
+const get = id => document.getElementById(id)
+const issue = get('issue')
+const type = get('type')
+const quantity = get('quantity')
+const reserve = get('reserve')
+const date = get('date')
+const memo = get('memo')
+let warehouse = 'office'
+const ledgers = new Map()
+const references = new Map()
+const isLegacy = () => warehouse==='zto' && issue.value.includes('-')
+const ztoHints = {
+  '周一库存表核对':'按周报截止日填写本期库存总数，含仍在库的编辑部、网店及其他预留。各用途只核一次总数。',
+  '编辑部寄刊出库':'填本批实际寄出的本数和批次凭据。收到名单时只分配额度，实际寄出时扣一次总库存。',
+  '北京报零退刊入库':'北京报刊零售退回的杂志由中通收回。选原刊期，填实际收回数量，增加该期库存。',
+  '订单寄送':'填中通从该期库存实际寄给订户的本数，扣减库存。已登记的订单避免重复扣减。',
+  '印厂入库':'填印厂送到中通、实际留在库房的本数。直接发给读者的部分另计。',
+  '期初实存':'首次建账时，填中通已有的该期库存。每期只填一次。新刊首次到货请选择「印厂入库」。',
+  '盘点核对':'临时请中通清点实物后，填实际点到的本数。只比较差额，账面库存不变。'
+}
+const actions = {
+  office:['同事或领导领用','集中分发','货架备刊','货架取用','撤架转普通库存','订单寄送','应急取用留底','印厂入库','期初实存','盘点核对'],
+  zto:['周一库存表核对','北京报零退刊入库','订单寄送','编辑部寄刊出库','印厂入库','期初实存','盘点核对']
+}
+for (let month=1;month<=12;month++) {
+  if (month===2) continue
+  const title = month===3 ? '2～3月合刊' : month+'月刊'
+  issue.add(new Option('2027年'+title,String(month)))
+}
+issue.value='12'
+const oldIssues=document.createElement('optgroup')
+oldIssues.label='中通旧刊 · 按原刊期选择'
+const currentIssues=Array.from(issue.options)
+for(let year=2026;year>=2023;year--) {
+  for(const option of currentIssues) {
+    oldIssues.append(new Option(option.text.replace('2027',year),year+'-'+option.value))
+  }
+}
+const distribution=[['社长办公室',1],['总编辑办公室',6],['发行岗 · 每人 1 本',4],['智库岗 · 每人 1 本',3]]
+const fixedCount=distribution.reduce((sum,[,count])=>sum+count,0)
+const cabinetTarget=10
+const shelfTarget=10
+const requiredCount=fixedCount+cabinetTarget+shelfTarget
+function firstReceipt(day,amount,note) {
+  const receipt={date:day,action:'印厂入库',memo:note,delta:amount,balance:amount,reserved:cabinetTarget,shelf:0}
+  const rows=[receipt]
+  for (const [memo,count] of distribution) {
+    rows.push({...receipt,action:'固定分发',memo,delta:-count,balance:rows.at(-1).balance-count})
+  }
+  rows.push({...rows.at(-1),action:'货架备刊',memo:'总编辑取用 · 上架 10 本',delta:0,shelf:shelfTarget})
+  return rows
+}
+ledgers.set('office12',firstReceipt('2027-12-08',180,'示例 · 印厂直送'))
+function entries() {
+  const key = warehouse+issue.value
+  if (!ledgers.has(key)) ledgers.set(key,[])
+  return ledgers.get(key)
+}
+function message(text,error=false) {
+  get('message').textContent=text
+  get('message').classList.toggle('error',error)
+}
+function suggestShelf() {
+  const last=entries().at(-1)
+  const input=get('actualShelf')
+  const suggestion=get('suggestion')
+  if(!input.value || !input.validity.valid) {
+    suggestion.textContent='最近三期各备 10 本。填写实数试算补架量，旧刊撤架时按实数转回普通库存。'
+    return
+  }
+  const actual=input.valueAsNumber
+  const gap=Math.max(10-actual,0)
+  if(actual!==last.shelf) {
+    suggestion.textContent='距常备目标还差 '+gap+' 本。账面货架有 '+last.shelf+' 本，请先核对领用或移位记录，再登记补架。'
+    return
+  }
+  const available=last.balance-last.reserved-last.shelf
+  suggestion.textContent=gap===0?'本期货架已备足。':
+    '距目标还差 '+gap+' 本，普通库存可补 '+Math.min(available,gap)+' 本。摆放后选择「货架备刊」登记。'
+}
+get('actualShelf').oninput=suggestShelf
+function render() {
+  const rows = entries()
+  const last = rows.at(-1)
+  const office = warehouse==='office'
+  get('legacy').hidden=!isLegacy()
+  const history=references.get(issue.value)||[]
+  get('reference').textContent=history.map(item=>item.date+' 报 '+item.amount+' 本（'+item.note+'）').join(' · ') || '暂无参考记录'
+  get('metrics').classList.toggle('office',office)
+  get('allocation').hidden=!office
+  get('allocationStatus').textContent=rows.some(row=>row.action==='固定分发')
+    ? '本期固定分配已登记。追加到货只增加库存。'
+    : last ? '本期已建账，按实际情况逐笔登记。' : '新刊首次印厂入库时，可在确认实际分发后一次登记全部分配。'
+  get('shelfGuide').hidden=!office || !last
+  get('actualShelf').value=''
+  suggestShelf()
+  const check = rows.findLast(row=>row.diff!==undefined)
+  const metrics = office ? [
+    ['账面结存',last?.balance],['入柜留存',last?.reserved],['货架备刊',last?.shelf],
+    ['普通库存',last && last.balance-last.reserved-last.shelf]
+  ] : [['本期账面总库存',last?.balance],['上次核对总数',check?.actual],['上次差额',check?.diff]]
+  get('metrics').innerHTML=metrics.map(([name,n])=>'<div class="metric"><small>'+name+'</small><strong>'+(n===undefined?'—':n+' 本')+'</strong></div>').join('')
+  get('total').textContent=rows.length+' 条记录'
+  const review=office && Boolean(last?.diff)
+  get('review').hidden=!review
+  get('reason').value=''
+  if(review) {
+    get('difference').textContent='账面 '+last.balance+' 本，实存 '+last.actual+' 本，差额 '+last.diff+' 本。实存含柜内和货架。'
+    get('adjust').disabled=last.actual<last.reserved+last.shelf
+    if(get('adjust').disabled) get('difference').textContent+=' 请先核实柜内和货架数量。'
+  }
+  get('blank').hidden=rows.length>0
+  get('detail').textContent=office?'柜内 / 货架（本）':'核对数 / 差额（本）'
+  get('rows').replaceChildren()
+  for (const row of [...rows].reverse()) {
+    const tr=get('rows').insertRow()
+    const checkText=row.diff===undefined?'—':row.actual+' / '+row.diff
+    const note=office?row.reserved+' / '+row.shelf:checkText
+    const detail=row.source ? row.memo+' · '+row.source : row.memo
+    for(const value of [row.date,row.action,detail,row.delta>0?'+'+row.delta:row.delta,row.cutoffBalance??row.balance,note]) {
+      tr.insertCell().textContent=value
+    }
+  }
+}
+function isFirstOfficeReceipt() {
+  return warehouse==='office' && type.value==='印厂入库' && !entries().length && get('applyFixed').checked
+}
+function configure() {
+  const action=type.value
+  const receipt=['期初实存','印厂入库','北京报零退刊入库'].includes(action)
+  const check=action.includes('核对')
+  get('applyField').hidden=warehouse!=='office'||action!=='印厂入库'||entries().length>0
+  get('sourceField').hidden=action!=='同事或领导领用'
+  reserve.disabled=warehouse!=='office'||!receipt||isFirstOfficeReceipt()
+  get('reserveField').hidden=reserve.disabled
+  const weekly=action==='周一库存表核对'
+  const referenceOnly=weekly && isLegacy() && !entries().length
+  get('dateLabel').textContent=weekly?'周报截止日':'业务日期'
+  date.min=referenceOnly?'2026-01-01':'2027-01-01'
+  if(date.value && date.value<date.min) date.value=date.min
+  get('quantityLabel').textContent=weekly?'周报总库存（本）':check?'实存（本）':'数量（本）'
+  quantity.min=check||action==='期初实存'?0:1
+  get('memoLabel').textContent=check||receipt?'凭据编号或说明':action==='同事或领导领用'?'领用人或部门':'去向或订单号'
+  if(action==='编辑部寄刊出库') get('memoLabel').textContent='出库批次凭据编号'
+  get('title').textContent=get(warehouse).textContent+'登记'
+  get('hint').textContent=warehouse==='zto'?ztoHints[action]:
+    isFirstOfficeReceipt()?'填写本期实际到货总数，核对固定分发、入柜和上架后确认。':
+    check?'实存请包含柜内和货架。先记录差额，复核后再调整账面结存。':
+    action==='货架备刊'?'从本期普通库存补至货架，每期常备 10 本，库房结存不变。':
+    action==='撤架转普通库存'?'将架上剩余杂志放回包装箱或其他位置，按实数登记，库房结存不变。':
+    action==='货架取用'?'按实际取走数量扣减本期货架备刊和账面结存。':
+    '留底包含在结存中。分发和领用按实际取走数量登记。'
+  get('submit').textContent=referenceOnly?'留作参考':isFirstOfficeReceipt()?'核对入库与分配':check?'记录核对结果':'登记一笔'
+  message('')
+}
+function switchView(name) {
+  warehouse=name
+  if(name==='zto' && !oldIssues.isConnected) issue.append(oldIssues)
+  if(name==='office') {
+    if(issue.value.includes('-')) issue.value='12'
+    oldIssues.remove()
+  }
+  get('applyFixed').checked=true
+  for(const id of ['office','zto']) get(id).setAttribute('aria-pressed',String(id===name))
+  type.replaceChildren(...actions[name].map(a=>new Option(a,a)))
+  if(isLegacy()) {
+    for(const option of type.options) option.disabled=option.value==='印厂入库'
+  }
+  if (!entries().length) type.value=name==='office'?'印厂入库':'期初实存'
+  if(isLegacy()) type.value='周一库存表核对'
+  quantity.value=''
+  reserve.value='0'
+  memo.value=''
+  date.value=entries().findLast(row=>row.cutoffBalance===undefined)?.date || (isLegacy()?'':'2027-'+issue.value.padStart(2,'0')+'-08')
+  configure()
+  render()
+}
+document.querySelector('form').onsubmit=event=>{
+  event.preventDefault()
+  const rows=entries()
+  const last=rows.at(-1)
+  const action=type.value
+  const amount=quantity.valueAsNumber
+  const check=action.includes('核对')
+  const receipt=['期初实存','印厂入库','北京报零退刊入库'].includes(action)
+  const note=memo.value.trim()
+  if(!note) return message('请填写凭据或去向。',true)
+  const weekly=action==='周一库存表核对'
+  if(isLegacy() && !last) {
+    if(weekly) {
+      const history=references.get(issue.value)||[]
+      if(history.some(item=>item.date===date.value)) return message('本期同一截止日已有参考数，请核对原表。',true)
+      history.push({date:date.value,amount,note})
+      references.set(issue.value,history)
+      render()
+      return message('已留存参考数，期初实存待核。')
+    }
+    if(action!=='期初实存') return message('请先按已核实的库存登记期初实存。',true)
+  }
+  if(weekly && rows.some(row=>row.action===action && row.date===date.value)) return message('该截止日已核对，请核实周报版本。',true)
+  const latestMovement=rows.findLast(row=>row.cutoffBalance===undefined)
+  if(latestMovement && date.value<latestMovement.date && !weekly) return message('试填请按日期先后登记。',true)
+  if(last && action==='期初实存') return message('已有流水，不能重复登记期初。',true)
+  if(!last && !receipt) return message('请先登记期初实存或首次入库。',true)
+  if(isFirstOfficeReceipt()) {
+    if(amount<requiredCount) return message('到货不足 '+requiredCount+' 本，请核对实收数量及分配安排。',true)
+    if(!confirm(issue.selectedOptions[0].text+'到货 '+amount+' 本，固定分发 14 本，入柜与上架各 10 本，普通库存 '+(amount-requiredCount)+' 本。确认均已完成？')) return
+    rows.push(...firstReceipt(date.value,amount,note))
+    type.value=actions.office[0]
+    quantity.value=''
+    memo.value=''
+    configure()
+    render()
+    return message('已试填入库和固定分配，结存 '+rows.at(-1).balance+' 本。')
+  }
+  if(action==='北京报零退刊入库' && rows.some(row=>row.action===action && row.memo===note)) return message('该期已登记这张退刊单。',true)
+  if(action==='编辑部寄刊出库' && rows.some(row=>row.action===action && row.memo===note)) return message('本期该批次已扣库存，请核对出库凭据。',true)
+  let shelf=last?.shelf??0
+  if(action==='货架备刊') shelf+=amount
+  const offShelf=action==='撤架转普通库存'
+  if(action==='货架取用'||offShelf) shelf-=amount
+  if(shelf<0) return message('本期货架备刊不足。',true)
+  if(action==='货架备刊' && shelf>10 && !confirm('上架后本期货架将有 '+shelf+' 本，超过常备的 10 本。确认按实登记吗？')) return
+  const delta=check||action==='货架备刊'||offShelf?0:receipt?amount:-amount
+  const balance=(last?.balance??0)+delta
+  let reserved=last?.reserved??0
+  if(!reserve.disabled){
+    if(reserve.valueAsNumber>amount) return message('留底不能超过本次入库数量。',true)
+    reserved+=reserve.valueAsNumber
+  }
+  if(action==='应急取用留底') reserved-=amount
+  if(reserved<0) return message('留底不足，请核对数量。',true)
+  if(balance<reserved+shelf) return message('可用库存不足，请核对柜内和货架数量。',true)
+  const row={date:date.value,action,memo:note,delta,balance,reserved,shelf}
+  if(action==='货架备刊') row.memo+=' · 上架 '+amount+' 本'
+  if(offShelf) row.memo+=' · 撤架 '+amount+' 本'
+  if(action==='同事或领导领用') {
+    row.source=get('source').value
+    const duplicate=rows.find(item=>item.action===action && item.date===row.date && item.memo===note && item.delta===delta)
+    if(duplicate && !confirm('同一天已有相同领用人或部门、相同数量的记录（'+duplicate.source+'）。确定是另一次领用吗？')) {
+      return message('已取消，本次未扣库存。')
+    }
+  }
+  if(check) {
+    const baseline=weekly?rows.findLast(item=>item.cutoffBalance===undefined && item.date<=date.value):last
+    if(!baseline) return message('截止日尚未建账，请核对日期。',true)
+    row.actual=amount
+    row.diff=amount-baseline.balance
+    row.memo+=(weekly?' · 截止 '+date.value+' 账面 '+baseline.balance+' 本，中通报数 ':' · 实存 ')+amount+' 本，差额 '+row.diff+' 本'
+    if(weekly) row.cutoffBalance=baseline.balance
+  }
+  rows.push(row)
+  get('source').selectedIndex=0
+  quantity.value=''
+  reserve.value='0'
+  memo.value=''
+  if(action==='期初实存') type.value=actions[warehouse][0]
+  configure()
+  render()
+  message(check?'核对差额 '+row.diff+' 本'+(row.diff?'，请复核流水。':'，账实一致。'):'已试填，结存 '+balance+' 本。')
+}
+get('adjust').onclick=()=>{
+  const rows=entries()
+  const check=rows.at(-1)
+  if(warehouse!=='office'||!check?.diff||check.actual<check.reserved+check.shelf) return
+  const reason=get('reason').value.trim()
+  if(!reason) {
+    get('reason').focus()
+    return message('请先填写复核说明。',true)
+  }
+  if(!confirm('确认将本期账面结存从 '+check.balance+' 本调整为 '+check.actual+' 本？')) return
+  rows.push({date:check.date,action:'盘点调整',memo:reason,delta:check.diff,balance:check.actual,reserved:check.reserved,shelf:check.shelf})
+  render()
+  message('已试填盘点调整，结存 '+check.actual+' 本。')
+}
+get('office').onclick=()=>switchView('office')
+get('zto').onclick=()=>switchView('zto')
+issue.onchange=()=>switchView(warehouse)
+type.onchange=configure
+get('applyFixed').onchange=configure
+get('theme').onclick=e=>{e.target.textContent=document.body.classList.toggle('dark')?'浅色':'深色'}
+get('density').onclick=e=>{e.target.textContent=document.body.classList.toggle('compact')?'舒适':'紧凑'}
+switchView('office')
+date.value='2027-12-09'
+</script>
+</body>
+</html>
