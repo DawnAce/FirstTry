@@ -7,6 +7,7 @@
 import io
 import os
 import glob
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -17,6 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.database import Base
 from app.models import (
+    PostalDelivery,
     SubscriptionBatchStatus,
     SubscriptionGenerationRun,
     SubscriptionImportStatus,
@@ -80,6 +82,124 @@ def _batch(db, year=2026, month=8, unit_price=None):
 
 
 # --- 合成流水测试（CI 常驻） -------------------------------------------------
+
+def _readers(*terms: tuple[str, str, str, int]) -> bytes:
+    rows = ["姓名,电话,地址,起投日期,终止日期,份数,物流平台"]
+    for name, start, end, copies in terms:
+        rows.append(f"{name},00000000001,北京市合成路1号,{start},{end},{copies},邮局")
+    rows.append("快递,00000000000,北京市合成路2号,2028/1/1,2028/3/31,2,中通")
+    return "\n".join(rows).encode()
+
+
+def test_january_carryover_split_and_export(db):
+    batch = _batch(db, year=2028, month=1)
+    terms = [
+        ("合成甲", "2027/12/1", "2028/2/29", 2),
+        ("合成甲", "2028/1/1", "2029/3/31", 4),
+        ("合成乙", "2028/1/1", "2028/2/29", 1),
+        ("过期", "2027/1/1", "2027/12/31", 1),
+        ("以后起投", "2028/2/1", "2029/1/31", 1),
+    ]
+    version = import_svc.create_version(db, batch, [("B", "readers.csv", _readers(*terms))])
+    assert version.status == SubscriptionImportStatus.validation_passed
+    assert any(issue.code == "split_subscription" for issue in version.issues)
+    assert [row.months for row in version.records] == [2, 12, 2]
+    assert version.summary_json["monthly_copies"] == [7, 7] + [4] * 10
+    assert version.summary_json["copy_months"] == 54
+    assert version.summary_json["total_amount"] == "1080.00"
+    assert not db.query(PostalDelivery).count()
+    batch_svc.activate_version(db, version.id)
+    original = {row.id: (row.coverage_end_date, row.copies) for row in db.query(PostalDelivery)}
+    assert set(original.values()) == {(date(2028, 2, 29), 2), (date(2028, 12, 31), 4), (date(2028, 2, 29), 1)}
+    run = gen_svc.generate(db, batch)
+    files = {a.artifact_type.value: att.resolve_path(a.stored_path) for a in run.artifacts}
+    book = load_workbook(files["workbook"])
+    assert "共计7份" in book["未到款申请"]["A3"].value
+    assert book["北京-明细"]["N2"].value == "=M2*2*20"
+    assert book["北京-明细"]["L2"].value == "0229"
+    sheet = load_workbook(files["postal_summary"])["汇总"]
+    assert list(sheet.values)[1][2:] == ("0101-0229", "北京", 2, 3, 40, 120)
+    assert list(sheet.values)[2][2:] == ("0101-1231", "北京", 1, 4, 240, 960)
+    assert sheet["H4"].value == 1080
+    region = load_workbook(files["region_detail"])["数据页"]
+    assert [region.cell(i, 7).value for i in range(2, 5)] == ["0229", "1231", "0229"]
+
+    second = import_svc.create_version(db, batch, [("B", "v2.csv", _readers(*reversed(terms)))])
+    batch_svc.activate_version(db, second.id)
+    assert original == {row.id: (row.coverage_end_date, row.copies) for row in db.query(PostalDelivery)}
+    assert gen_svc.generate(db, batch).artifacts
+
+
+@pytest.mark.parametrize("end", ["", "错误", "2027/2/29", "2026/11/30", "2027/6/15"])
+def test_invalid_postal_end_blocks(db, end):
+    batch = _batch(db, year=2027, month=1)
+    source = _readers(("合成甲", "2027/1/1", end, 1))
+    version = import_svc.create_version(db, batch, [("B", "b.csv", source)])
+    assert any(issue.code == "invalid_term" and issue.row_no == 2 for issue in version.issues)
+    assert version.status == SubscriptionImportStatus.validation_failed
+
+
+def test_source_a_short_term_and_duplicates(db):
+    batch = _batch(db, year=2027, month=4)
+    source = "姓名,电话,详细地址,份数,止月日\n合成,00000000001,北京市合成街1号,2,630".encode()
+    version = import_svc.create_version(db, batch, [("A", "a.csv", source)])
+    assert version.records[0].months == 3
+    assert version.summary_json["total_amount"] == "120.00"
+    duplicate = import_svc.create_version(db, batch, [("A", "a.csv", source), ("A", "b.csv", source)])
+    assert any(issue.code == "duplicate_subscriber" for issue in duplicate.issues)
+    assert duplicate.status == SubscriptionImportStatus.validation_failed
+
+
+def test_january_only_carryover_and_long_term(db):
+    source = _readers(("合成甲", "2027/12/1", "2028/4/30", 1), ("合成乙", "2028/2/1", "长期", 2))
+    batch = _batch(db, year=2028, month=2)
+    version = import_svc.create_version(db, batch, [("B", "b.csv", source)])
+    assert version.status == SubscriptionImportStatus.validation_passed
+    assert [(r.name, r.months) for r in version.records] == [("合成乙", 11)]
+    wrong = import_svc.create_version(db, batch, [("A", "misplaced.csv", source)])
+    assert wrong.status == SubscriptionImportStatus.validation_failed
+
+
+def test_existing_segments_are_counted_once_and_rechecked(db):
+    from fastapi import HTTPException
+    batch = _batch(db, year=2028, month=1)
+    for number, start, end in [(1, date(2028, 1, 1), date(2028, 4, 30)), (2, date(2028, 5, 1), date(2028, 6, 30))]:
+        db.add(PostalDelivery(
+            year=2028, delivery_no=str(number), recipient_name="已登记", recipient_phone="00000000001",
+            recipient_address="北京市合成路1号", coverage_start_date=start, coverage_end_date=end, copies=1,
+        ))
+    db.commit()
+    data = _readers(("已登记", "2027/7/1", "2028/6/30", 1), ("新增", "2028/1/1", "2028/4/30", 1))
+    version = import_svc.create_version(db, batch, [("B", "readers.csv", data)])
+    assert version.summary_json["existing_copies"] == 1
+    batch_svc.activate_version(db, version.id)
+    assert db.query(PostalDelivery).count() == 3
+    assert db.query(PostalDelivery).filter_by(subscription_batch_id=batch.id).count() == 1
+    assert gen_svc.generate(db, batch).artifacts
+    db.query(PostalDelivery).filter_by(delivery_no="1").one().coverage_end_date = date(2028, 3, 31)
+    db.commit()
+    with pytest.raises(HTTPException) as conflict:
+        gen_svc.generate(db, batch)
+    assert conflict.value.status_code == 409
+    second = import_svc.create_version(db, batch, [("B", "readers.csv", data)])
+    assert second.status == SubscriptionImportStatus.validation_failed
+    assert any(issue.code == "postal_overlap" for issue in second.issues)
+
+
+def test_short_term_manual_stop_survives_reimport(db):
+    from fastapi import HTTPException
+    batch = _batch(db, year=2028, month=1)
+    data = _readers(("合成甲", "2028/1/1", "2028/5/31", 1))
+    first = import_svc.create_version(db, batch, [("B", "b.csv", data)])
+    batch_svc.activate_version(db, first.id)
+    ledger = db.query(PostalDelivery).one()
+    ledger.coverage_end_date = date(2028, 2, 29)
+    db.commit()
+    second = import_svc.create_version(db, batch, [("B", "v2.csv", data)])
+    assert batch_svc.activate_version(db, second.id).postal_sync["skipped_protected"] == 1
+    assert ledger.coverage_end_date == date(2028, 2, 29)
+    with pytest.raises(HTTPException):
+        gen_svc.generate(db, batch)
 
 def test_merge_a_all_plus_b_postal_this_month(db):
     a = _source_a([

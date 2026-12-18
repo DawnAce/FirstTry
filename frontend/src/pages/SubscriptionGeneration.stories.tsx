@@ -8,7 +8,16 @@ const batch = () => ({ id: 9901, year: 2026, start_month: 10, make_date: null, u
   status: activated ? 'ready' : 'pending_validation', active_version_id: activated ? 91 : null,
   notes: null, created_at: null, updated_at: null });
 const version = () => ({ id: 91, batch_id: 9901, version_no: 1, status: activated ? 'active' : 'validation_passed',
-  reason: '合成测试版本', summary_json: { total_count: 0, total_copies: 0, total_amount: '0', region_count: 0 },
+  reason: '合成测试版本', summary_json: { total_count: 2, total_copies: 3, total_amount: '140', region_count: 1,
+    monthly_copies: [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 2], copy_months: 7, existing_copies: 1,
+    review_notes: ['同址分订，请确认两行份数相加'],
+    renewals: [{ target_id: 7, source_row: 3, order_code: '合成单号', order_start: '2026-10-02',
+      order_end: '2027-09-30', start: '2026-10-01', end: '2026-12-31', copies: 2 }],
+    terms: [
+      { source_start: '2026-10-01', source_end: '2026-10-31', postal_end: '2026-10-31', copies: 1 },
+      { source_start: '2026-10-01', source_end: '2027-09-30', postal_end: '2026-12-31', copies: 2 },
+    ],
+  },
   uploaded_at: null, source_files: [] });
 const meta = {
   title: '页面/邮局投递/订报转投', component: SubscriptionGeneration,
@@ -51,6 +60,12 @@ export const ActivateThenReview: Story = {
   play: async () => {
     const body = within(document.body);
     await userEvent.click(await body.findByRole('button', { name: '设为有效' }));
+    await waitFor(() => expect(body.getByText(/共 7 份月/)).toBeVisible());
+    await expect(body.getByText('2026-10-02 至 2027-09-30')).toBeVisible();
+    await expect(body.getAllByText('2026-10-01 至 2026-12-31')).toHaveLength(2);
+    await expect(body.getByText(/同址分订/)).toBeVisible();
+    await expect(body.getByText(/1 份已有投递记录/)).toBeVisible();
+    await expect(body.getByText('12 月 2 份')).toBeVisible();
     await userEvent.click(await body.findByRole('button', { name: /确\s*定|OK/ }));
     await waitFor(() => expect(body.getByText('本批次暂无有效投递记录')).toBeVisible());
     await userEvent.click(body.getByRole('button', { name: '保留当前分配' }));

@@ -33,13 +33,39 @@ export interface SourceFile {
   sha256: string | null;
 }
 
+export interface PostalTerm {
+  source_start: string;
+  source_end: string;
+  postal_end: string;
+  copies: number;
+}
+
+export interface SubscriptionSummary extends Record<string, unknown> {
+  terms?: PostalTerm[];
+  monthly_copies?: number[];
+  copy_months?: number;
+  existing_copies?: number;
+  existing_deliveries?: Record<string, number[]>;
+  renewals?: Array<{
+    target_id: number;
+    source_row: number;
+    order_code: string;
+    order_start: string;
+    order_end: string;
+    start: string;
+    end: string;
+    copies: number;
+  }>;
+  review_notes?: string[];
+}
+
 export interface ImportVersion {
   id: number;
   batch_id: number;
   version_no: number;
   status: ImportStatus;
   reason: string | null;
-  summary_json: Record<string, unknown> | null;
+  summary_json: SubscriptionSummary | null;
   uploaded_at: string | null;
   source_files: SourceFile[];
 }
@@ -160,11 +186,13 @@ export interface ActivateResult {
     archived: number;
     replaced: number;
     skipped_sent: number;
+    existing?: number;
+    renewed?: number;
   };
 }
 
 export function activateSubImport(versionId: number): Promise<AxiosResponse<ActivateResult>> {
-  return api.post(`/subscription/imports/${versionId}/activate`);
+  return api.post(`/subscription/imports/${versionId}/activate`, null, { params: { confirm_terms: true } });
 }
 
 export interface BatchDeliveryUnit {

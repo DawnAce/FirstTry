@@ -4,10 +4,20 @@
 条数 = 有效明细行数；份数 = Σ 份数；金额 = Σ 金额。
 """
 
+from calendar import monthrange
+from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Iterable, List
 
 DEFAULT_PRICE_PER_COPY_MONTH = Decimal("20")
+
+
+def postal_end(year: int, start_month: int, months: int | None) -> date:
+    """明细月数已封存在版本中。仅旧版无月数的记录使用当年年底。"""
+    month = start_month + months - 1 if months is not None else 12
+    if not start_month <= month <= 12:
+        raise ValueError("订报月数超出本批次年度")
+    return date(year, month, monthrange(year, month)[1])
 
 
 def resolve_complete_term_unit_price(

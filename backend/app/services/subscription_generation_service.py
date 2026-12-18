@@ -7,7 +7,7 @@
 并打包 北京{yy}年{M}月订报明细.zip（邮局汇总 + 全部地区明细）。
 
 金额/汇总**复刻活公式**（明细 = 份数 × 完整订期单价、汇总 SUMIF）；批次未配置
-完整订期单价时使用 N×20，N=13−起始月。
+完整订期单价时使用 明细实际月数×20。
 版式：宋体11、标题/表头/合计加粗、A4+打印区域；无签名图片（签名为文字）。
 """
 
@@ -37,13 +37,12 @@ from app.models import (
 )
 from app.services import attachment_service
 from app.services import subscription_calc_service as calc
-from app.services import subscription_import_service as import_svc
 from app.services.subscription_postal_sync_service import check_postal_export
 
 BASE_FONT = "宋体"
 FN = Font(name=BASE_FONT, size=11)
 FB = Font(name=BASE_FONT, size=11, bold=True)
-RULE_VERSION = "v1"
+RULE_VERSION = "v2"
 TEMPLATE_VERSION = "v1"
 REGION_TEMPLATE = os.path.join(os.path.dirname(__file__), "..", "templates", "postal_region_template.xlsx")
 
@@ -112,13 +111,13 @@ def _region_order(records: List[SubscriptionRecord]) -> List[str]:
 
 # --- (a) 汇总 + 明细 + 申请 --------------------------------------------------
 
-def _build_workbook(records: List[SubscriptionRecord], batch: SubscriptionBatch, N: int, make_date: date) -> bytes:
+def _build_workbook(records: List[SubscriptionRecord], batch: SubscriptionBatch, make_date: date) -> bytes:
     count = len(records)
     total_amount = sum((r.amount or Decimal(0)) for r in records)
     last = count + 1  # 明细数据末行
     mm = f"{batch.start_month:02d}"
     regions = _region_order(records)
-    complete_term_unit_price = calc.resolve_complete_term_unit_price(N, batch.unit_price)
+    total_copies = sum(r.copies for r in records)
 
     wb = Workbook()
 
@@ -145,17 +144,20 @@ def _build_workbook(records: List[SubscriptionRecord], batch: SubscriptionBatch,
         _cell(det, i, 9, f"{batch.year}年", al=LC)
         _cell(det, i, 10, "中国经营报", al=LC)
         _cell(det, i, 11, f"{mm}01", al=LC, nf=NF_TEXT)
-        _cell(det, i, 12, "1231", al=RC, nf=NF_TEXT)
+        end = calc.postal_end(batch.year, batch.start_month, r.months)
+        _cell(det, i, 12, end.strftime("%m%d"), al=RC, nf=NF_TEXT)
         _cell(det, i, 13, int(r.copies or 0), al=MC, nf=NF_COPIES)
         amount_formula = (
-            f"=M{i}*{N}*20"
+            f"=M{i}*{end.month - batch.start_month + 1}*20"
             if batch.unit_price is None
-            else f"=M{i}*{complete_term_unit_price}"
+            else f"=M{i}*{batch.unit_price:.2f}"
         )
         _cell(det, i, 14, amount_formula, al=RC, nf=NF_YEN0)
         _cell(det, i, 15, r.source_channel or "", al=LC)
         _cell(det, i, 16, r.remittance_name or "", al=LC)
         _cell(det, i, 17, r.remittance_date or "", al=LC)
+        for col in (2, 3, 4, 5, 6, 7, 8, 15, 16, 17):
+            det.cell(i, col).data_type = "s"
     _box(det, 1, last, 1, 17)
     # 合计行（份数/金额求和）+ 制表人/时间 页脚（对齐黄金样本）。
     tot = last + 1
@@ -171,7 +173,7 @@ def _build_workbook(records: List[SubscriptionRecord], batch: SubscriptionBatch,
         det.row_dimensions[rr].height = 15
     _widths(det, {"A": 6, "B": 7, "C": 12, "D": 9, "E": 7, "G": 30, "H": 7.4, "I": 7,
                   "J": 9.5, "K": 6.2, "L": 6.2, "M": 4.9, "N": 10.9, "O": 15.8, "P": 17.7, "Q": 21.1, "R": 9.7})
-    _a4(det, landscape=True, print_area=f"北京-明细!$A$1:$Q${max(last, 32)}")
+    _a4(det, landscape=True, print_area=f"北京-明细!$A$1:$Q${max(last + 5, 32)}")
 
     # --- 北京-汇总 ---
     su = wb.create_sheet("北京-汇总", 0)
@@ -197,7 +199,7 @@ def _build_workbook(records: List[SubscriptionRecord], batch: SubscriptionBatch,
     dcell = _cell(su, r + 3, 4, make_date, al=VC)
     dcell.number_format = 'yyyy"年"m"月"d"日"'
     _widths(su, {"A": 16, "B": 24, "C": 28, "D": 24, "E": 30.7, "F": 9.8})
-    _a4(su, landscape=False, print_area="北京-汇总!$A$1:$D$20")
+    _a4(su, landscape=False, print_area=f"北京-汇总!$A$1:$D${max(20, r + 3)}")
 
     # --- 未到款申请（8月紧凑版；无边框、隐藏网格线、段落跨两行） ---
     ap = wb.create_sheet("未到款申请")
@@ -207,7 +209,7 @@ def _build_workbook(records: List[SubscriptionRecord], batch: SubscriptionBatch,
     _cell(ap, 1, 1, "未到款提前订报的申请", font=FB, al=WRAPC)
     _cell(ap, 2, 1, "尊敬的领导：", font=FB, al=WRAP)
     _cell(ap, 3, 1,
-          (f"         {batch.year}年{batch.start_month}月份《中国经营报》订阅共计{count}份。"
+          (f"         {batch.year}年{batch.start_month}月份《中国经营报》订阅共计{total_copies}份。"
            f"付费读者款项正在流程中，为不影响读者按时收报，现申请先行支付订报款人民币"
            f"{total_amount:,.2f}元整。"), al=WRAP)
     _cell(ap, 5, 1, "汇款信息：", font=FB, al=WRAP)
@@ -235,16 +237,16 @@ def _apply_apply_row_heights(ap) -> None:
 
 # --- (b) 北京局订报汇总表 ----------------------------------------------------
 
-def _build_postal_summary(records: List[SubscriptionRecord], batch: SubscriptionBatch, N: int) -> bytes:
+def _build_postal_summary(records: List[SubscriptionRecord], batch: SubscriptionBatch) -> bytes:
     mm = f"{batch.start_month:02d}"
-    unit = calc.resolve_complete_term_unit_price(N, batch.unit_price)
     unit_number_format = NF_INT if batch.unit_price is None else NF_YEN2
-    regions = _region_order(records)
-    agg = {reg: {"count": 0, "copies": 0} for reg in regions}
-    for r in records:
-        reg = r.region_name or "(未识别地区)"
-        agg[reg]["count"] += 1
-        agg[reg]["copies"] += int(r.copies or 0)
+    agg: dict[tuple[str, date], dict] = {}
+    for record in records:
+        region = record.region_name or "(未识别地区)"
+        end = calc.postal_end(batch.year, batch.start_month, record.months)
+        group = agg.setdefault((region, end), {"count": 0, "copies": 0})
+        group["count"] += 1
+        group["copies"] += record.copies
 
     wb = Workbook()
     ws = wb.active
@@ -253,26 +255,27 @@ def _build_postal_summary(records: List[SubscriptionRecord], batch: Subscription
     for c, h in enumerate(["代码", "报刊名称", "订期", "省份", "条数", "份数", "单价", "款额"], start=1):
         _cell(ws, 1, c, h, font=FB, al=CC)
     r = 2
-    for region in regions:
-        cnt = agg[region]["count"]
-        cop = agg[region]["copies"]
-        _cell(ws, r, 3, f"{mm}01-1231", al=CC)
+    for (region, end), group in agg.items():
+        cnt = group["count"]
+        cop = group["copies"]
+        unit = calc.resolve_complete_term_unit_price(end.month - batch.start_month + 1, batch.unit_price)
+        _cell(ws, r, 3, f"{mm}01-{end:%m%d}", al=CC)
         _cell(ws, r, 4, region, al=CC)
         _cell(ws, r, 5, cnt, al=CC)
         _cell(ws, r, 6, cop, al=CC)
         _cell(ws, r, 7, unit, al=CC, nf=unit_number_format)
         _cell(ws, r, 8, cop * unit, al=CC, nf=NF_YEN2)
         r += 1
-    if regions:
+    if agg:
         _cell(ws, 2, 1, "1-76", al=CC)
         _cell(ws, 2, 2, "中国经营报", al=CC)
     _cell(ws, r, 1, "合计", font=FB, al=CC)
     _cell(ws, r, 5, sum(a["count"] for a in agg.values()), font=FB, al=CC)
     _cell(ws, r, 6, sum(a["copies"] for a in agg.values()), font=FB, al=CC)
     _cell(ws, r, 7, None, font=FB, al=CC, nf=unit_number_format)
-    _cell(ws, r, 8, sum(a["copies"] for a in agg.values()) * unit, font=FB, al=CC, nf=NF_YEN2)
+    _cell(ws, r, 8, sum(record.amount for record in records), font=FB, al=CC, nf=NF_YEN2)
     _box(ws, 1, r, 1, 8)
-    if regions:
+    if agg:
         ws.merge_cells(f"A2:A{r-1}")
         ws.merge_cells(f"B2:B{r-1}")
     ws.merge_cells(f"A{r}:D{r}")
@@ -293,11 +296,14 @@ def _build_region_detail(region: str, recs: List[SubscriptionRecord], batch: Sub
     proto = [ws.cell(row=2, column=c)._style for c in range(1, 16)]  # 模板第2行样式原型
     for i, r in enumerate(recs, start=1):
         row = i + 1
-        vals = [str(i), str(batch.year), None, "1-76", "中国经营报", f"{mm}01", "1231",
+        end = calc.postal_end(batch.year, batch.start_month, r.months)
+        vals = [str(i), str(batch.year), None, "1-76", "中国经营报", f"{mm}01", end.strftime("%m%d"),
                 str(int(r.copies or 0)), r.name, (r.phone or ""), r.province or "",
                 r.city or "", r.district or "", r.address or "", (r.postal_code or "")]
         for c, v in enumerate(vals, start=1):
             cell = ws.cell(row=row, column=c, value=v)
+            if isinstance(v, str):
+                cell.data_type = "s"
             cell._style = copy(proto[c - 1])   # 逐格复刻模板样式（对齐/文本格式/边框）
     bio = io.BytesIO()
     wb.save(bio)
@@ -354,7 +360,6 @@ def generate(db: Session, batch: SubscriptionBatch, *, operator_id: Optional[int
     check_postal_export(db, batch, records)
 
     make_date = batch.make_date or date.today()
-    N = import_svc.months_for(batch.start_month)
     m = batch.start_month
     batch_id = batch.id
     version_id = version.id
@@ -363,11 +368,11 @@ def generate(db: Session, batch: SubscriptionBatch, *, operator_id: Optional[int
     artifact_specs = []
 
     try:
-        wb_bytes = _build_workbook(records, batch, N, make_date)
+        wb_bytes = _build_workbook(records, batch, make_date)
         wb_name = f"北京-{batch.year}年{m}月中国经营报订阅汇总+明细+申请.xlsx"
         artifact_specs.append((SubscriptionArtifactType.workbook, wb_name, wb_bytes, None))
 
-        ps_bytes = _build_postal_summary(records, batch, N)
+        ps_bytes = _build_postal_summary(records, batch)
         artifact_specs.append((
             SubscriptionArtifactType.postal_summary,
             "北京局订报汇总表.xlsx",

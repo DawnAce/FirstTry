@@ -480,6 +480,71 @@ def test_subscription_reupload_never_revives_protected_slots(env):
         assert {row.id for row in old}.isdisjoint(row.id for row in newest)
 
 
+def test_postal_reader_upload_without_a_requires_term_confirmation(env):
+    client, sessions, _ = env
+    batch = client.post("/api/subscription/batches", json={"year": 2028, "start_month": 1}).json()
+    url = f"/api/subscription/batches/{batch['id']}/imports"
+    assert client.post(url).status_code == 400
+    source = ("姓名,电话,地址,份数,起投日期,终止日期,物流平台\n"
+              "合成甲,00000000001,北京市合成路1号,1,2027/5/1,2028/4/30,邮局\n"
+              "合成甲,00000000001,北京市合成路1号,2,2028/1/1,-,邮局").encode()
+    preview = client.post(url, files={"file_b": ("b.csv", source, "text/csv")}).json()
+    assert preview["summary_json"]["copy_months"] == 28
+    assert len(preview["summary_json"]["review_notes"]) == 2
+    activate = f"/api/subscription/imports/{preview['id']}/activate"
+    assert client.post(activate).status_code == 409
+    with sessions() as db:
+        assert db.query(PostalDelivery).count() == 0
+    assert client.post(activate, params={"confirm_terms": True}).json()["postal_sync"]["created"] == 2
+    assert client.post(f"/api/subscription/batches/{batch['id']}/generate").status_code == 200
+
+
+@pytest.mark.parametrize("already_registered,stale", [(True, False), (False, False), (False, True)])
+def test_postal_continuous_renewal_reports_once_and_keeps_order_segments(env, already_registered, stale):
+    client, sessions, _ = env
+    with sessions.begin() as db:
+        original, _, first, _ = _order(db, "连续", ledger=False, start=date(2026, 5, 1), end=date(2027, 4, 30))
+        _, next_item, next_target, _ = _order(db, "后续", ledger=False, start=date(2027, 5, 1), end=date(2028, 4, 30))
+        next_item_id = next_item.id
+        for target in [first, next_target]:
+            target.recipient_name = "合成甲"
+            target.recipient_phone = "00000000001"
+            target.recipient_address = "北京市合成路1号"
+        if already_registered:
+            db.add(PostalDelivery(
+                year=2027, delivery_no="1", order_id=original.id, fulfillment_target_id=first.id,
+                recipient_name=first.recipient_name, recipient_phone=first.recipient_phone,
+                recipient_address=first.recipient_address, copies=1,
+                coverage_start_date=date(2027, 1, 1), coverage_end_date=date(2027, 4, 30),
+            ))
+        targets = [first.id, next_target.id]
+    batch = client.post("/api/subscription/batches", json={"year": 2027, "start_month": 1}).json()
+    route = f"/api/subscription/batches/{batch['id']}"
+    source = ("姓名,电话,地址,份数,起投日期,终止日期,物流平台\n"
+              "合成甲,00000000001,北京市合成路1号,1,2027/1/1,2028/4/30,邮局").encode()
+    preview = client.post(route + "/imports", files={"file_b": ("b.csv", source, "text/csv")}).json()
+    assert preview["status"] == "validation_passed"
+    assert len(preview["summary_json"]["renewals"]) == (1 if already_registered else 2)
+    assert preview["summary_json"]["copy_months"] == 12
+    activate = f"/api/subscription/imports/{preview['id']}/activate"
+    assert client.post(activate).status_code == 409
+    if stale:
+        with sessions.begin() as db:
+            db.get(OrderItem, next_item_id).coverage_end_date = date(2028, 5, 31)
+        assert client.post(activate, params={"confirm_terms": True}).status_code == 409
+        with sessions() as db:
+            assert db.query(PostalDelivery).count() == 0
+        return
+    for _ in range(2):
+        assert client.post(activate, params={"confirm_terms": True}).status_code == 200
+    with sessions() as db:
+        rows = db.query(PostalDelivery).order_by(PostalDelivery.coverage_start_date).all()
+        assert [r.fulfillment_target_id for r in rows] == targets
+        assert [r.coverage_end_date for r in rows] == [date(2027, 4, 30), date(2027, 12, 31)]
+    assert client.post(route + "/generate").status_code == 200
+    assert client.get("/api/postal/renewals", params={"target_month": "2027-01"}).json()["total"] == 0
+
+
 def test_current_subscription_download_checks_for_a_stop_after_generation(env):
     client, sessions, _ = env
     with sessions() as db:
