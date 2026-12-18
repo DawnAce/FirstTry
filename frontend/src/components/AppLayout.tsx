@@ -83,7 +83,7 @@ export default function AppLayout() {
   const userMenuItems: MenuProps['items'] = [{ key: 'logout', icon: <LogoutOutlined />, label: '退出登录', onClick: logout }];
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout className={isTasks ? 'task-layout' : undefined} style={{ minHeight: '100vh' }}>
       <Sider width={252} className="app-sider">
         <div className="app-sider-inner">
           <button className="app-sider-logo" onClick={() => navigate('/')} aria-label="返回业务首页">

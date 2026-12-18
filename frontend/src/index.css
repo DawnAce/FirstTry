@@ -1744,6 +1744,66 @@ body {
   min-height: calc(100vh - 64px);
 }
 
+@media (max-width: 900px) {
+  .ant-layout.task-layout.ant-layout-has-sider {
+    flex-direction: column;
+  }
+
+  .task-layout.ant-layout-has-sider > .ant-layout {
+    width: 100%;
+  }
+
+  .task-layout .app-sider {
+    position: static !important;
+    flex: none !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+  }
+
+  .task-layout .app-sider-inner {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .task-layout .app-sider-logo,
+  .task-layout .app-sider-footer {
+    width: auto;
+    padding: 4px 12px;
+    border: 0;
+  }
+
+  .task-layout .app-sider-menu {
+    padding: 0;
+  }
+
+  .task-layout .app-sider-logo-text,
+  .task-layout .app-sider-user-info,
+  .task-layout .business-nav-back,
+  .task-layout .business-nav-note,
+  .task-layout .app-breadcrumb {
+    display: none;
+  }
+
+  .task-layout .app-header {
+    padding-inline: 14px !important;
+  }
+
+  .task-layout .app-header-right {
+    width: 100%;
+  }
+
+  .task-layout .app-header-search {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .task-layout .app-content {
+    padding: 16px 12px;
+  }
+}
+
 .app-breadcrumb {
   display: flex;
   align-items: center;
