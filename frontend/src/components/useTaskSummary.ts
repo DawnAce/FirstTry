@@ -46,9 +46,11 @@ export function useTaskSummary() {
   const queries = [personal, orders, shipping, subscriptions];
   const failure = error ?? queries.find(query => query.isError)?.error;
   const loading = queries.some(query => query.isLoading);
+  const count = failure || loading ? undefined : (personal.data?.pending ?? 0) + reminders.length;
   return {
     reminders, failure, loading, username, today: personal.data?.today,
-    count: failure || loading ? undefined : (personal.data?.pending ?? 0) + reminders.length,
+    count,
+    bellCount: count === undefined ? undefined : count - (personal.data?.undated ?? 0),
     retry: () => {
       reset();
       queries.filter(query => query.isError).forEach(query => void query.refetch());

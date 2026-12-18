@@ -4,7 +4,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import case
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
@@ -39,7 +39,8 @@ def next_due(day: date, frequency: str) -> date:
 
 def fields(data: TaskFields) -> dict:
     values = data.model_dump(include=set(TaskFields.model_fields))
-    values["due"] = normalize_due(data.due, data.frequency)
+    if data.due is not None:
+        values["due"] = normalize_due(data.due, data.frequency)
     if data.frequency == "print":
         values["publication"] = "bmr"
     return values
@@ -128,7 +129,8 @@ def summary(db: Session, user: User, refresh: bool = False) -> TaskSummary:
             except StaleDataError:
                 db.rollback()
                 raise HTTPException(409, "待办已更新，请刷新后重试") from None
-    return TaskSummary(pending=pending.count(), today=day, more=overdue.first() is not None)
+    total, dated = pending.with_entities(func.count(PersonalTask.id), func.count(PersonalTask.due)).one()
+    return TaskSummary(pending=total, undated=total - dated, today=day, more=overdue.first() is not None)
 
 
 def list_tasks(db: Session, user: User, view: TaskView, publication: Publication | None,
@@ -143,7 +145,7 @@ def list_tasks(db: Session, user: User, view: TaskView, publication: Publication
     if view == "recurring":
         query = query.filter(PersonalTask.frequency != "once")
     priority = case((due < day, 0), (PersonalTask.urgent, 1), else_=2)
-    ordered = query.order_by(priority, due, PersonalTask.id)
+    ordered = query.order_by(priority, due.is_(None), due, PersonalTask.id)
     if view == "done":
         ordered = query.order_by(due.desc(), PersonalTask.id.desc())
     rows = ordered.offset((page - 1) * page_size).limit(page_size).all()

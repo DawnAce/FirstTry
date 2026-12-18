@@ -15,7 +15,7 @@ class PersonalTask(Base):
     request_id = Column(String(36), nullable=False)
     title = Column(String(120), nullable=False)
     publication = Column(String(12), nullable=False)
-    due = Column(Date, nullable=False)
+    due = Column(Date, nullable=True)
     urgent = Column(Boolean, nullable=False)
     frequency = Column(String(12), nullable=False)
     done = Column(Boolean, nullable=False, default=False)

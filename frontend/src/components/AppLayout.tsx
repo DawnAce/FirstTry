@@ -83,7 +83,7 @@ export default function AppLayout() {
   const userMenuItems: MenuProps['items'] = [{ key: 'logout', icon: <LogoutOutlined />, label: '退出登录', onClick: logout }];
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout className={isTasks ? 'task-layout' : undefined} style={{ minHeight: '100vh' }}>
       <Sider width={252} className="app-sider">
         <div className="app-sider-inner">
           <button className="app-sider-logo" onClick={() => navigate('/')} aria-label="返回业务首页">
@@ -148,7 +148,7 @@ export default function AppLayout() {
             <GlobalSearch />
             <Tooltip title="帮助"><button className="app-header-icon-btn" aria-label="帮助"><QuestionCircleOutlined /></button></Tooltip>
             <Tooltip title={tasks.failure ? '待办读取失败，进入待办页重试' : '我的待办'}>
-              <Badge count={count}><button className="app-header-icon-btn" aria-label="我的待办" onClick={() => navigate('/tasks')}><BellOutlined /></button></Badge>
+              <Badge count={tasks.failure ? '!' : tasks.bellCount}><button className="app-header-icon-btn" aria-label="我的待办" onClick={() => navigate('/tasks')}><BellOutlined /></button></Badge>
             </Tooltip>
           </div>
         </Header>
