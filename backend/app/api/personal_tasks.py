@@ -22,7 +22,7 @@ def list_tasks(view: TaskView = "open", publication: Publication | None = None,
 
 @router.get("/summary", response_model=TaskSummary)
 def summary(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> TaskSummary:
-    """本人未完成总数及上海业务日期。"""
+    """本人未完成总数、其中无截止日的免提醒数及上海业务日期。"""
     return personal_tasks.summary(db, user)
 
 
@@ -35,14 +35,14 @@ def refresh(db: Session = Depends(get_db), user: User = Depends(get_current_user
 @router.post("", response_model=TaskOut)
 def create(data: TaskCreate, db: Session = Depends(get_db),
            user: User = Depends(get_current_user)) -> PersonalTask:
-    """按本账号请求号幂等新增待办。"""
+    """按本账号请求号幂等新增待办。不重复事项可显式传 due=null 免提醒。"""
     return personal_tasks.create(db, user, data)
 
 
 @router.put("/{task_id}", response_model=TaskOut)
 def edit(task_id: int, data: TaskEdit, db: Session = Depends(get_db),
          user: User = Depends(get_current_user)) -> PersonalTask:
-    """修改本人未完成事项及后续重复规则。"""
+    """修改本人未完成事项及后续重复规则。周期待办必须指定截止日期。"""
     return personal_tasks.update(db, user, task_id, data)
 
 

@@ -148,7 +148,7 @@ export default function AppLayout() {
             <GlobalSearch />
             <Tooltip title="帮助"><button className="app-header-icon-btn" aria-label="帮助"><QuestionCircleOutlined /></button></Tooltip>
             <Tooltip title={tasks.failure ? '待办读取失败，进入待办页重试' : '我的待办'}>
-              <Badge count={count}><button className="app-header-icon-btn" aria-label="我的待办" onClick={() => navigate('/tasks')}><BellOutlined /></button></Badge>
+              <Badge count={tasks.failure ? '!' : tasks.bellCount}><button className="app-header-icon-btn" aria-label="我的待办" onClick={() => navigate('/tasks')}><BellOutlined /></button></Badge>
             </Tooltip>
           </div>
         </Header>

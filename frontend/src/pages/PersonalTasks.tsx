@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Alert, Button, Card, DatePicker, Empty, Flex, Input, Pagination, Radio, Select, Spin, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Checkbox, DatePicker, Empty, Flex, Input, Pagination, Radio, Select, Spin, Tag, Typography } from 'antd';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useOutletContext } from 'react-router-dom';
 import dayjs from 'dayjs';
@@ -26,11 +26,11 @@ function TaskEditor({ today, editing, onClose, username }: {
   const [requestId] = useState(createRequestId);
   const [fields, setFields] = useState<TaskFields>(() => ({
     title: editing?.title ?? '', publication: editing?.publication ?? 'general', urgent: editing?.urgent ?? false,
-    due: editing?.due ?? today, frequency: editing?.frequency ?? 'once',
+    due: editing ? editing.due : today, frequency: editing?.frequency ?? 'once',
   }));
   function change(patch: Partial<TaskFields>) {
     const next = { ...fields, ...patch };
-    next.due = taskDate(next.due, next.frequency);
+    if (next.due !== null) next.due = taskDate(next.due, next.frequency);
     if (next.frequency === 'print') next.publication = 'bmr';
     setFields(next);
   }
@@ -52,11 +52,16 @@ function TaskEditor({ today, editing, onClose, username }: {
               onChange={event => change({ title: event.target.value })} />
             <Select aria-label="所属刊物" options={options(publications)} value={fields.publication}
               disabled={fields.frequency === 'print' || save.isPending} onChange={publication => change({ publication })} />
-            <DatePicker aria-label="截止日期" allowClear={false} value={dayjs(fields.due)} disabled={save.isPending}
+            <DatePicker aria-label="截止日期" allowClear={false} placeholder="无截止日"
+              value={fields.due ? dayjs(fields.due) : null} disabled={fields.due === null || save.isPending}
               onChange={date => { if (date) change({ due: date.format('YYYY-MM-DD') }); }} />
+            <Checkbox checked={fields.due === null} disabled={save.isPending || fields.frequency !== 'once'}
+              onChange={event => change({ due: event.target.checked ? null : editing?.due ?? today })}>
+              无截止日，免提醒
+            </Checkbox>
             <Select aria-label="优先级" value={fields.urgent ? 'urgent' : 'normal'} disabled={save.isPending}
               options={options({ normal: '普通', urgent: '加急' })} onChange={value => change({ urgent: value === 'urgent' })} />
-            <Select aria-label="重复频率" style={{ width: 175 }} value={fields.frequency} disabled={save.isPending}
+            <Select aria-label="重复频率" style={{ width: 175 }} value={fields.frequency} disabled={save.isPending || fields.due === null}
               options={options(frequencies)} onChange={(frequency: Frequency) => change({ frequency })} />
             <Button type="primary" htmlType="submit" loading={save.isPending} disabled={!fields.title.trim()}>
               {editing ? '保存' : '添加'}
@@ -153,7 +158,7 @@ function TaskPage({ summary }: { summary: Summary }) {
             <Flex key={task.id} wrap align="center" gap="small" style={rowStyle}>
               <Flex vertical style={{ flex: '1 1 230px', overflowWrap: 'anywhere' }} gap={4}>
                 <Typography.Text strong delete={task.done}>{task.title}</Typography.Text>
-                <Typography.Text type="secondary">{publications[task.publication]} · {task.due}
+                <Typography.Text type="secondary">{publications[task.publication]} · {task.due ?? '无截止日，免提醒'}
                   {task.frequency !== 'once' && ' · ' + frequencies[task.frequency]}</Typography.Text>
               </Flex>
               {label && <Tag color={label === '逾期' ? 'error' : 'processing'}>{label}</Tag>}

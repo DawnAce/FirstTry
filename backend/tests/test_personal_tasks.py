@@ -7,7 +7,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -91,6 +91,33 @@ def test_repeating_task_cannot_create_an_unreadable_successor(client):
     assert client.get("/api/tasks").json()["rows"] == [task]
 
 
+def test_undated_task_is_visible_without_deadline_or_reminder(client):
+    data = payload(due=None)
+    response = client.post("/api/tasks", json=data)
+    assert response.status_code == 200
+    task = response.json()
+    assert task["due"] is None
+    assert client.post("/api/tasks", json=data).json() == task
+    assert client.post("/api/tasks", json=payload(frequency="weekly", due=None)).status_code == 422
+    dated = client.post("/api/tasks", json=payload(due="2027-01-01")).json()
+    assert client.get("/api/tasks").json()["rows"] == [dated, task]
+    for view in ("today", "recurring"):
+        assert client.get("/api/tasks", params={"view": view}).json()["total"] == 0
+    summary = client.post("/api/tasks/refresh").json()
+    assert summary["pending"] == 2 and summary["undated"] == 1 and not summary["more"]
+    path = f"/api/tasks/{task['id']}"
+    for done in (True, False):
+        task = client.put(path + "/state", json=dict(version=task["version"], done=done)).json()
+        assert task["due"] is None and task["done"] is done
+    data.pop("request_id")
+    invalid = dict(data, frequency="monthly", version=task["version"])
+    assert client.put(path, json=invalid).status_code == 422
+    for due in ("2026-12-17", None):
+        task = client.put(path, json=dict(data, due=due, version=task["version"])).json()
+        assert task["due"] == due
+        assert client.get("/api/tasks?view=today").json()["total"] == int(due is not None)
+
+
 def test_task_migration(monkeypatch):
     migration = ScriptDirectory(str(Path(__file__).parents[1] / "alembic")).get_revision("f691e5ac2801").module
     with create_engine("sqlite://").begin() as db:
@@ -99,3 +126,26 @@ def test_task_migration(monkeypatch):
         assert inspect(db).has_table("personal_tasks")
         migration.downgrade()
         assert not inspect(db).has_table("personal_tasks")
+
+
+def test_optional_due_migration_preserves_dated_tasks(monkeypatch):
+    scripts = ScriptDirectory(str(Path(__file__).parents[1] / "alembic"))
+    original = scripts.get_revision("f691e5ac2801").module
+    optional = scripts.get_revision("a173c0b68f42").module
+    with create_engine("sqlite://").begin() as db:
+        ops = Operations(MigrationContext.configure(db))
+        for module in (original, optional):
+            monkeypatch.setattr(module, "op", ops)
+        db.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY)"))
+        original.upgrade()
+        db.execute(text("INSERT INTO personal_tasks VALUES "
+                        "(1, 1, 'sample', 'test', 'general', '2026-12-17', 0, 'once', 0, 1)"))
+        optional.upgrade()
+        assert db.scalar(text("SELECT due FROM personal_tasks")) == "2026-12-17"
+        db.execute(text("UPDATE personal_tasks SET due = NULL"))
+        with pytest.raises(RuntimeError, match="无截止"):
+            optional.downgrade()
+        db.execute(text("UPDATE personal_tasks SET due = '2027-01-01'"))
+        optional.downgrade()
+        assert db.scalar(text("SELECT due FROM personal_tasks")) == "2027-01-01"
+        assert not next(c["nullable"] for c in inspect(db).get_columns("personal_tasks") if c["name"] == "due")

@@ -13,7 +13,8 @@ export function monday(today: string): string {
   return day.add((8 - day.day()) % 7, 'day').format('YYYY-MM-DD');
 }
 
-export function deadline(due: string, today: string): string {
+export function deadline(due: string | null, today: string): string {
+  if (due === null) return '';
   if (due < today) return '逾期';
   if (due === today) return '今天';
   if (due === dayjs(today).add(1, 'day').format('YYYY-MM-DD')) return '明天';

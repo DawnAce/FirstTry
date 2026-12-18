@@ -38,7 +38,9 @@ type Story = StoryObj<typeof meta>;
 
 let tasks: Task[] = [];
 const personal = [
-  http.get('/api/tasks/summary', () => HttpResponse.json({ today, pending: tasks.length, more: false })),
+  http.get('/api/tasks/summary', () => HttpResponse.json({
+    today, pending: tasks.length, undated: tasks.filter(task => task.due === null).length, more: false,
+  })),
   http.get('/api/tasks', () => HttpResponse.json({ rows: tasks, total: tasks.length })),
 ];
 
@@ -66,6 +68,37 @@ export const Recurring: Story = {
     await userEvent.keyboard('{Enter}');
     expect(await canvas.findByText(/商学院 · 2028-02-29 · 商学院印数确认日/)).toBeVisible();
     expect(canvas.getByRole('textbox', { name: '待办内容' })).toHaveValue('');
+  },
+};
+
+export const Undated: Story = {
+  name: '无截止事项可以创建和回看，铃铛保持原计数',
+  globals: { theme: 'dark', density: 'compact' },
+  beforeEach: () => { tasks = []; },
+  parameters: { msw: { handlers: [...business, ...personal,
+    http.post('/api/tasks', async ({ request }) => {
+      expect(await request.json()).toMatchObject({ title: '核对资料', due: null, frequency: 'once' });
+      const task: Task = {
+        id: 1, title: '核对资料', publication: 'general', due: null,
+        frequency: 'once', done: false, urgent: false, version: 1,
+      };
+      tasks = [task];
+      return HttpResponse.json(task);
+    }),
+  ] } },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const undated = await canvas.findByRole('checkbox', { name: '无截止日，免提醒' });
+    await userEvent.click(undated);
+    expect(canvas.getByLabelText('截止日期')).toBeDisabled();
+    expect(canvas.getByLabelText('重复频率')).toBeDisabled();
+    await userEvent.type(canvas.getByRole('textbox', { name: '待办内容' }), '核对资料{Enter}');
+    expect(await canvas.findByText('通用 · 无截止日，免提醒')).toBeVisible();
+    expect(canvas.queryByText('逾期')).not.toBeInTheDocument();
+    await userEvent.click(canvas.getByRole('button', { name: /修\s*改/ }));
+    expect(canvas.getByRole('checkbox', { name: '无截止日，免提醒' })).toBeChecked();
+    const bell = canvas.getByRole('button', { name: '我的待办' });
+    await waitFor(() => expect(bell.parentElement).toHaveTextContent('1'));
   },
 };
 

@@ -7,7 +7,7 @@ export type TaskView = 'open' | 'today' | 'recurring' | 'done';
 export interface TaskFields {
   title: string;
   publication: Publication;
-  due: string;
+  due: string | null;
   urgent: boolean;
   frequency: Frequency;
 }
@@ -21,6 +21,7 @@ export interface Task extends TaskFields {
 interface Summary {
   today: string;
   pending: number;
+  undated: number;
   more: boolean;
 }
 
