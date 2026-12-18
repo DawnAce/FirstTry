@@ -189,11 +189,12 @@ def create_version(
         "copy_months": sum(monthly_copies),
         "existing_deliveries": existing,
         "renewals": renewals,
+        "last_issue_ranges": sorted(i["range_key"] for i in conflicts if i["code"] == "last_issue"),
         "existing_copies": sum(rec.copies for rec in records if str(rec.id) in existing),
         "terms": list(terms.values()),
         "review_notes": [
             f"{it['sheet_or_file']} 第 {it['row_no']} 行：{it['message']}"
-            for it in all_issues if it["code"] in {"open_end", "split_subscription"}
+            for it in all_issues if it["code"] in {"open_end", "split_subscription", "last_issue"}
         ],
         "from_a": len(pr_a.rows), "from_b": len(pr_b.rows),
         "issue_block": sum(1 for it in all_issues if it["level"] == "block"),

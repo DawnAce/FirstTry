@@ -358,6 +358,39 @@ def _renewal_candidates(
     return (query.populate_existing().with_for_update() if lock else query).all()
 
 
+def verified_last_issues(
+    db: Session, rows: list[PostalDelivery], year: int, *, lock: bool = False,
+) -> dict[int, OrderItem]:
+    """仅识别正常订单的自然到期日与当月最后一张报纸出版日相同的已登记段。"""
+    candidates = [
+        row for row in rows if row.source_type == PostalDeliverySourceType.order_generated
+        and row.slot_status == "normal" and row.segment_kind == "formal" and row.order_item_id
+        and row.fulfillment_target_id and row.coverage_end_date and row.coverage_end_date.year == year
+        and row.coverage_end_date.day < monthrange(year, row.coverage_end_date.month)[1]
+    ]
+    if not candidates:
+        return {}
+    schedule = db.query(PublicationSchedule.publish_date).filter(
+        PublicationSchedule.year == year, PublicationSchedule.is_suspended.is_(False),
+    ).order_by(PublicationSchedule.publish_date)
+    last_dates = {day.month: day for day, in (schedule.with_for_update() if lock else schedule)}
+    orders = _renewal_candidates(
+        db, date(year, 1, 1), date(year, 12, 31),
+        item_ids={row.order_item_id for row in candidates}, lock=lock,
+    )
+    cutoffs = refund_cutoffs(db, {order.id for order, _, _ in orders}, lock=lock)
+    by_target = {
+        (order.id, item.id, target.id): item for order, item, target in orders
+        if item.publication == Publication.cbj and item_cutoff(cutoffs, order.id, item.id) == date.max
+    }
+    verified = {}
+    for row in candidates:
+        item = by_target.get((row.order_id, row.order_item_id, row.fulfillment_target_id))
+        if item and item.coverage_end_date == row.coverage_end_date == last_dates.get(row.coverage_end_date.month):
+            verified[row.id] = item
+    return verified
+
+
 def _proposed_segment(item: OrderItem, month_start: date) -> tuple[date, date]:
     end = item.coverage_end_date
     return month_start, date(
