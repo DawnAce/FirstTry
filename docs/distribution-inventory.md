@@ -25,7 +25,7 @@
 | 固定名单与赠阅 | 常发明细、手工及文件计划 | 扩展名单有效期、赠阅原因和来源去重 | recurring_shipping_detail_service.py、shipping_plan_import_service.py |
 | 快递计划与核销 | 单期有效计划、停发、运单回填 | 明细依赖整数期号，补刊物期次关联、合寄包裹和漏发追踪 | shipping_plan.py、shipping_waybill_service.py |
 | 邮局 | 投递、续投、转投、投诉工单 | 可先登记渠道总数。转投入口限定经营报，月刊换人和退订规则待核 | order_source_delivery_service.py、postal_ticket_service.py |
-| 库存和补发 | 两地库存按期记账、投诉补发 | 依赖 issues.id，需支持月刊分库、历史库存出库 | issue_inventory_service.py、postal_complaint_makeup_service.py |
+| 库存和补发 | 两地库存按期记账。现有投诉补发建单时区分中通和非中通责任 | 依赖 issues.id，需支持月刊分库、历史库存出库及[渠道补送与库房同步核责](distribution-rollout.md#渠道少送的库存补送与运费)，运费按最终责任核对 | issue_inventory_service.py、postal_complaint_makeup_service.py |
 | 本期发行工作台 | 核需求、实印、交付、退报、结算 | 增加月刊选择和分类映射，高铁展示按刊区分 | circulation_service.py、circulation_classification.py |
 | 合同、主体、收付款与发票 | 合同、流水、票款及更正 | 复用主体和流水，混合订单按明细追溯，核分摊 | finance_service.py、financial_entity_service.py |
 | 渠道结算 | 交付、退报、结算台账 | 补机构实际供货、结算依据及周期 | channel_billing_service.py、settlement_ledger_service.py |
