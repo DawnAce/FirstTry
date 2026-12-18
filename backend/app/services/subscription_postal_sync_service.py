@@ -29,7 +29,7 @@ from app.models import (
     SubscriptionRecord,
 )
 from app.services.postal_delivery_service import next_delivery_number, postal_recipient_on
-from app.services.postal_renewal_service import generate_renewals, list_renewals
+from app.services.postal_renewal_service import generate_renewals, list_renewals, verified_last_issues
 from app.services.subscription_validation_service import record_key
 from app.services.subscription_calc_service import postal_end
 from app.services.subscription_parser import province_to_region
@@ -156,6 +156,7 @@ def existing_coverage(
         func.trim(PostalDelivery.recipient_name).in_(names),
     ).order_by(PostalDelivery.coverage_start_date, PostalDelivery.id)
     rows = (query.populate_existing().with_for_update() if lock else query).all()
+    last_issues = verified_last_issues(db, rows, batch.year, lock=lock)
     changes = db.query(PostalAddressChange).filter(
         PostalAddressChange.postal_delivery_id.in_([row.id for row in rows]),
         PostalAddressChange.applied_to_order.is_(True),
@@ -192,7 +193,20 @@ def existing_coverage(
                     or "".join(address.split()) != "".join((rec.address or "").split())):
                 break
             ids.append(row.id)
-            cursor = row.coverage_end_date + timedelta(days=1)
+            covered_through = row.coverage_end_date
+            item = last_issues.get(row.id)
+            if item is not None:
+                covered_through = postal_end(batch.year, row.coverage_end_date.month, 1)
+                issues.append({
+                    "level": "warn", "source": rec.source_file_role, "row_no": rec.source_row,
+                    "sheet_or_file": getattr(rec, "source_filename", ""), "code": "last_issue",
+                    "range_key": [rec.id, row.id, item.id, str(item.coverage_start_date), str(item.coverage_end_date),
+                                  str(row.coverage_start_date), str(covered_through)],
+                    "message": (f"订单正式订期 {item.coverage_start_date} 至 {item.coverage_end_date}，"
+                                f"邮局拟登记 {row.coverage_start_date} 至 {covered_through}。"
+                                "本月最后一期已覆盖，沿用原投递段。"),
+                })
+            cursor = covered_through + timedelta(days=1)
         detail = "请核对各段订期、份数、地址和停投状态"
         if len(ids) == len(candidates) and preview and cursor <= end and rec.source_file_role == "B":
             try:
@@ -229,11 +243,14 @@ def _verify_existing(
 ) -> set[int]:
     if not records:
         return set()
-    expected = (records[0].version.summary_json or {}).get("existing_deliveries")
+    summary = records[0].version.summary_json or {}
+    expected = summary.get("existing_deliveries")
     if expected is None:  # 旧版未记录批外台账快照。
         return set()
     current, issues, _ = existing_coverage(db, batch, records, lock=lock)
-    if current != expected or issues:
+    actual_ends = sorted(i["range_key"] for i in issues if i["code"] == "last_issue")
+    if (current != expected or any(i["level"] == "block" for i in issues)
+            or actual_ends != summary.get("last_issue_ranges", [])):
         raise HTTPException(409, "已登记投递与预览不一致，请核对台账并重新上传名单。")
     return {int(key) for key in current}
 

@@ -545,6 +545,39 @@ def test_postal_continuous_renewal_reports_once_and_keeps_order_segments(env, al
     assert client.get("/api/postal/renewals", params={"target_month": "2027-01"}).json()["total"] == 0
 
 
+def test_postal_last_issue_reports_month_end_only_after_review(env):
+    client, sessions, _ = env
+    with sessions.begin() as db:
+        order, item, target, _ = _order(db, "末期", ledger=False, start=date(2027, 5, 3), end=date(2028, 4, 24))
+        target.recipient_address = "北京市合成路1号"
+        target.recipient_phone = "00000000001"
+        db.add(PublicationSchedule(year=2028, issue_number=3201, publish_date=date(2028, 4, 24)))
+        db.add(PostalDelivery(
+            year=2028, delivery_no="1", order_id=order.id, order_item_id=item.id, fulfillment_target_id=target.id,
+            recipient_name=target.recipient_name, recipient_phone=target.recipient_phone,
+            recipient_address=target.recipient_address, copies=1, source_type="order_generated",
+            coverage_start_date=date(2028, 1, 1), coverage_end_date=item.coverage_end_date,
+        ))
+    batch = client.post("/api/subscription/batches", json={"year": 2028, "start_month": 1}).json()
+    route = f"/api/subscription/batches/{batch['id']}"
+    source = ("姓名,电话,地址,份数,起投日期,终止日期,物流平台\n"
+              "合成读者末期,00000000001,北京市合成路1号,1,2027/5/1,2028/4/30,邮局").encode()
+    files = {"file_b": ("b.csv", source, "text/csv")}
+    preview = client.post(route + "/imports", files=files).json()
+    assert preview["status"] == "validation_passed"
+    note = preview["summary_json"]["review_notes"][0]
+    assert all(day in note for day in ("2027-05-03", "2028-04-24", "2028-01-01", "2028-04-30"))
+    activate = f"/api/subscription/imports/{preview['id']}/activate"
+    assert client.post(activate).status_code == 409
+    assert client.post(activate, params={"confirm_terms": True}).json()["postal_sync"]["created"] == 0
+    assert client.post(route + "/generate").status_code == 200
+    with sessions.begin() as db:
+        assert db.query(PostalDelivery).one().coverage_end_date == date(2028, 4, 24)
+        db.add(PublicationSchedule(year=2028, issue_number=3202, publish_date=date(2028, 4, 28)))
+    assert client.post(route + "/generate").status_code == 409
+    assert client.post(route + "/imports", files=files).json()["status"] == "validation_failed"
+
+
 def test_current_subscription_download_checks_for_a_stop_after_generation(env):
     client, sessions, _ = env
     with sessions() as db:
